@@ -1,0 +1,117 @@
+package mutation_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+)
+
+func writeModule(t *testing.T, src string) string {
+	t.Helper()
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":      "module example.com/m\n\ngo 1.27.4\n",
+		"p/p.go":      src,
+		"p/p_test.go": "package p\n",
+	}
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func findAll(t *testing.T, src string) map[string]*mutation.Mutant {
+	t.Helper()
+	prog, err := mutation.Load(mutation.LoadConfig{Dir: writeModule(t, src), Patterns: []string{"./..."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]*mutation.Mutant{}
+	for _, s := range mutation.Find(prog, mutation.FindConfig{}) {
+		for _, m := range s.Mutants {
+			out[m.StableID] = m
+		}
+	}
+	return out
+}
+
+func TestStableIDsSurviveUnrelatedEdits(t *testing.T) {
+	base := "package p\n\nfunc Clamp(x, lo int) int {\n\tif x < lo {\n\t\treturn lo\n\t}\n\treturn x + 1\n}\n"
+	edited := strings.Replace(base, "package p\n", "package p\n\nfunc Other(a, b int) bool { return a < b && a+b > 0 }\n", 1)
+	before, after := findAll(t, base), findAll(t, edited)
+	for id, m := range before {
+		got := after[id]
+		if got == nil {
+			t.Errorf("%s disappeared after an unrelated edit", id)
+			continue
+		}
+		if got.Original() != m.Original() || got.Mutated() != m.Mutated() {
+			t.Errorf("%s now names a different mutant: %q", id, got.Mutated())
+		}
+	}
+}
+
+func TestViabilityAndSkips(t *testing.T) {
+	src := `package p
+
+type Num interface{ ~int | ~float64 }
+
+func F(s string, x int, f float64, xs []int) (string, int, float64) {
+	s += "x"
+	x *= 0
+	f *= 0
+	for _, v := range xs {
+		switch v {
+		case 1:
+			x++
+			continue
+		}
+	}
+	for {
+		switch x {
+		case 2:
+			break
+		}
+		return s, x * 0, f
+	}
+}
+`
+	got := findAll(t, src)
+	tests := map[string]struct {
+		status mutation.Status
+		absent bool
+	}{
+		"p/p.go:F:INVERT_ASSIGNMENTS#1": {status: mutation.NotViable}, // s -= "x"
+		"p/p.go:F:INVERT_ASSIGNMENTS#2": {status: mutation.NotViable}, // x /= 0
+		"p/p.go:F:INVERT_ASSIGNMENTS#3": {status: mutation.Pending},   // f /= 0 is legal
+		"p/p.go:F:ARITHMETIC_BASE#1":    {status: mutation.NotViable}, // x / 0
+		"p/p.go:F:INVERT_LOOPCTRL#1":    {status: mutation.Pending},   // the break in the second loop
+		"p/p.go:F:INVERT_LOOPCTRL#2":    {absent: true},               // the tail continue in a case is skipped
+		"p/p.go:Num:INVERT_BITWISE#1":   {absent: true},               // type set, not an operator
+	}
+	for id, tc := range tests {
+		m := got[id]
+		if tc.absent {
+			if m != nil {
+				t.Errorf("%s should not be a mutant", id)
+			}
+			continue
+		}
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Status != tc.status {
+			t.Errorf("%s: got %s, want %s (%s)", id, m.Status, tc.status, m.Reason)
+		}
+	}
+}
