@@ -1,0 +1,217 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/Broderick-Westrope/chimera/internal/gotest"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+)
+
+// classicCompileAllowance is added to a classic run's budget, since every
+// classic run compiles the package.
+const classicCompileAllowance = 2 * time.Minute
+
+// classic judges the mutants of sites the rewrite couldn't express by
+// rebuilding the package with each one, like gremlins does.
+func (e *engine) classic(ctx context.Context) {
+	type job struct {
+		pr *pkgRun
+		m  *mutation.Mutant
+	}
+	var jobs []job
+	for _, pr := range e.runs {
+		for _, s := range pr.sites {
+			reason := pr.fallback[s]
+			if reason == "" {
+				continue
+			}
+			for _, m := range s.Mutants {
+				if m.Status == mutation.NotViable {
+					continue
+				}
+				m.Engine = mutation.EngineClassic
+				m.Reason = reason
+				if !pr.hasTests {
+					m.Status = mutation.NotCovered
+					m.Reason = "the package has no tests"
+					continue
+				}
+				jobs = append(jobs, job{pr, m})
+			}
+		}
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	done := e.phase(fmt.Sprintf("classic engine (%d mutants)", len(jobs)))
+	defer done()
+	var fns []func()
+	for _, j := range jobs {
+		fns = append(fns, func() {
+			start := time.Now()
+			j.m.Status = e.classicJudge(ctx, j.pr, j.m, nil)
+			j.m.Duration = time.Since(start)
+		})
+	}
+	parallel(ctx, max(1, e.cfg.Workers/2), fns)
+}
+
+// classicJudge rebuilds the package with only this mutant applied and runs
+// the tests (all of them when tests is nil). A kill is confirmed by
+// repeating it.
+func (e *engine) classicJudge(ctx context.Context, pr *pkgRun, m *mutation.Mutant, tests []string) mutation.Status {
+	dir := filepath.Join(e.tmp, "classic-"+strconv.FormatInt(runCounter.Add(1), 10))
+	overlay, err := gotest.WriteOverlay(dir, map[string][]byte{m.Site.File.Path: m.MutatedSource()})
+	if err != nil {
+		m.Reason = err.Error()
+		return mutation.Flaky
+	}
+	testBudget := e.budget(pr, tests, 1)
+	if tests == nil {
+		testBudget = e.budget(pr, pr.tests, 1)
+	}
+	// go test's own -timeout fails a mutant that hangs, like the schemata
+	// engine's timeout; the process deadline only backstops the build.
+	budget := classicCompileAllowance + testBudget
+	args := []string{"test", "-count=1", "-vet=off", "-failfast", "-timeout", testBudget.String(), "-overlay", overlay}
+	if e.cfg.Tags != "" {
+		args = append(args, "-tags", e.cfg.Tags)
+	}
+	if tests != nil {
+		args = append(args, "-run", gotest.RunPattern(tests))
+	}
+	args = append(args, ".")
+	run := func() gotest.Result {
+		return gotest.Exec(ctx, pr.pkg.Dir, budget, nil, "go", args...)
+	}
+	res := run()
+	switch {
+	case res.Err != nil:
+		m.Reason = res.Err.Error()
+		return mutation.Flaky
+	case res.BuildFailed:
+		m.Reason = "the mutant does not compile"
+		return mutation.NotViable
+	case res.Passed:
+		return mutation.Lived
+	case res.TimedOut:
+		return mutation.TimedOut
+	}
+	m.KilledBy = res.FirstFail
+	if again := run(); again.Passed {
+		m.Reason = "the classic engine's kill did not repeat"
+		return mutation.Flaky
+	}
+	return mutation.Killed
+}
+
+// verify re-judges a stratified sample of schemata mutants with the classic
+// engine. Any mutant the engines disagree on after a second classic run is
+// reported, and fails the run.
+func (e *engine) verify(ctx context.Context) {
+	type candidate struct {
+		pr *pkgRun
+		m  *mutation.Mutant
+	}
+	var pool []candidate
+	for _, pr := range e.runs {
+		for _, s := range pr.sites {
+			for _, m := range s.Mutants {
+				if m.Engine != mutation.EngineSchemata || !pr.hasTests {
+					continue
+				}
+				switch m.Status {
+				case mutation.Killed, mutation.TimedOut, mutation.Lived, mutation.NotCovered:
+					pool = append(pool, candidate{pr, m})
+				}
+			}
+		}
+	}
+	rng := rand.New(rand.NewPCG(uint64(e.cfg.VerifySeed), 0x6368696d657261))
+	rng.Shuffle(len(pool), func(i, j int) { pool[i], pool[j] = pool[j], pool[i] })
+
+	// One per operator and form first, then the rest at random.
+	var sample []candidate
+	strata := map[string]bool{}
+	for _, c := range pool {
+		key := c.m.Operator.String() + "/" + c.m.Form
+		if !strata[key] && len(sample) < e.cfg.Verify {
+			strata[key] = true
+			sample = append(sample, c)
+		}
+	}
+	for _, c := range pool {
+		if len(sample) >= e.cfg.Verify {
+			break
+		}
+		if !slices.ContainsFunc(sample, func(s candidate) bool { return s.m == c.m }) {
+			sample = append(sample, c)
+		}
+	}
+	sort.Slice(sample, func(i, j int) bool { return sample[i].m.ID < sample[j].m.ID })
+
+	done := e.phase(fmt.Sprintf("verify (%d mutants)", len(sample)))
+	defer done()
+	var mu sync.Mutex
+	var fns []func()
+	for _, c := range sample {
+		fns = append(fns, func() {
+			var tests []string
+			if c.m.Status != mutation.NotCovered {
+				tests = c.pr.reach[c.m.ID]
+			}
+			// classicJudge records its own reason and killer; keep the
+			// schemata verdict's.
+			probe := *c.m
+			got := e.classicJudge(ctx, c.pr, &probe, tests)
+			if got.Detected() != c.m.Status.Detected() && got != mutation.Flaky {
+				got = e.classicJudge(ctx, c.pr, &probe, tests)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			e.report.Verified++
+			if got != mutation.Flaky && got.Detected() != c.m.Status.Detected() {
+				e.report.Disagreements = append(e.report.Disagreements, Disagreement{Mutant: c.m, Schemata: c.m.Status, Classic: got})
+			}
+		})
+	}
+	parallel(ctx, max(1, e.cfg.Workers/2), fns)
+}
+
+// measureOverhead times each package's whole suite as written and as
+// rewritten, to show what the guards cost.
+func (e *engine) measureOverhead(ctx context.Context) {
+	done := e.phase("overhead")
+	defer done()
+	for i, pr := range e.runs {
+		if !pr.hasTests {
+			continue
+		}
+		orig := filepath.Join(e.tmp, fmt.Sprintf("orig%d.test", i))
+		if ok, err := gotest.BuildTest(ctx, pr.pkg.Dir, "", orig, e.cfg.Tags); err != nil || !ok {
+			e.warn("could not build %s without the rewrite to measure overhead: %v", pr.pkg.Path, err)
+			continue
+		}
+		timeSuite := func(bin string) time.Duration {
+			res := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, nil, bin, "-test.count=1", "-test.paniconexit0")
+			return res.Wall
+		}
+		// Warm both binaries once so the first run's page faults and any
+		// OS binary scan don't count against either.
+		timeSuite(orig)
+		timeSuite(pr.bin)
+		e.report.Overheads = append(e.report.Overheads, Overhead{
+			Pkg:       pr.pkg.Path,
+			Original:  timeSuite(orig),
+			Rewritten: timeSuite(pr.bin),
+		})
+	}
+}

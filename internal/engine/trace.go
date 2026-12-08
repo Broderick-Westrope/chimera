@@ -1,0 +1,221 @@
+package engine
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Broderick-Westrope/chimera/internal/gotest"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/schemata"
+)
+
+// traceTimeout bounds one test's traced run; it only stops a test that
+// hangs with no mutant on.
+const traceTimeout = 10 * time.Minute
+
+type traceResult struct {
+	res gotest.Result
+	ids []int
+}
+
+// trace runs every test of every package alone against the rewritten
+// binary, recording the mutants each reaches and how long it takes.
+func (e *engine) trace(ctx context.Context) error {
+	done := e.phase("trace")
+	defer done()
+
+	type job struct {
+		pr   *pkgRun
+		test string
+	}
+	var jobs []job
+	for _, pr := range e.runs {
+		pr.reach = map[int][]string{}
+		pr.duration = map[string]time.Duration{}
+		pr.traced = map[string]bool{}
+		if !pr.hasTests {
+			continue
+		}
+		tests, err := gotest.ListTests(ctx, pr.bin, pr.pkg.Dir)
+		if err != nil {
+			return err
+		}
+		pr.tests = tests
+		for _, t := range e.testsToTrace(pr) {
+			jobs = append(jobs, job{pr, t})
+		}
+	}
+	fmt.Fprintf(e.log, "chimera: tracing %d tests\n", len(jobs))
+
+	var mu sync.Mutex
+	var fns []func()
+	for i, j := range jobs {
+		fns = append(fns, func() {
+			tr := e.traceTest(ctx, j.pr, j.test, i)
+			mu.Lock()
+			defer mu.Unlock()
+			e.recordTrace(j.pr, j.test, tr)
+		})
+	}
+	parallel(ctx, e.cfg.Workers, fns)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	for _, pr := range e.runs {
+		if err := e.triageFailures(ctx, pr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *engine) recordTrace(pr *pkgRun, test string, tr traceResult) {
+	pr.duration[test] = tr.res.Wall
+	if !tr.res.Passed || tr.res.Err != nil {
+		pr.failed = append(pr.failed, test)
+		return
+	}
+	pr.traced[test] = true
+	for _, id := range tr.ids {
+		if !slices.Contains(pr.reach[id], test) {
+			pr.reach[id] = append(pr.reach[id], test)
+		}
+	}
+}
+
+func (e *engine) traceTest(ctx context.Context, pr *pkgRun, test string, n int) traceResult {
+	file := filepath.Join(e.tmp, fmt.Sprintf("trace-%d-%d", n, time.Now().UnixNano()))
+	defer os.Remove(file)
+	res := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, []string{schemata.EnvTrace + "=" + file},
+		pr.bin, "-test.run", gotest.RunPattern([]string{test}), "-test.count=1", "-test.paniconexit0",
+		"-test.timeout="+(traceTimeout+time.Minute).String())
+	if res.NoTests {
+		res.Passed = false
+		res.Err = fmt.Errorf("test %s ran nothing", test)
+	}
+	return traceResult{res: res, ids: readIDs(file)}
+}
+
+func readIDs(path string) []int {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var ids []int
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if id, err := strconv.Atoi(strings.TrimSpace(sc.Text())); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// triageFailures decides what a test that failed in the trace means. A
+// flake is re-traced. A test that also fails without the rewrite stops the
+// run (or is dropped with --skip-failing-tests). A test the rewrite broke
+// has its culprit sites found and sent to the classic engine.
+func (e *engine) triageFailures(ctx context.Context, pr *pkgRun) error {
+	failed := pr.failed
+	pr.failed = nil
+	for i, test := range failed {
+		tr := e.traceTest(ctx, pr, test, 1_000_000+i)
+		if tr.res.Passed {
+			e.recordTrace(pr, test, tr)
+			continue
+		}
+		orig := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, nil, "go", "test", "-count=1", "-vet=off",
+			"-run", gotest.RunPattern([]string{test}), ".")
+		if !orig.Passed {
+			if e.cfg.SkipFailingTests {
+				e.warn("%s: %s fails without any mutant, so it was left out", pr.pkg.Path, test)
+				pr.tests = slices.DeleteFunc(pr.tests, func(t string) bool { return t == test })
+				continue
+			}
+			return fmt.Errorf("%s: %s fails without any mutant, so no verdict could be trusted (fix it, or pass --skip-failing-tests):\n%s",
+				pr.pkg.Path, test, tail(orig.Output, 40))
+		}
+
+		reached := map[int]bool{}
+		for _, id := range tr.ids {
+			reached[id] = true
+		}
+		var candidates []*mutation.Site
+		for _, s := range e.schemataSites(pr) {
+			for _, m := range s.Mutants {
+				if reached[m.ID] {
+					candidates = append(candidates, s)
+					break
+				}
+			}
+		}
+		if len(candidates) == 0 {
+			candidates = e.schemataSites(pr)
+		}
+		fmt.Fprintf(e.log, "chimera: %s: the rewrite breaks %s; bisecting %d sites\n", pr.pkg.Path, test, len(candidates))
+		culprits := bisect(candidates, func(exclude []*mutation.Site) bool {
+			if _, err := e.rebuild(ctx, pr, exclude); err != nil {
+				return false
+			}
+			return e.traceTest(ctx, pr, test, 2_000_000).res.Passed
+		})
+		if culprits == nil {
+			e.warn("%s: the rewrite breaks %s and bisection found no culprit, so the %d sites it reaches go to the classic engine", pr.pkg.Path, test, len(candidates))
+			culprits = candidates
+		}
+		for _, s := range culprits {
+			pr.fallback[s] = "the rewrite made " + test + " fail with no mutant on"
+		}
+		if _, err := e.rebuild(ctx, pr, nil); err != nil {
+			return fmt.Errorf("rebuild %s without the sites that broke %s: %w", pr.pkg.Path, test, err)
+		}
+		tr = e.traceTest(ctx, pr, test, 3_000_000+i)
+		if !tr.res.Passed {
+			return fmt.Errorf("%s: %s still fails after removing the sites that broke it:\n%s", pr.pkg.Path, test, tail(tr.res.Output, 40))
+		}
+		e.recordTrace(pr, test, tr)
+	}
+	return nil
+}
+
+func tail(s string, lines int) string {
+	parts := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(parts) > lines {
+		parts = parts[len(parts)-lines:]
+	}
+	return strings.Join(parts, "\n")
+}
+
+// testsToTrace is every test, or for --mutant with a usable cache only the
+// tests that could reach the mutant now.
+func (e *engine) testsToTrace(pr *pkgRun) []string {
+	if e.cfg.Mutant == "" || e.cache == nil {
+		return pr.tests
+	}
+	var m *mutation.Mutant
+	for _, s := range pr.sites {
+		if len(s.Mutants) > 0 {
+			m = s.Mutants[0]
+		}
+	}
+	if m == nil {
+		return pr.tests
+	}
+	tests, ok := e.cache.testsFor(pr.pkg, m.StableID, pr.tests)
+	if !ok {
+		fmt.Fprintf(e.log, "chimera: the package changed since the last run, so every test is traced\n")
+		return pr.tests
+	}
+	fmt.Fprintf(e.log, "chimera: tracing %d of %d tests, from the last run's reach and changed test files\n", len(tests), len(pr.tests))
+	return tests
+}

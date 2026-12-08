@@ -1,0 +1,299 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/Broderick-Westrope/chimera/internal/gotest"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/schemata"
+)
+
+// stageOneSize is how many of the fastest reaching tests a mutant tries
+// alone before the rest.
+const stageOneSize = 3
+
+// maxSplitStage is the largest stage whose tests are run one by one when
+// they interfere with each other.
+const maxSplitStage = 20
+
+// retryMultiplier stretches the budget of a timed-out mutant that looked
+// starved rather than stuck.
+const retryMultiplier = 4
+
+type stageKind int
+
+const (
+	stagePassed stageKind = iota
+	stageKilled
+	stageTimedOut
+	stageStarved
+	stageFlaky
+	stageError
+)
+
+type stageOutcome struct {
+	kind     stageKind
+	killedBy string
+	reason   string
+}
+
+var runCounter atomic.Int64
+
+// execute judges every mutant in the schemata: NOT COVERED without
+// running anything if no test reaches it, otherwise by staged test runs.
+func (e *engine) execute(ctx context.Context) {
+	done := e.phase("execute")
+	defer done()
+
+	type job struct {
+		pr *pkgRun
+		m  *mutation.Mutant
+	}
+	var jobs []job
+	for _, pr := range e.runs {
+		for _, s := range pr.sites {
+			if pr.fallback[s] != "" {
+				continue
+			}
+			for _, m := range s.Mutants {
+				if m.Status == mutation.NotViable {
+					continue
+				}
+				m.Engine = mutation.EngineSchemata
+				if !pr.hasTests {
+					m.Status = mutation.NotCovered
+					m.Reason = "the package has no tests"
+					continue
+				}
+				if len(pr.reach[m.ID]) == 0 {
+					m.Status = mutation.NotCovered
+					continue
+				}
+				jobs = append(jobs, job{pr, m})
+			}
+		}
+	}
+	fmt.Fprintf(e.log, "chimera: judging %d mutants on %d workers\n", len(jobs), e.cfg.Workers)
+
+	var finished atomic.Int64
+	progress := e.progress(len(jobs), &finished)
+	defer progress()
+
+	var retry []job
+	var retryMu = make(chan struct{}, 1)
+	retryMu <- struct{}{}
+	var fns []func()
+	for _, j := range jobs {
+		fns = append(fns, func() {
+			if !e.evaluate(ctx, j.pr, j.m, 1) {
+				<-retryMu
+				retry = append(retry, j)
+				retryMu <- struct{}{}
+			}
+			finished.Add(1)
+		})
+	}
+	parallel(ctx, e.cfg.Workers, fns)
+
+	if len(retry) > 0 && ctx.Err() == nil {
+		fmt.Fprintf(e.log, "chimera: retrying %d mutants that timed out while the machine looked busy\n", len(retry))
+		fns = fns[:0]
+		for _, j := range retry {
+			fns = append(fns, func() { e.evaluate(ctx, j.pr, j.m, retryMultiplier) })
+		}
+		parallel(ctx, max(1, e.cfg.Workers/2), fns)
+	}
+}
+
+// progress prints a line every few seconds until the returned func runs.
+func (e *engine) progress(total int, finished *atomic.Int64) func() {
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				fmt.Fprintf(e.log, "chimera: %d/%d mutants judged\n", finished.Load(), total)
+			}
+		}
+	}()
+	return func() { close(stop) }
+}
+
+// evaluate judges one mutant. It returns false when the mutant timed out
+// on a machine that looked starved and should be retried with a longer
+// budget once the pool has drained.
+func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, multiplier float64) bool {
+	start := time.Now()
+	defer func() { m.Duration = time.Since(start) }()
+
+	tests := slices.Clone(pr.reach[m.ID])
+	slices.SortStableFunc(tests, func(a, b string) int {
+		return int(pr.duration[a] - pr.duration[b])
+	})
+	stages := [][]string{tests}
+	if len(tests) > stageOneSize {
+		stages = [][]string{tests[:stageOneSize], tests[stageOneSize:]}
+	}
+	m.TestsRun = nil
+	for i, stage := range stages {
+		m.TestsRun = append(m.TestsRun, stage...)
+		out := e.judgeStage(ctx, pr, m.ID, stage, multiplier)
+		if i == 0 && multiplier == 1 {
+			e.statsMu.Lock()
+			e.report.StageOneTried++
+			if out.kind == stageKilled {
+				e.report.StageOneKilled++
+			}
+			e.statsMu.Unlock()
+		}
+		switch out.kind {
+		case stagePassed:
+			continue
+		case stageKilled:
+			m.Status = mutation.Killed
+			m.KilledBy = out.killedBy
+			return true
+		case stageTimedOut:
+			m.Status = mutation.TimedOut
+			m.Reason = out.reason
+			return true
+		case stageStarved:
+			return false
+		case stageFlaky:
+			m.Status = mutation.Flaky
+			m.Reason = out.reason
+			return true
+		case stageError:
+			m.Status = mutation.Flaky
+			m.Reason = "could not run the tests: " + out.reason
+			return true
+		}
+	}
+	m.Status = mutation.Lived
+	return true
+}
+
+type stageRun struct {
+	res     gotest.Result
+	reached bool
+}
+
+func (e *engine) budget(pr *pkgRun, tests []string, multiplier float64) time.Duration {
+	var sum time.Duration
+	for _, t := range tests {
+		sum += pr.duration[t]
+	}
+	return time.Duration(multiplier*e.cfg.TimeoutCoefficient*float64(sum)) + 2*time.Second
+}
+
+// runStage runs the tests against the binary with mutant id on (0 for
+// none) and reports whether the mutant's guard ran.
+func (e *engine) runStage(ctx context.Context, pr *pkgRun, id int, tests []string, multiplier float64) stageRun {
+	timeout := e.budget(pr, tests, multiplier)
+	reachedFile := filepath.Join(e.tmp, "reached-"+strconv.FormatInt(runCounter.Add(1), 10))
+	defer os.Remove(reachedFile)
+	env := []string{schemata.EnvReached + "=" + reachedFile}
+	if id != 0 {
+		env = append(env, schemata.EnvMutant+"="+strconv.Itoa(id))
+	}
+	res := gotest.Exec(ctx, pr.pkg.Dir, timeout, env, pr.bin,
+		"-test.run", gotest.RunPattern(tests), "-test.count=1", "-test.failfast", "-test.paniconexit0",
+		"-test.timeout="+(timeout+30*time.Second).String())
+	_, err := os.Stat(reachedFile)
+	return stageRun{res: res, reached: err == nil}
+}
+
+// judgeStage runs one stage and confirms any kill before trusting it: the
+// failure must repeat, and the same tests must pass with no mutant on.
+// Tests that interfere with each other are split up and run alone.
+func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []string, multiplier float64) stageOutcome {
+	first := e.runStage(ctx, pr, id, tests, multiplier)
+	if out, done := e.settled(first, multiplier); done {
+		return out
+	}
+	second := e.runStage(ctx, pr, id, tests, multiplier)
+	if out, done := e.settled(second, multiplier); done {
+		// The first failure didn't repeat, so it was a flake.
+		return out
+	}
+	killedBy := first.res.FirstFail
+	if killedBy == "" {
+		killedBy = second.res.FirstFail
+	}
+	if first.reached || second.reached {
+		if e.baseline(ctx, pr, tests).Passed {
+			return stageOutcome{kind: stageKilled, killedBy: killedBy}
+		}
+	}
+
+	// Either the tests fail together even with no mutant on, or failfast
+	// stopped before any test reached the mutant. Judge each test alone.
+	if len(tests) > maxSplitStage {
+		return stageOutcome{kind: stageFlaky, reason: fmt.Sprintf(
+			"the %d tests in this stage fail together without the mutant, or stop before reaching it, and are too many to run one by one", len(tests))}
+	}
+	if len(tests) == 1 {
+		return stageOutcome{kind: stageFlaky, reason: tests[0] + " fails with the mutant but never reaches it"}
+	}
+	for _, t := range tests {
+		alone := e.runStage(ctx, pr, id, []string{t}, multiplier)
+		if alone.res.TimedOut {
+			if out, done := e.settled(alone, multiplier); done {
+				return out
+			}
+			continue
+		}
+		if !alone.res.Passed && alone.reached {
+			return stageOutcome{kind: stageKilled, killedBy: t}
+		}
+	}
+	return stageOutcome{kind: stagePassed}
+}
+
+// settled turns a run that passed or timed out into an outcome. A failure
+// is left to the caller, which must confirm it.
+func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) {
+	res := run.res
+	switch {
+	case res.Err != nil:
+		return stageOutcome{kind: stageError, reason: res.Err.Error()}, true
+	case res.NoTests:
+		return stageOutcome{kind: stageError, reason: "the stage ran no tests"}, true
+	case res.Passed:
+		return stageOutcome{kind: stagePassed}, true
+	case res.TimedOut:
+		if res.Spinning || multiplier > 1 {
+			return stageOutcome{kind: stageTimedOut, reason: fmt.Sprintf("ran past %s", res.Wall.Round(time.Millisecond))}, true
+		}
+		return stageOutcome{kind: stageStarved}, true
+	}
+	return stageOutcome{}, false
+}
+
+// baseline runs the tests with no mutant on, once per set of tests.
+func (e *engine) baseline(ctx context.Context, pr *pkgRun, tests []string) gotest.Result {
+	key := strings.Join(tests, "|")
+	pr.mu.Lock()
+	res, ok := pr.baselineOff[key]
+	pr.mu.Unlock()
+	if ok {
+		return res
+	}
+	res = e.runStage(ctx, pr, 0, tests, 2).res
+	pr.mu.Lock()
+	pr.baselineOff[key] = res
+	pr.mu.Unlock()
+	return res
+}

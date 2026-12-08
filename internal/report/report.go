@@ -1,0 +1,217 @@
+// Package report prints a run's results for people and for tools.
+package report
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Broderick-Westrope/chimera/internal/engine"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+)
+
+// Text writes a summary, then every mutant that needs attention.
+func Text(w io.Writer, r *engine.Report) {
+	for _, warning := range r.Warnings {
+		fmt.Fprintf(w, "warning: %s\n", warning)
+	}
+	if len(r.Warnings) > 0 {
+		fmt.Fprintln(w)
+	}
+
+	counts := map[mutation.Status]int{}
+	engines := map[mutation.Engine]int{}
+	for _, m := range r.Mutants {
+		counts[m.Status]++
+		if m.Status != mutation.NotViable {
+			engines[m.Engine]++
+		}
+	}
+	attention := sorted(r.Mutants, func(m *mutation.Mutant) bool {
+		switch m.Status {
+		case mutation.Lived, mutation.NotCovered, mutation.Flaky:
+			return true
+		}
+		return false
+	})
+	for _, m := range attention {
+		pos := m.Site.Position()
+		fmt.Fprintf(w, "%-11s %s:%d:%d %s\n", m.Status, m.Site.File.Rel, pos.Line, pos.Column, m.Operator)
+		fmt.Fprintf(w, "            id: %s\n", m.StableID)
+		fmt.Fprintf(w, "            - %s\n", strings.TrimSpace(m.Original()))
+		fmt.Fprintf(w, "            + %s\n", strings.TrimSpace(m.Mutated()))
+		if len(m.TestsRun) > 0 && m.Status == mutation.Lived {
+			fmt.Fprintf(w, "            reached by %s\n", summarise(m.TestsRun, 5))
+		}
+		if m.Reason != "" && m.Status != mutation.NotCovered {
+			fmt.Fprintf(w, "            %s\n", m.Reason)
+		}
+	}
+	if len(attention) > 0 {
+		fmt.Fprintln(w)
+	}
+
+	for _, d := range r.Disagreements {
+		pos := d.Mutant.Site.Position()
+		fmt.Fprintf(w, "DISAGREE    %s:%d:%d %s: schemata %s, classic %s\n", d.Mutant.Site.File.Rel, pos.Line, pos.Column, d.Mutant.StableID, d.Schemata, d.Classic)
+	}
+
+	fmt.Fprintf(w, "Killed: %d, Lived: %d, Not covered: %d, Timed out: %d, Flaky: %d, Not viable: %d\n",
+		counts[mutation.Killed], counts[mutation.Lived], counts[mutation.NotCovered],
+		counts[mutation.TimedOut], counts[mutation.Flaky], counts[mutation.NotViable])
+	judged := counts[mutation.Killed] + counts[mutation.Lived] + counts[mutation.TimedOut]
+	if judged > 0 {
+		fmt.Fprintf(w, "Test efficacy: %.2f%%\n", 100*float64(counts[mutation.Killed]+counts[mutation.TimedOut])/float64(judged))
+	}
+	runnable := judged + counts[mutation.NotCovered]
+	if runnable > 0 {
+		fmt.Fprintf(w, "Mutator coverage: %.2f%%\n", 100*float64(judged)/float64(runnable))
+	}
+	fmt.Fprintf(w, "Engines: %d schemata, %d classic\n", engines[mutation.EngineSchemata], engines[mutation.EngineClassic])
+	if r.StageOneTried > 0 {
+		fmt.Fprintf(w, "Stage one killed %d of %d mutants (%.0f%%)\n", r.StageOneKilled, r.StageOneTried, 100*float64(r.StageOneKilled)/float64(r.StageOneTried))
+	}
+	if r.Verified > 0 {
+		fmt.Fprintf(w, "Verified %d mutants against the classic engine: %d disagreements\n", r.Verified, len(r.Disagreements))
+	}
+	for _, o := range r.Overheads {
+		fmt.Fprintf(w, "Overhead %s: original suite %s, rewritten %s (%.2fx)\n", o.Pkg,
+			o.Original.Round(time.Millisecond), o.Rewritten.Round(time.Millisecond), float64(o.Rewritten)/float64(o.Original))
+	}
+	var phases []string
+	for _, p := range r.Phases {
+		phases = append(phases, fmt.Sprintf("%s %s", p.Name, p.Duration.Round(time.Millisecond)))
+	}
+	fmt.Fprintf(w, "Time: %s on %d workers (%s)\n", r.Total.Round(time.Millisecond), r.Workers, strings.Join(phases, ", "))
+}
+
+func summarise(items []string, n int) string {
+	if len(items) <= n {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(items[:n], ", "), len(items)-n)
+}
+
+func sorted(ms []*mutation.Mutant, keep func(*mutation.Mutant) bool) []*mutation.Mutant {
+	var out []*mutation.Mutant
+	for _, m := range ms {
+		if keep(m) {
+			out = append(out, m)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i].Site.Position(), out[j].Site.Position()
+		if out[i].Site.File.Rel != out[j].Site.File.Rel {
+			return out[i].Site.File.Rel < out[j].Site.File.Rel
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Column < b.Column
+	})
+	return out
+}
+
+type jsonReport struct {
+	SchemaVersion  int            `json:"schema_version"`
+	Module         string         `json:"module"`
+	ElapsedSeconds float64        `json:"elapsed_seconds"`
+	Workers        int            `json:"workers"`
+	Phases         []jsonPhase    `json:"phases"`
+	StageOne       jsonStageOne   `json:"stage_one"`
+	Verified       int            `json:"verified"`
+	Disagreements  []string       `json:"disagreements"`
+	Warnings       []string       `json:"warnings"`
+	Counts         map[string]int `json:"counts"`
+	Mutants        []jsonMutant   `json:"mutants"`
+}
+
+type jsonPhase struct {
+	Name    string  `json:"name"`
+	Seconds float64 `json:"seconds"`
+}
+
+type jsonStageOne struct {
+	Tried  int `json:"tried"`
+	Killed int `json:"killed"`
+}
+
+type jsonMutant struct {
+	ID              string   `json:"id"`
+	Status          string   `json:"status"`
+	Type            string   `json:"type"`
+	Package         string   `json:"package"`
+	File            string   `json:"file"`
+	Function        string   `json:"function"`
+	Line            int      `json:"line"`
+	Column          int      `json:"column"`
+	Original        string   `json:"original"`
+	Mutated         string   `json:"mutated"`
+	Engine          string   `json:"engine,omitempty"`
+	Form            string   `json:"form,omitempty"`
+	TestsReached    []string `json:"tests_reached,omitempty"`
+	TestsRun        []string `json:"tests_run,omitempty"`
+	KilledBy        string   `json:"killed_by,omitempty"`
+	Reason          string   `json:"reason,omitempty"`
+	DurationSeconds float64  `json:"duration_seconds,omitempty"`
+}
+
+// JSON writes every mutant, for agents and scripts.
+func JSON(path string, r *engine.Report) error {
+	out := jsonReport{
+		SchemaVersion:  1,
+		Module:         r.ModuleDir,
+		ElapsedSeconds: r.Total.Seconds(),
+		Workers:        r.Workers,
+		StageOne:       jsonStageOne{Tried: r.StageOneTried, Killed: r.StageOneKilled},
+		Verified:       r.Verified,
+		Warnings:       r.Warnings,
+		Counts:         map[string]int{},
+		Disagreements:  []string{},
+	}
+	for _, p := range r.Phases {
+		out.Phases = append(out.Phases, jsonPhase{Name: p.Name, Seconds: p.Duration.Seconds()})
+	}
+	for _, d := range r.Disagreements {
+		out.Disagreements = append(out.Disagreements, fmt.Sprintf("%s: schemata %s, classic %s", d.Mutant.StableID, d.Schemata, d.Classic))
+	}
+	for _, m := range sorted(r.Mutants, func(*mutation.Mutant) bool { return true }) {
+		pos := m.Site.Position()
+		out.Counts[m.Status.String()]++
+		out.Mutants = append(out.Mutants, jsonMutant{
+			ID:              m.StableID,
+			Status:          m.Status.String(),
+			Type:            m.Operator.String(),
+			Package:         m.Site.File.Pkg.Path,
+			File:            m.Site.File.Rel,
+			Function:        m.Site.Func,
+			Line:            pos.Line,
+			Column:          pos.Column,
+			Original:        m.Original(),
+			Mutated:         m.Mutated(),
+			Engine:          string(m.Engine),
+			Form:            m.Form,
+			TestsReached:    r.Reached[m.StableID],
+			TestsRun:        m.TestsRun,
+			KilledBy:        m.KilledBy,
+			Reason:          m.Reason,
+			DurationSeconds: m.Duration.Seconds(),
+		})
+	}
+	data, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode report: %w", err)
+	}
+	if path == "-" {
+		_, err = os.Stdout.Write(append(data, '\n'))
+		return err
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("write report: %w", err)
+	}
+	return nil
+}

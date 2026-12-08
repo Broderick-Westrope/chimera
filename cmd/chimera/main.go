@@ -1,5 +1,171 @@
+// Command chimera is a fast mutation tester for Go. It compiles every
+// mutant of a package into one test binary and switches them on one at a
+// time, running only the tests that reach each mutant.
 package main
 
-import _ "golang.org/x/tools/go/packages"
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 
-func main() {}
+	"github.com/Broderick-Westrope/chimera/internal/engine"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/report"
+)
+
+const usage = `Usage: chimera run [flags] [packages]
+
+Mutation-tests the packages (default ./...) and exits 1 when a mutant
+lives, isn't covered, or can't be judged.
+
+Flags:
+`
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) == 0 || args[0] != "run" {
+		fmt.Fprint(os.Stderr, usage)
+		newFlags(&options{}).PrintDefaults()
+		return 2
+	}
+	var opts options
+	fs := newFlags(&opts)
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, usage)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	cfg, err := opts.config(fs.Args())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rep, err := engine.Run(ctx, cfg)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			fmt.Fprintln(os.Stderr, "chimera: interrupted")
+			return 130
+		}
+		fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
+		return 2
+	}
+	report.Text(os.Stdout, rep)
+	if opts.json != "" {
+		if err := report.JSON(opts.json, rep); err != nil {
+			fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
+			return 2
+		}
+	}
+	if rep.Failed() && !opts.noFail {
+		return 1
+	}
+	return 0
+}
+
+type options struct {
+	diff        string
+	mutant      string
+	workers     int
+	coefficient float64
+	tags        string
+	operators   string
+	disable     string
+	skipFailing bool
+	verify      int
+	verifySeed  int64
+	overhead    bool
+	json        string
+	noFail      bool
+	noCache     bool
+	quiet       bool
+	dir         string
+}
+
+func newFlags(o *options) *flag.FlagSet {
+	fs := flag.NewFlagSet("chimera run", flag.ContinueOnError)
+	fs.StringVar(&o.diff, "diff", "", "mutate only lines added since the merge base with this git `ref`")
+	fs.StringVar(&o.mutant, "mutant", "", "re-judge only the mutant with this stable `id` (or a unique prefix)")
+	fs.IntVar(&o.workers, "workers", 0, "test processes to run at once (default: number of CPUs)")
+	fs.Float64Var(&o.coefficient, "timeout-coefficient", 5, "a stage times out after this many times its tests' traced duration, plus 2s")
+	fs.StringVar(&o.tags, "tags", "", "build `tags` to pass to the go command")
+	fs.StringVar(&o.operators, "operators", "", "comma-separated operators to enable (default: all eleven)")
+	fs.StringVar(&o.disable, "disable", "", "comma-separated operators to disable")
+	fs.BoolVar(&o.skipFailing, "skip-failing-tests", false, "leave out tests that fail with no mutant instead of stopping")
+	fs.IntVar(&o.verify, "verify", 0, "re-judge `n` schemata mutants with the classic engine and fail on any disagreement")
+	fs.Int64Var(&o.verifySeed, "verify-seed", 1, "seed for --verify's sample")
+	fs.BoolVar(&o.overhead, "overhead", false, "time each package's whole suite with and without the rewrite")
+	fs.StringVar(&o.json, "json", "", "write every mutant as JSON to this `file` (- for stdout)")
+	fs.BoolVar(&o.noFail, "no-fail", false, "exit 0 after a complete run even if mutants survive")
+	fs.BoolVar(&o.noCache, "no-cache", false, "don't read or write the last-run cache --mutant uses")
+	fs.BoolVar(&o.quiet, "quiet", false, "don't print progress")
+	fs.StringVar(&o.dir, "C", "", "run as if started in `dir`")
+	return fs
+}
+
+func (o *options) config(patterns []string) (engine.Config, error) {
+	cfg := engine.Config{
+		Dir:                o.dir,
+		Patterns:           patterns,
+		Diff:               o.diff,
+		Mutant:             o.mutant,
+		Workers:            o.workers,
+		TimeoutCoefficient: o.coefficient,
+		Tags:               o.tags,
+		SkipFailingTests:   o.skipFailing,
+		Verify:             o.verify,
+		VerifySeed:         o.verifySeed,
+		Overhead:           o.overhead,
+		NoCache:            o.noCache,
+		Log:                os.Stderr,
+	}
+	if o.quiet {
+		cfg.Log = nil
+	}
+	if o.operators != "" || o.disable != "" {
+		enabled := map[mutation.Operator]bool{}
+		if o.operators == "" {
+			for _, op := range mutation.AllOperators() {
+				enabled[op] = true
+			}
+		}
+		for _, name := range splitList(o.operators) {
+			op, err := mutation.ParseOperator(name)
+			if err != nil {
+				return cfg, err
+			}
+			enabled[op] = true
+		}
+		for _, name := range splitList(o.disable) {
+			op, err := mutation.ParseOperator(name)
+			if err != nil {
+				return cfg, err
+			}
+			delete(enabled, op)
+		}
+		cfg.Operators = enabled
+	}
+	return cfg, nil
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}

@@ -1,0 +1,238 @@
+// Package gotest runs the go command and compiled test binaries.
+package gotest
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// WriteOverlay writes files into dir and returns the path of an overlay
+// file mapping each original path to its copy, for go's -overlay flag.
+func WriteOverlay(dir string, files map[string][]byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("create overlay directory: %w", err)
+	}
+	replace := map[string]string{}
+	i := 0
+	for path, src := range files {
+		copyPath := filepath.Join(dir, fmt.Sprintf("%d_%s", i, filepath.Base(path)))
+		i++
+		if err := os.WriteFile(copyPath, src, 0o644); err != nil {
+			return "", fmt.Errorf("write overlay file for %s: %w", path, err)
+		}
+		replace[path] = copyPath
+	}
+	data, err := json.Marshal(map[string]map[string]string{"Replace": replace})
+	if err != nil {
+		return "", fmt.Errorf("encode overlay: %w", err)
+	}
+	overlay := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(overlay, data, 0o644); err != nil {
+		return "", fmt.Errorf("write overlay: %w", err)
+	}
+	return overlay, nil
+}
+
+// BuildError is a build that failed, with the go command's output.
+type BuildError struct {
+	Pkg    string
+	Output string
+}
+
+func (e *BuildError) Error() string {
+	return fmt.Sprintf("build tests of %s:\n%s", e.Pkg, e.Output)
+}
+
+// BuildTest compiles the test binary of the package in pkgDir to out, with
+// an optional overlay. It returns false when the package has no tests.
+func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string) (bool, error) {
+	args := []string{"test", "-c", "-vet=off", "-o", out}
+	if overlay != "" {
+		args = append(args, "-overlay", overlay)
+	}
+	if tags != "" {
+		args = append(args, "-tags", tags)
+	}
+	args = append(args, ".")
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Dir = pkgDir
+	cmd.Env = cleanEnv(nil)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, &BuildError{Pkg: pkgDir, Output: string(output)}
+	}
+	if _, err := os.Stat(out); err != nil {
+		return false, nil
+	}
+	return true, nil
+}
+
+// ListTests returns the tests, examples and fuzz targets a test binary
+// runs, without benchmarks.
+func ListTests(ctx context.Context, bin, dir string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, bin, "-test.list", ".")
+	cmd.Dir = dir
+	cmd.Env = cleanEnv(nil)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("list tests of %s: %w", bin, err)
+	}
+	var names []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Benchmark") {
+			continue
+		}
+		if strings.HasPrefix(line, "Test") || strings.HasPrefix(line, "Example") || strings.HasPrefix(line, "Fuzz") {
+			names = append(names, line)
+		}
+	}
+	return names, nil
+}
+
+// Result is how a process ended.
+type Result struct {
+	Passed   bool
+	TimedOut bool
+	// Spinning is true for a timed-out process that used most of its wall
+	// time on the CPU, which suggests an infinite loop rather than a
+	// starved machine.
+	Spinning bool
+	// NoTests is true when the test binary ran nothing, which means the
+	// selection was wrong.
+	NoTests     bool
+	BuildFailed bool
+	Wall        time.Duration
+	CPU         time.Duration
+	// FirstFail is the first top-level test that printed --- FAIL.
+	FirstFail string
+	Output    string
+	Err       error
+}
+
+const maxOutput = 256 << 10
+
+var failLine = regexp.MustCompile(`(?m)^\s*--- FAIL: ([^\s/]+)`)
+
+// Exec runs a command in its own process group with a timeout, and kills
+// the whole group when it ends so no test child outlives it.
+func Exec(ctx context.Context, dir string, timeout time.Duration, env []string, name string, args ...string) Result {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	cmd.Env = cleanEnv(env)
+	var out limitedBuffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return Result{Err: fmt.Errorf("start %s: %w", name, err)}
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var waitErr error
+	timedOut := false
+	select {
+	case waitErr = <-done:
+	case <-timer.C:
+		timedOut = true
+		killGroup(cmd)
+		waitErr = <-done
+	case <-ctx.Done():
+		killGroup(cmd)
+		<-done
+		return Result{Err: ctx.Err()}
+	}
+	killGroup(cmd)
+
+	res := Result{Wall: time.Since(start), Output: out.String(), TimedOut: timedOut}
+	if cmd.ProcessState != nil {
+		res.CPU = cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
+	}
+	if timedOut {
+		res.Spinning = res.CPU >= res.Wall/2
+		return res
+	}
+	if m := failLine.FindStringSubmatch(res.Output); m != nil {
+		res.FirstFail = m[1]
+	}
+	res.NoTests = strings.Contains(res.Output, "testing: warning: no tests to run")
+	res.BuildFailed = strings.Contains(res.Output, "[build failed]") || strings.Contains(res.Output, "[setup failed]")
+	var exitErr *exec.ExitError
+	switch {
+	case waitErr == nil:
+		res.Passed = true
+	case errors.As(waitErr, &exitErr):
+		res.Passed = false
+	default:
+		res.Err = waitErr
+	}
+	return res
+}
+
+func killGroup(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// cleanEnv is the inherited environment without Chimera's own variables,
+// plus extra.
+func cleanEnv(extra []string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "CHIMERA_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, extra...)
+}
+
+// limitedBuffer keeps the first maxOutput bytes of a process's output.
+type limitedBuffer struct {
+	buf bytes.Buffer
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := maxOutput - b.buf.Len(); room > 0 {
+		if len(p) > room {
+			b.buf.Write(p[:room])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
+
+// RunPattern is a -test.run pattern matching exactly the named top-level
+// tests.
+func RunPattern(tests []string) string {
+	quoted := make([]string, len(tests))
+	for i, t := range tests {
+		quoted[i] = regexp.QuoteMeta(t)
+	}
+	return "^(" + strings.Join(quoted, "|") + ")$"
+}

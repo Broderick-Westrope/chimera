@@ -1,0 +1,467 @@
+// Package engine runs a mutation test: it finds mutants, builds the
+// schemata, traces which tests reach each mutant, and judges every mutant.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/Broderick-Westrope/chimera/internal/diff"
+	"github.com/Broderick-Westrope/chimera/internal/gotest"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/schemata"
+)
+
+// Config says what to mutate and how.
+type Config struct {
+	Dir      string
+	Patterns []string
+	// Diff limits mutants to lines added since this git ref.
+	Diff string
+	// Mutant re-judges only the mutant with this stable ID (or a unique
+	// prefix of one).
+	Mutant             string
+	Workers            int
+	TimeoutCoefficient float64
+	Tags               string
+	Operators          map[mutation.Operator]bool
+	SkipFailingTests   bool
+	// Verify re-judges this many schemata mutants with the classic engine.
+	Verify     int
+	VerifySeed int64
+	// Overhead times each package's whole suite, original and rewritten.
+	Overhead bool
+	// NoCache skips reading and writing the last-run cache.
+	NoCache bool
+	Log     io.Writer
+}
+
+// Phase is how long one part of the run took.
+type Phase struct {
+	Name     string
+	Duration time.Duration
+}
+
+// Disagreement is a mutant the two engines judged differently.
+type Disagreement struct {
+	Mutant   *mutation.Mutant
+	Schemata mutation.Status
+	Classic  mutation.Status
+}
+
+// Overhead compares a package's whole suite before and after the rewrite.
+type Overhead struct {
+	Pkg       string
+	Original  time.Duration
+	Rewritten time.Duration
+}
+
+// Report is the outcome of a run.
+type Report struct {
+	ModuleDir      string
+	Mutants        []*mutation.Mutant
+	Phases         []Phase
+	Total          time.Duration
+	Workers        int
+	StageOneTried  int
+	StageOneKilled int
+	Verified       int
+	Disagreements  []Disagreement
+	Overheads      []Overhead
+	Warnings       []string
+	// Reached maps a mutant's stable ID to the tests that reached it.
+	Reached map[string][]string
+}
+
+// Failed reports whether the run should fail CI: any mutant the tests
+// didn't catch or couldn't judge, or a disagreement between engines.
+func (r *Report) Failed() bool {
+	if len(r.Disagreements) > 0 {
+		return true
+	}
+	for _, m := range r.Mutants {
+		switch m.Status {
+		case mutation.Lived, mutation.NotCovered, mutation.Flaky:
+			return true
+		}
+	}
+	return false
+}
+
+// pkgRun is one package's state through the run.
+type pkgRun struct {
+	pkg      *mutation.Package
+	sites    []*mutation.Site
+	fallback map[*mutation.Site]string
+	overlay  map[string][]byte
+	bin      string
+	hasTests bool
+	tests    []string
+	duration map[string]time.Duration
+	// reach maps a mutant ID to the tests that reached it.
+	reach map[int][]string
+	// traced is the set of tests whose reach is known.
+	traced map[string]bool
+	failed []string
+
+	mu          sync.Mutex
+	baselineOff map[string]gotest.Result
+}
+
+type engine struct {
+	cfg    Config
+	prog   *mutation.Program
+	tmp    string
+	runs   []*pkgRun
+	report *Report
+	maxID  int
+	log    io.Writer
+	cache  *lastRun
+
+	statsMu sync.Mutex
+}
+
+// Run performs a mutation test.
+func Run(ctx context.Context, cfg Config) (*Report, error) {
+	if cfg.Workers <= 0 {
+		cfg.Workers = runtime.NumCPU()
+	}
+	if cfg.TimeoutCoefficient <= 0 {
+		cfg.TimeoutCoefficient = 5
+	}
+	if len(cfg.Patterns) == 0 {
+		cfg.Patterns = []string{"./..."}
+	}
+	log := cfg.Log
+	if log == nil {
+		log = io.Discard
+	}
+	start := time.Now()
+	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}}}
+
+	tmp, err := os.MkdirTemp("", "chimera-")
+	if err != nil {
+		return nil, fmt.Errorf("create temporary directory: %w", err)
+	}
+	defer os.RemoveAll(tmp)
+	e.tmp = tmp
+
+	phase := e.phase("load")
+	prog, err := mutation.Load(mutation.LoadConfig{Dir: cfg.Dir, Patterns: cfg.Patterns, Tags: cfg.Tags})
+	if err != nil {
+		return nil, err
+	}
+	e.prog = prog
+	e.report.ModuleDir = prog.ModuleDir
+	if !cfg.NoCache {
+		e.cache = loadLastRun(prog.ModuleDir)
+	}
+	if err := e.findSites(); err != nil {
+		return nil, err
+	}
+	phase()
+
+	if err := e.build(ctx); err != nil {
+		return nil, err
+	}
+	if err := e.trace(ctx); err != nil {
+		return nil, err
+	}
+	if cfg.Overhead {
+		e.measureOverhead(ctx)
+	}
+	e.execute(ctx)
+	e.classic(ctx)
+	if cfg.Verify > 0 {
+		e.verify(ctx)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	e.collectReached()
+	e.report.Total = time.Since(start)
+	if !cfg.NoCache {
+		if err := saveLastRun(e); err != nil {
+			e.warn("could not save the last-run cache: %v", err)
+		}
+	}
+	return e.report, nil
+}
+
+func (e *engine) phase(name string) func() {
+	start := time.Now()
+	fmt.Fprintf(e.log, "chimera: %s...\n", name)
+	return func() {
+		d := time.Since(start)
+		e.report.Phases = append(e.report.Phases, Phase{Name: name, Duration: d})
+		fmt.Fprintf(e.log, "chimera: %s took %s\n", name, d.Round(time.Millisecond))
+	}
+}
+
+func (e *engine) warn(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	e.statsMu.Lock()
+	e.report.Warnings = append(e.report.Warnings, msg)
+	e.statsMu.Unlock()
+	fmt.Fprintf(e.log, "chimera: warning: %s\n", msg)
+}
+
+func (e *engine) findSites() error {
+	findCfg := mutation.FindConfig{Operators: e.cfg.Operators}
+	if e.cfg.Diff != "" && e.cfg.Mutant == "" {
+		lines, err := diff.Changed(e.prog.ModuleDir, e.cfg.Diff)
+		if err != nil {
+			return err
+		}
+		resolved := map[string]string{}
+		findCfg.Lines = func(path string, line int) bool {
+			r, ok := resolved[path]
+			if !ok {
+				r = path
+				if p, err := filepath.EvalSymlinks(path); err == nil {
+					r = p
+				}
+				resolved[path] = r
+			}
+			return lines.Contains(r, line)
+		}
+	}
+	sites := mutation.Find(e.prog, findCfg)
+	if e.cfg.Mutant != "" {
+		var err error
+		sites, err = selectMutant(sites, e.cfg.Mutant)
+		if err != nil {
+			return err
+		}
+	}
+
+	byPkg := map[*mutation.Package]*pkgRun{}
+	for _, s := range sites {
+		for _, m := range s.Mutants {
+			e.report.Mutants = append(e.report.Mutants, m)
+			e.maxID = max(e.maxID, m.ID)
+		}
+		pr := byPkg[s.File.Pkg]
+		if pr == nil {
+			pr = &pkgRun{pkg: s.File.Pkg, fallback: map[*mutation.Site]string{}, baselineOff: map[string]gotest.Result{}}
+			byPkg[s.File.Pkg] = pr
+			e.runs = append(e.runs, pr)
+		}
+		pr.sites = append(pr.sites, s)
+	}
+	fmt.Fprintf(e.log, "chimera: %d mutants at %d sites in %d packages\n", len(e.report.Mutants), len(sites), len(e.runs))
+	return nil
+}
+
+// selectMutant keeps only the mutant with the stable ID, or the one whose
+// ID starts with the given prefix.
+func selectMutant(sites []*mutation.Site, id string) ([]*mutation.Site, error) {
+	var matches []*mutation.Mutant
+	for _, s := range sites {
+		for _, m := range s.Mutants {
+			if m.StableID == id {
+				matches = []*mutation.Mutant{m}
+				break
+			}
+			if len(id) > 0 && len(m.StableID) > len(id) && m.StableID[:len(id)] == id {
+				matches = append(matches, m)
+			}
+		}
+		if len(matches) == 1 && matches[0].StableID == id {
+			break
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return nil, fmt.Errorf("no mutant has the ID %q; IDs change when the code they name changes, so run without --mutant to list them", id)
+	case 1:
+	default:
+		ids := make([]string, 0, len(matches))
+		for _, m := range matches {
+			ids = append(ids, m.StableID)
+		}
+		sort.Strings(ids)
+		return nil, fmt.Errorf("%q matches %d mutants: %v", id, len(matches), ids[:min(len(ids), 5)])
+	}
+	m := matches[0]
+	m.Site.Mutants = []*mutation.Mutant{m}
+	return []*mutation.Site{m.Site}, nil
+}
+
+// parallel runs jobs on n workers and returns when all are done or the
+// context is cancelled.
+func parallel(ctx context.Context, n int, jobs []func()) {
+	if n < 1 {
+		n = 1
+	}
+	work := make(chan func())
+	var wg sync.WaitGroup
+	for range min(n, len(jobs)) {
+		wg.Go(func() {
+			for job := range work {
+				job()
+			}
+		})
+	}
+	for _, job := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
+		work <- job
+	}
+	close(work)
+	wg.Wait()
+}
+
+// build rewrites and compiles every package once.
+func (e *engine) build(ctx context.Context) error {
+	done := e.phase("build")
+	defer done()
+	for i, pr := range e.runs {
+		if err := e.buildPackage(ctx, pr, fmt.Sprintf("pkg%d", i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *engine) buildPackage(ctx context.Context, pr *pkgRun, name string) error {
+	pr.bin = filepath.Join(e.tmp, name+".test")
+	ok, err := e.rebuild(ctx, pr, nil)
+	if err == nil {
+		pr.hasTests = ok
+		return nil
+	}
+	var buildErr *gotest.BuildError
+	if !errors.As(err, &buildErr) {
+		return err
+	}
+	// The type checker missed something the compiler rejects. Find the
+	// sites responsible by rebuilding without halves of them.
+	fmt.Fprintf(e.log, "chimera: %s does not compile with the rewrite; bisecting its sites\n", pr.pkg.Path)
+	culprits := bisect(e.schemataSites(pr), func(exclude []*mutation.Site) bool {
+		_, err := e.rebuild(ctx, pr, exclude)
+		return err == nil
+	})
+	if culprits == nil {
+		e.warn("%s: the rewrite does not compile and bisection found no culprit, so all %d of its mutants go to the slow classic engine:\n%s",
+			pr.pkg.Path, countRunnable(pr.sites), buildErr.Output)
+		culprits = e.schemataSites(pr)
+	}
+	for _, s := range culprits {
+		pr.fallback[s] = "the rewrite compiles under go/types but not with the compiler"
+	}
+	ok, err = e.rebuild(ctx, pr, nil)
+	if err != nil {
+		return fmt.Errorf("rebuild %s without its culprit sites: %w", pr.pkg.Path, err)
+	}
+	pr.hasTests = ok
+	return nil
+}
+
+// rebuild rewrites the package with the current fallbacks plus exclude
+// left to the classic engine, and compiles its test binary.
+func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Site) (bool, error) {
+	excluded := map[*mutation.Site]string{}
+	for s, reason := range pr.fallback {
+		excluded[s] = reason
+	}
+	for _, s := range exclude {
+		excluded[s] = "excluded while bisecting"
+	}
+	res, err := schemata.Rewrite(e.prog, pr.pkg, pr.sites, excluded, e.maxID)
+	if err != nil {
+		return false, err
+	}
+	if exclude == nil {
+		for s, reason := range res.Fallback {
+			pr.fallback[s] = reason
+		}
+	}
+	pr.overlay = res.Overlay
+	overlay := ""
+	if len(res.Overlay) > 0 {
+		overlay, err = gotest.WriteOverlay(filepath.Join(e.tmp, filepath.Base(pr.bin)+".overlay"), res.Overlay)
+		if err != nil {
+			return false, err
+		}
+	}
+	_ = os.Remove(pr.bin)
+	return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, pr.bin, e.cfg.Tags)
+}
+
+// schemataSites are the package's sites currently in the rewrite.
+func (e *engine) schemataSites(pr *pkgRun) []*mutation.Site {
+	var out []*mutation.Site
+	for _, s := range pr.sites {
+		if pr.fallback[s] == "" && countRunnable([]*mutation.Site{s}) > 0 {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func countRunnable(sites []*mutation.Site) int {
+	n := 0
+	for _, s := range sites {
+		for _, m := range s.Mutants {
+			if m.Status != mutation.NotViable {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// bisect finds the candidates whose removal makes passes return true, one
+// culprit at a time. It returns nil when it can't.
+func bisect(candidates []*mutation.Site, passes func(exclude []*mutation.Site) bool) []*mutation.Site {
+	const maxCulprits = 16
+	var culprits []*mutation.Site
+	remaining := slices.Clone(candidates)
+	for range maxCulprits {
+		if passes(culprits) {
+			return culprits
+		}
+		if len(remaining) == 0 {
+			return nil
+		}
+		lo := remaining
+		for len(lo) > 1 {
+			half := lo[:len(lo)/2]
+			if passes(append(slices.Clone(culprits), half...)) {
+				lo = half
+			} else {
+				lo = lo[len(lo)/2:]
+			}
+		}
+		culprits = append(culprits, lo[0])
+		remaining = slices.DeleteFunc(remaining, func(s *mutation.Site) bool { return s == lo[0] })
+	}
+	if passes(culprits) {
+		return culprits
+	}
+	return nil
+}
+
+func (e *engine) collectReached() {
+	for _, pr := range e.runs {
+		for _, s := range pr.sites {
+			for _, m := range s.Mutants {
+				if tests := pr.reach[m.ID]; len(tests) > 0 && m.ID != 0 {
+					e.report.Reached[m.StableID] = tests
+				}
+			}
+		}
+	}
+}
