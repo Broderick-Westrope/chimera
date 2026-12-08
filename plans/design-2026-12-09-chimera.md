@@ -1,99 +1,128 @@
 # Chimera Design Doc
 
-**TL;DR:** Chimera is a Go mutation tester that compiles every mutant of a package into one test binary and switches them on one at a time at runtime, so a mutant costs a test run instead of a compile, a link and a test run. The same switches tell it exactly which tests reach each mutant, so each mutant runs only those tests. The bet is that this takes Anvil's slowest mutation run from 11 CI jobs of 7-17 minutes to a few minutes on a laptop.
+**TL;DR:** Chimera is a Go mutation tester that compiles every mutant of a package into one test binary and switches them on one at a time at runtime, so a mutant costs a test run instead of a compile, a link and a test run. The same switches record exactly which tests reach each mutant, and each mutant first runs only the fastest few of those, so the common case (a mutant the first test kills) costs about a tenth of a second. The bet is that this takes Anvil's slowest mutation run from 11 CI jobs of 7-17 minutes to a few minutes on a laptop.
 
 **Problem:** Go mutation testing is slow because every tool rebuilds the test binary for every mutant. gremlins v0.6.0, which Anvil's CI uses, also runs `go vet` and the package's whole suite per mutant: about 18 s per mutant locally on `internal/agent`, 30 s on a 4-vCPU CI runner. A 5,400-line PR touching `internal/agent` produced about 1,100 mutants, timed out a 60-minute job, and forced file-level sharding (anvil#219). gremlins v0.8.0's `--test-selection` cuts the test part, but measured on the same diff a mutant still costs about 4 s, 2.7 s of it compile and link, and the 16% of changed lines reached by more than 100 tests fall back to the whole suite. Agents fix survivors in rounds, so each round is a push and a 15-35 minute wait (tooling `notes.md` § T70 and § T57 have the measurements).
 
-**Goal:** A developer or agent runs `chimera run --diff origin/main ./...` before pushing and gets a verdict on every mutant on the changed lines within a few minutes for a large PR, with verdicts that agree with a rebuild-per-mutant run of the same mutants. CI runs the same command as one job.
+**Goal:** A developer or agent runs `chimera run --diff origin/main ./...` before pushing and gets a verdict on every mutant on the changed lines within a few minutes for a large PR, with verdicts that agree with a rebuild-per-mutant run of the same mutants. Fixing one survivor and re-checking it takes seconds. CI can run the same command as one job.
 
 **Scope:**
-- In (this build, M1): loading packages, gremlins' eleven operators with the same token-replacement meaning, the schemata rewrite, compile validation with per-site fallback, per-test reach tracing, selected-test execution with timeouts, a classic rebuild-per-mutant engine used for fallback and for a `--verify` differential check, text and JSON reports, `--diff` scoping, GitHub annotations, and an exit code for CI.
-- Out, next (M2): mutants reached by other packages' tests, a killer memo so a re-run tries the previous killing test first, single-mutant rerun by stable ID, sharding. Each needs M1's numbers first to know it's worth it.
+- In (this build, M1): loading packages; gremlins' eleven operators with the same token-replacement meaning, IDs and statuses; static viability; the schemata rewrite with an in-process type check and per-site fallback; per-test reach tracing with a baseline check against the original code; staged test execution with kill and timeout confirmation; a classic rebuild-per-mutant engine for fallback and for a stratified `--verify` check; `--mutant <id>` to re-run one mutant; text and JSON reports; `--diff` scoping; an exit code for CI.
+- Out, next (M2): mutants reached by other packages' tests (the trace already sees them), a verdict cache and killer memo across runs, sharding, GitHub annotations. Each waits for M1's numbers.
 - Out, later (M3): new operators (statement removal, return zero values, forcing conditions true or false), which the speed makes affordable, and anything LLM-based such as equivalent-mutant triage. Chimera stays deterministic.
-- Out: replacing Anvil's CI script in this build. That's a separate change once Chimera's verdicts are trusted.
+- Out: replacing Anvil's CI script. That's a separate change once Chimera's verdicts are trusted.
 
 **Constraints:**
 - Chimera must be built with a Go toolchain at least as new as the target module's, because it type-checks the target with its own `go/types`. Its `go.mod` says `go 1.27.4`, matching Anvil, and the default `GOTOOLCHAIN=auto` fetches it.
-- Mutants are compiled by the target's own `go` command through `-overlay`. The working tree is never written to, so an interrupted run leaves nothing behind.
-- Line numbers in rewritten files match the originals, so test failure output and `runtime.Caller` stay correct. Columns may shift.
-- Only files in the current platform's build are mutated, as with gremlins.
+- Mutants are compiled by the target's own `go` command through `-overlay`. The working tree is never written to.
+- Rewrites never add or remove newlines, so line numbers in test output and `runtime.Caller` match the original. Columns after a rewritten operator shift; nothing Chimera found in Anvil depends on columns.
+- Only files in the current platform's build are mutated, and generated files (`ast.IsGenerated`) are skipped, as with gremlins.
 - No third-party runtime dependencies beyond `golang.org/x/tools`.
+- Tests that start child processes must pass the environment on for the child to see the mutant. A child given a fresh `cmd.Env` runs unmutated code. Anvil's self-exec test (`internal/agent/background_adopt_test.go`) inherits it.
 
 **Design:**
 
 ```mermaid
 flowchart LR
-    A[Load packages<br/>go/packages + types] --> B[Find sites<br/>operators on changed lines]
-    B --> C[Rewrite<br/>schemata overlay per package]
-    C --> D[Compile<br/>go test -c -overlay -gcflags=-e]
+    A[Load<br/>go/packages + types] --> B[Find sites<br/>viable mutants on changed lines]
+    B --> C[Rewrite<br/>schemata overlay]
+    C --> D[Type-check in process]
     D -->|errors on a site| C
-    D --> E[Trace<br/>each test alone,<br/>record mutants reached]
-    E --> F[Execute<br/>one process per mutant,<br/>CHIMERA_MUTANT=id,<br/>-test.run reaching tests]
-    C -.->|sites the rewrite can't express| G[Classic engine<br/>overlay rebuild per mutant]
-    F --> H[Report<br/>text, JSON, annotations]
-    G --> H
+    D --> E[Compile once per package<br/>go test -c -overlay]
+    E --> F[Trace<br/>each test alone,<br/>record mutants reached]
+    F --> G[Execute<br/>fastest reaching tests first,<br/>then the rest]
+    G --> H[Confirm<br/>kills and timeouts]
+    C -.->|sites the rewrite can't express| I[Classic engine<br/>overlay rebuild per mutant]
+    H --> J[Report]
+    I --> J
 ```
 
-1. **Load.** `go/packages` loads the requested patterns with syntax and types. With `--diff <ref>`, `git diff --merge-base <ref> -U0` gives the added lines per file and only sites on those lines are kept. `_test.go` files are never mutated.
-2. **Find sites.** A site is an AST node an operator applies to; one site can carry several mutants (`<` has a boundary mutant `<=` and a negation mutant `>=`). Each mutant gets a run-local integer ID and a stable ID made of the file, the enclosing function, the operator and its ordinal within that function, so the stable ID survives edits elsewhere in the file. Constant expressions (`types.Info` has a value for them) are skipped and reported as such, since a mutated constant is no longer constant and Go coverage could never reach them anyway.
-3. **Rewrite.** Each mutated file gets an overlay copy in which every site keeps the original behaviour unless its mutant is switched on. The package gets one extra overlay file holding a tiny runtime: an `on(id)` check against a package variable read from `CHIMERA_MUTANT` at init, and a trace hook. The forms, chosen so each operand is evaluated exactly as often as in the original:
-   - Boolean results (comparisons, `&&`, `||`) duplicate the expression, guarded: `(on(7) && (a <= b) || on(8) && (a >= b) || off(7, 8) && (a < b))`. Exactly one branch is evaluated, so side effects and short-circuiting are unchanged.
-   - Arithmetic and bitwise operators call generic helpers that receive each operand once: `arith(a, b, opAdd, 12)` returns `a - b` when mutant 12 is on and `a + b` otherwise. Operand types are inferred; where an untyped constant takes its type from context (`int64(1) << n` written as `1 << n`), the helper gets an explicit type argument, and the site is skipped if that type can't be named from the file.
-   - Statements (`x++`, `x += y`, `break`, `continue`) become `if on(id) { x-- } else { x++ }` on the same line. Inside a `for` post statement, where an `if` isn't allowed, `i++` becomes `i = incdec(i, 3)` when `i` is a plain identifier or field, and is skipped otherwise.
-   - Nested sites compose: the rewrite of `a + b*c` puts the rewritten `b*c` inside the helper call for `+`.
-4. **Compile.** `go test -c -vet=off -overlay <json> -gcflags=-e` builds one test binary per package. Compiler errors are mapped back to sites by their rewritten span; those sites are removed from the schemata and handed to the classic engine, and the package is rebuilt. A second failure aborts the package with the compiler output.
-5. **Trace.** The binary lists its tests (`-test.list`), then runs each top-level test, example and fuzz seed corpus alone with `CHIMERA_TRACE=<file>`, `--workers` at a time. The runtime appends a mutant ID to the trace file the first time that process reaches it, so the record survives `os.Exit` and panics. This gives, per mutant, the tests that reach it, and per test, its duration under the same load the mutants will see. A test that fails here (with no mutant on) fails the run, since a verdict against a broken baseline means nothing; `--skip-failing-tests` downgrades that to a warning and drops the test.
-6. **Execute.** Each mutant with at least one reaching test runs as `pkg.test -test.run '^(A|B)$' -test.failfast -test.paniconexit0 -test.count=1` with `CHIMERA_MUTANT=id`, in the package directory. Exit 0 is LIVED; a test failure or panic is KILLED; exceeding `--timeout-coefficient` (default 5) times the reaching tests' summed durations plus 2 s is TIMED OUT, which counts as killed but is reported separately. Mutants no test reaches are NOT COVERED without running anything.
-7. **Classic engine.** Writes a plainly mutated copy of the file (just the token replaced) to an overlay and runs `go test -vet=off -run <reaching tests> -failfast`. It runs the sites the rewrite couldn't express, and with `--verify N` it re-runs a random N of the schemata mutants and fails the run if any verdict differs. That check is the main guard against the rewrite changing meaning.
-8. **Report.** Text summary by package and status, survivors listed with the original and mutated line; `--json <file>` with every mutant (stable ID, position, operator, original and mutated source, status, tests reached, killing test, duration); `--github` prints `::error` annotations for survivors. Exit code 1 when any mutant LIVED or is NOT COVERED, unless `--no-fail`.
+1. **Load.** `go/packages` loads the requested patterns with syntax and types. With `--diff <ref>`, `git diff --merge-base <ref> -U0` gives the added lines per file, and only sites whose operator is on those lines are kept. `_test.go` files are never mutated.
+2. **Find sites.** A site is one operator; it can carry several mutants (`<` has a boundary mutant `<=` and a negation mutant `>=`). A replacement that wouldn't compile (`+` to `-` on strings, `break L` to `continue L` when `L` labels a switch, `x <<= n` to `x = n` when the types differ) is recorded as NOT VIABLE from `go/types` alone and never built. Constant expressions are skipped. Each mutant gets a run-local integer ID (from 1) and gremlins' stable ID format, `path:decl:OPERATOR#n`, where `decl` includes the receiver for methods and `n` counts that operator within the declaration.
+3. **Rewrite.** Each mutated file gets an overlay copy, and the package gets one extra file holding the runtime: the active mutant ID read from `CHIMERA_MUTANT` in a package-level `var` initializer, a trace hook, and the helpers below. Every runtime identifier starts with `_chimera`, and the rewrite refuses a file that already uses that prefix. Every form evaluates each operand exactly as often as the original and copies no operand text, so nested sites compose without growth:
+
+   | Site | Form |
+   |---|---|
+   | `a + b`, `a & b` and the other arithmetic and bitwise operators | `_chimeraAdd(12, a, b)`: a generic helper returns `a - b` when mutant 12 is on, else `a + b` |
+   | `a << n`, `a >> n` | `_chimeraShl(13, a, n)` with two type parameters; an untyped constant `a` gets an explicit type argument from `go/types`, and the site falls back if that type can't be named in the file |
+   | `a < b` and the other ordered comparisons | `_chimeraLss(7, 8, a, b)`: boundary mutant 7 gives `a <= b`, negation mutant 8 gives `a >= b` |
+   | `a == b`, `a != b` | `_chimeraNot(9, a == b)`, since `!=` is exactly the negation of `==`, NaN included |
+   | `A && B`, `A \|\| B` | `_chimeraNot(10, _chimeraNot(10, A) && _chimeraNot(10, B))`. Off, it is `A && B`. On, it is `!(!A && !B)`, which is `A \|\| B` and evaluates `B` only when `A` is false, as `\|\|` does |
+   | `-x`, `+x` | `_chimeraNeg(14, x)` returns `x` when on |
+   | `x++`, `x op= y`, `break`, `continue` in a block | `if _chimeraHit1(15) == 1 { x-- } else { x++ }` on the same line; an assignment with two mutants uses a two-way `if`/`else if` |
+   | `x++`, `x op= y` where only a simple statement is allowed (for post, `if` or `switch` init) | `x = _chimeraInc(15, x)` when `x` is an identifier or a selector of identifiers; otherwise the classic engine |
+
+   `_chimeraNot` is generic over `~bool`, so named boolean types keep their type. Helpers take mutant IDs as plain arguments, never varargs, so they don't allocate.
+4. **Type-check, then compile.** The rewritten package is type-checked in process with `go/types`, using the import graph already loaded. A site whose rewrite reports an error is removed from the schemata and sent to the classic engine, and the check repeats; it takes milliseconds. Then `go test -c -vet=off -overlay` builds one test binary per package. A compile error at this point is a Chimera bug, and the package aborts with the compiler output.
+5. **Trace.** The binary lists its tests (`-test.list`, minus benchmarks), then runs each top-level test, example and fuzz seed corpus alone with `CHIMERA_TRACE=<file>`, `--workers` at a time. The runtime appends a mutant ID to the trace file the first time that process reaches it, which survives `os.Exit` and panics. A test that fails here is re-run from the original source (`go test -run '^Name$'`). If it passes there, the rewrite broke it: the sites it reached go to the classic engine, the package is rebuilt and that test re-traced. If it fails there too, the run stops unless `--skip-failing-tests`, since verdicts against a failing test mean nothing.
+6. **Execute.** A mutant with no reaching test is NOT COVERED without running anything. Otherwise it runs in up to two stages, each `pkg.test -test.run '^(A|B)$' -test.failfast -test.paniconexit0 -test.count=1` in the package directory with `CHIMERA_MUTANT=id`: first the three fastest reaching tests (by traced duration), then the rest if those passed. The run's output must show the selected tests ran; "no tests to run" is an error. Exit 0 after both stages is LIVED. The per-stage timeout is `--timeout-coefficient` (default 5) times the stage's traced durations plus 2 s, and processes run in their own group so a timeout kills test children too.
+7. **Confirm.** A kill is only trusted once confirmed. The first failing test is read from the output (`--- FAIL: Name`) and re-run alone with the mutant on (about 0.1 s). If it fails again the mutant is KILLED. If it passes alone, the stage is re-run with no mutant on: a failure means the tests interfere with each other and the mutant is FLAKY; a pass means the mutant is caught only by tests in combination, which still counts as KILLED. A timeout is re-run alone with four times the budget, and only a second timeout makes it TIMED OUT.
+8. **Classic engine.** Writes the file with just the operator token replaced to an overlay and runs `go test -count=1 -vet=off -overlay <json> -failfast -run <reaching tests>`, or the whole suite when the site has no trace. It judges the sites the rewrite couldn't express. With `--verify N` it also re-judges a seeded, stratified sample: at least one mutant per operator and per rewrite form, the rest at random up to N, and every NOT COVERED mutant in the sample runs the whole suite, so missing reach shows up too. Any disagreement is reported with both verdicts and fails the run.
+9. **Report.** A text summary by package and status, with survivors shown as the original and mutated line; `--json <file>` with every mutant (stable ID, position, operator, original and mutated line, status, engine, tests run, killing test, duration). `--mutant <stable ID>` re-runs only that mutant: one build, its trace, its stages, in seconds. Exit code 1 when any mutant is LIVED or NOT COVERED, matching `mutation-check.sh`; TIMED OUT counts as detected, FLAKY and NOT VIABLE are listed but don't fail the run. `--no-fail` always exits 0 after a complete run.
 
 **Decisions:**
 
 ### How are mutants switched on without rebuilding?
 
-**Mutant schemata: every mutant compiled in, guarded by a runtime check on an environment variable.** This is the technique from Untch, Offutt and Harrold's 1993 "Mutation analysis using mutant schemata", used today by Stryker and Mull. A build takes about 2.7 s locally for `internal/agent` and happens once per package instead of once per mutant.
+**Mutant schemata: every mutant compiled in, guarded by a runtime check on an environment variable.** This is the technique from Untch, Offutt and Harrold's 1993 "Mutation analysis using mutant schemata", used today by Stryker and Mull. A build takes about 2.7 s locally for `internal/agent` and happens once per package.
 
 | Option | Pros | Cons | Verdict |
 |---|---|---|---|
 | Rebuild per mutant (gremlins, gomutants) | Simple and obviously faithful | Compile and link per mutant is now the floor, about 2.7 s locally | Kept as the fallback and the oracle |
 | Schemata, one binary | One build per package; mutants cost a test run | Rewrite must preserve meaning exactly; inactive guards add a little overhead | **Yes** |
-| Patch the binary or use a debugger to flip operators | No rewrite | Inlining and SSA make operators unrecognisable in machine code | No |
+| Patch the binary or flip operators in a debugger | No rewrite | Inlining and SSA make operators unrecognisable in machine code | No |
+
+### What decides how fast it is once the compile is gone?
+
+**How quickly the first test kills a mutant, so execution runs the fastest reaching tests first.** The review pointed out that the 16% of mutants reached by more than 100 tests would still cost a whole-suite run each. Most mutants are killed, and a killed mutant usually dies to any of its reaching tests, so trying the three fastest alone first turns the common case into a 0.1-0.3 s process. Survivors pay for both stages, which is the cost of a real verdict. `-test.run` always runs tests in source order, so ordering needs separate processes.
 
 ### How does Chimera know which tests to run?
 
-**The schemata guards record which mutants each test reaches.** Go's coverage works at block level and can't see constant declarations or switch case expressions, which is why Anvil keeps `scripts/mutation-const` to set those aside. The guard is the mutant itself, so reach is exact per mutant, including switch cases, and costs nothing extra to build. gremlins builds a separate coverage-instrumented binary for the same purpose.
+**The schemata guards record which mutants each test reaches.** The guard is the mutant itself, so reach is exact per mutant and needs no separate coverage build. gremlins `main` builds a coverage-instrumented binary and maps lines to tests, with its own fix for switch cases.
 
-### What does a mutant mean?
+### What does a mutant mean, and what is it called?
 
-**The same as gremlins: replacing one operator token, with the same eleven operators.** This keeps verdicts comparable with the tool Anvil uses today, so the switch can be judged on agreement, and it gives the classic engine a trivial definition to check the schemata against. New operators wait for M3.
+**The same as gremlins: replacing one operator token, with the same eleven operators, ID format and statuses.** This keeps verdicts comparable with the tool Anvil uses today, so a switch can be judged on agreement, and it gives the classic engine a trivial definition to check the schemata against. Chimera adds FLAKY. The one difference is unary minus, where gremlins makes two identical mutants and Chimera makes one.
 
 ### Process per mutant, or many mutants per process?
 
-**One process per mutant.** Go has no fork, and package state (caches, `sync.Once`, globals) left over from one mutant could change the next one's verdict. Starting the `internal/agent` test binary and running one test takes a median of 0.115 s locally, so process start isn't worth engineering around.
+**One process per stage.** Go has no fork, and package state (caches, `sync.Once`, globals) left over from one mutant could change the next one's verdict. Starting the `internal/agent` test binary and running one test takes a median of 0.115 s locally.
+
+### Type-check in process, or loop on the compiler?
+
+**In process, with the compiler as a final check.** The types are already loaded, so checking the rewrite costs milliseconds and points at the failing site directly. Mapping compiler errors back through rewritten columns would be slower and fragile, and "missing return" errors land on a function's closing brace, not on the site.
 
 ### Why a new tool rather than a gremlins executor mode?
 
-**A new tool first, offered upstream if the numbers hold.** The rewrite, the trace and the executor are one design that touches gremlins' mutation model, coverage and engine at once, and proving the approach is faster on its own. Keeping the operator meaning identical keeps an upstream port possible.
+**A new tool first, offered upstream if the numbers hold.** gremlins `main` already has stable IDs, a NOT VIABLE status, single-mutant reruns, a verdict cache and kill confirmation, so what Chimera adds is building once per package and staged execution. Both touch gremlins' mutation model, coverage and engine at once, and proving the speed-up is easier without that coupling. Keeping gremlins' meanings, IDs and statuses keeps a port possible.
+
+### Rejected review findings
+
+- **Measure the floor with gremlins before building.** Brodie chose to build. Chimera's own `--verify` and timing output are the floor experiment, and the success criteria compare against gremlins' CI result on the same commit.
+- **`//line` directives to keep columns exact.** The forms no longer copy operand text and never add newlines, so lines are exact without directives.
+- **Read `CHIMERA_MUTANT` in a `var` initializer rather than `init()`.** Already the design; Go orders package `var` initialization by references through function bodies, so guards in other initializers see the value.
+- **Float fused multiply-add changing under helpers.** A float result that changes in the rewritten binary fails that test in the trace, and step 5 sends those sites to the classic engine.
 
 **Risks and Tradeoffs:**
-- **The rewrite could change behaviour when no mutant is on.** The baseline trace runs every test against the rewritten binary, so a change that breaks a test shows up before any verdict; `--verify` catches subtler differences. If `--verify` disagreements show up on real code, the schemata forms are wrong and need fixing before anything else.
-- **Inactive guards slow tests down.** Each guard is a load and compare; helpers should inline. If the rewritten suite runs more than 1.5 times slower than the original, that's the signal to optimise the guard.
-- **Some sites can't be expressed.** Named boolean types, unnameable contextual types and generic code may fail to compile in the rewrite. They fall back to the classic engine, so they cost time rather than verdicts. If more than about 10% of sites fall back on Anvil, the forms need work.
-- **Per-test tracing costs a process per test.** 760 tests took 20 s locally with 8 at a time. Packages with slow per-test setup will pay more; M2's killer memo and a cached trace keyed by binary build ID would cut repeat runs.
-- **Test interdependence.** A test that only passes after another test (shared state in `TestMain` or globals) fails when run alone in the trace and stops the run, which surfaces it instead of producing wrong verdicts.
+- **The rewrite could change behaviour when no mutant is on.** The trace runs every test against the rewritten binary and checks failures against the original source; `--verify` checks the forms against the classic engine. Any `--verify` disagreement on real code means a form is wrong.
+- **Inactive guards slow tests down.** Each guard is a function call that should inline to a compare. If the rewritten suite runs more than 1.5 times slower than the original, the guard needs work.
+- **Some sites can't be expressed.** They fall back to the classic engine at about 4 s each. If more than 10% of mutants fall back on Anvil, the forms need work.
+- **Per-test tracing costs a process per test.** 760 tests took 20 s locally with 8 at a time. Packages with slow per-test setup pay more; caching the trace by binary build ID is M2.
+- **Stage one might rarely kill.** If the three fastest tests kill less than about 70% of the mutants they're tried on, staging costs more than it saves, and the per-stage numbers in the report will show it.
 
 **Success Criteria:**
-- [ ] On Anvil's `feat/chief-and-leads` branch, `chimera run --diff origin/main ./internal/agent` finishes in under 5 minutes on Brodie's Mac and reports every mutant on the changed lines.
-- [ ] `--verify 200` on that run reports zero verdict differences between the schemata and classic engines.
-- [ ] On that run, at most 10% of sites fall back to the classic engine, and the rewritten suite with no mutant on runs within 1.5 times the original suite's time.
-- [ ] A mutant in a `switch` case expression is reached and judged, not reported NOT COVERED.
-- [ ] Interrupting a run (Ctrl-C) leaves `git status` clean in the target module.
-- [ ] Chimera's own tests cover each operator's rewrite against a fixture module, including the classic engine agreeing with the schemata engine on every fixture mutant.
-- [ ] `--json` output lists stable IDs that stay the same after an unrelated function is added above the mutated one.
+- [ ] On Anvil's `feat/chief-and-leads` branch, `chimera run --diff origin/main ./internal/agent` finishes in under 5 minutes on Brodie's Mac, and the report gives total time, time per phase and stage-one kill rate.
+- [ ] The same run with `--workers 4` and `GOMAXPROCS=4` is timed as a stand-in for a 4-vCPU CI runner.
+- [ ] Its survivors are compared with gremlins' CI report for the same commit, and every difference is explained (a Chimera bug, a gremlins timeout, FLAKY, or a viability difference).
+- [ ] `--verify 200` on that run reports zero disagreements.
+- [ ] At most 10% of its mutants fall back to the classic engine, and the rewritten suite with no mutant on runs within 1.5 times the original suite's time.
+- [ ] `chimera run --diff origin/main ./internal/ui/model` (which has `TestMain` and a zero-allocation test) completes with every baseline test passing in the rewritten binary.
+- [ ] `--mutant <stable ID>` re-judges one mutant of `internal/agent` in under 10 seconds.
+- [ ] Interrupting a run with Ctrl-C leaves no test processes and no temporary directories behind.
+- [ ] Chimera's own tests run every operator and form against a fixture module and require the classic and schemata engines to agree on every fixture mutant.
 
 **Context Files:**
-- `~/dev/helse/anvil/scripts/mutation-check.sh`: the current CI flow Chimera should be able to replace, including the survivor report format agents read.
-- `~/dev/helse/anvil/scripts/mutation-const/`: the coverage blind spots the trace removes.
+- `~/dev/helse/anvil/scripts/mutation-check.sh`: the current CI flow, its exit-code rules and the survivor report format agents read.
 - `~/dev/helse/anvil/.gremlins.yaml`: the operator set to match.
-- gremlins `internal/engine/executor.go` and `internal/coverage/testmap.go` (https://github.com/go-gremlins/gremlins): the rebuild-per-mutant executor and per-test coverage map this replaces.
+- gremlins `internal/engine/mappings.go`, `mutantid.go`, `viability.go` and `executor.go` (https://github.com/go-gremlins/gremlins): the operator meanings, ID format, viability rules and rebuild-per-mutant executor.
 - `~/dev/topics/tooling/notes.md` § T70: the measurements this design rests on.
