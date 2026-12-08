@@ -1,0 +1,670 @@
+package schemata
+
+import (
+	"bytes"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+)
+
+// Result is a package's schemata: the overlay to build it with, and the
+// sites the rewrite couldn't express, which the classic engine judges.
+type Result struct {
+	// Overlay maps absolute file paths to their rewritten contents,
+	// including the runtime file. Empty when nothing was rewritten.
+	Overlay map[string][]byte
+	// Fallback maps each site the rewrite gave up on to the reason.
+	Fallback map[*mutation.Site]string
+}
+
+// maxRounds bounds the type-check loop. Each round removes at least one
+// site, so this only stops a runaway on a package with many failing sites.
+const maxRounds = 40
+
+// Rewrite builds the schemata for one package's sites. exclude lists sites
+// to leave to the classic engine from the start, such as those a baseline
+// bisection blamed.
+func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Site, exclude map[*mutation.Site]string, maxID int) (*Result, error) {
+	res := &Result{Overlay: map[string][]byte{}, Fallback: map[*mutation.Site]string{}}
+	for s, reason := range exclude {
+		res.Fallback[s] = reason
+	}
+	runtimePath := filepath.Join(pkg.Dir, RuntimeFileName)
+	if _, err := os.Stat(runtimePath); err == nil {
+		return nil, fmt.Errorf("%s already exists, so the runtime can't be added", runtimePath)
+	}
+
+	active := map[*mutation.Site]bool{}
+	for _, s := range sites {
+		if s.File.Pkg != pkg || res.Fallback[s] != "" || !hasRunnable(s) {
+			continue
+		}
+		active[s] = true
+	}
+	for _, f := range pkg.Files {
+		if bytes.Contains(f.Src, []byte(Prefix)) {
+			for s := range active {
+				if s.File == f {
+					res.Fallback[s] = "the file already uses the identifier prefix " + Prefix
+					delete(active, s)
+				}
+			}
+		}
+	}
+
+	for range maxRounds {
+		files := map[*mutation.File]*rendered{}
+		for s := range active {
+			if files[s.File] == nil {
+				files[s.File] = nil
+			}
+		}
+		if len(files) == 0 {
+			return res, nil
+		}
+		for f := range files {
+			r := render(f, sitesOf(f, active), res.Fallback)
+			for s := range r.dropped {
+				delete(active, s)
+			}
+			files[f] = r
+		}
+		runtime := runtimeSource(pkg.Name, maxID)
+		blamed, err := typeCheck(prog, pkg, files, runtime)
+		if err != nil {
+			return nil, err
+		}
+		if len(blamed) == 0 {
+			for f, r := range files {
+				if len(r.spans) == 0 {
+					continue
+				}
+				res.Overlay[f.Path] = r.src
+				for s := range r.spans {
+					for _, m := range s.Mutants {
+						if m.Status != mutation.NotViable {
+							m.Form = r.forms[s]
+						}
+					}
+				}
+			}
+			if len(res.Overlay) > 0 {
+				res.Overlay[runtimePath] = runtime
+			}
+			return res, nil
+		}
+		for s, reason := range blamed {
+			res.Fallback[s] = reason
+			delete(active, s)
+		}
+	}
+	return nil, fmt.Errorf("rewrite %s: type errors persisted after %d rounds", pkg.Path, maxRounds)
+}
+
+func hasRunnable(s *mutation.Site) bool {
+	for _, m := range s.Mutants {
+		if m.Status != mutation.NotViable {
+			return true
+		}
+	}
+	return false
+}
+
+func sitesOf(f *mutation.File, active map[*mutation.Site]bool) []*mutation.Site {
+	var out []*mutation.Site
+	for s := range active {
+		if s.File == f {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// rendered is one rewritten file.
+type rendered struct {
+	file *mutation.File
+	src  []byte
+	// spans are each site's byte ranges in src; a site inside duplicated
+	// statement text has several.
+	spans map[*mutation.Site][][2]int
+	forms map[*mutation.Site]string
+	// dropped are sites render couldn't express at all.
+	dropped map[*mutation.Site]bool
+}
+
+type span struct {
+	site       *mutation.Site
+	start, end int
+}
+
+func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Site]string) *rendered {
+	tf := f.Pkg.Fset.File(f.AST.Pos())
+	r := &rendered{
+		file:    f,
+		spans:   map[*mutation.Site][][2]int{},
+		forms:   map[*mutation.Site]string{},
+		dropped: map[*mutation.Site]bool{},
+	}
+	var spans []span
+	for _, s := range sites {
+		spans = append(spans, span{site: s, start: tf.Offset(s.Node.Pos()), end: tf.Offset(s.Node.End())})
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	e := &emitter{f: f, tf: tf, r: r, fallback: fallback}
+	e.emitRange(0, len(f.Src), spans)
+	r.src = []byte(e.out.String())
+	return r
+}
+
+type emitter struct {
+	f        *mutation.File
+	tf       *token.File
+	r        *rendered
+	out      strings.Builder
+	fallback map[*mutation.Site]string
+}
+
+// emitRange writes src[lo:hi], replacing each outermost site in spans with
+// its rewrite. spans must be sorted and lie inside [lo, hi).
+func (e *emitter) emitRange(lo, hi int, spans []span) {
+	pos := lo
+	for i := 0; i < len(spans); {
+		s := spans[i]
+		j := i + 1
+		for j < len(spans) && spans[j].end <= s.end {
+			j++
+		}
+		children := spans[i+1 : j]
+		e.out.Write(e.f.Src[pos:s.start])
+		start := e.out.Len()
+		form, ok := e.emitSite(s, children)
+		if !ok {
+			// Leave the original text, with its children still rewritten.
+			e.emitRange(s.start, s.end, children)
+			e.r.dropped[s.site] = true
+			if e.fallback[s.site] == "" {
+				e.fallback[s.site] = form
+			}
+		} else {
+			e.r.spans[s.site] = append(e.r.spans[s.site], [2]int{start, e.out.Len()})
+			e.r.forms[s.site] = form
+		}
+		pos = s.end
+		i = j
+	}
+	e.out.Write(e.f.Src[pos:hi])
+}
+
+// node writes the source of n with the sites inside it rewritten.
+func (e *emitter) node(n ast.Node, children []span) {
+	lo, hi := e.tf.Offset(n.Pos()), e.tf.Offset(n.End())
+	var inside []span
+	for _, c := range children {
+		if c.start >= lo && c.end <= hi {
+			inside = append(inside, c)
+		}
+	}
+	e.emitRange(lo, hi, inside)
+}
+
+func (e *emitter) text(n ast.Node) string {
+	return string(e.f.Src[e.tf.Offset(n.Pos()):e.tf.Offset(n.End())])
+}
+
+// ids returns the site's mutant ID for each replacement token, 0 when that
+// mutant is absent or not viable.
+func ids(s *mutation.Site, tos ...token.Token) []int {
+	out := make([]int, len(tos))
+	for i, to := range tos {
+		for _, m := range s.Mutants {
+			if m.To == to && m.Status != mutation.NotViable {
+				out[i] = m.ID
+			}
+		}
+	}
+	return out
+}
+
+var binaryHelpers = map[token.Token]string{
+	token.ADD: "Add", token.SUB: "Sub", token.MUL: "Mul", token.QUO: "Quo", token.REM: "Rem",
+	token.AND: "And", token.OR: "Or", token.XOR: "Xor", token.AND_NOT: "AndNot",
+	token.SHL: "Shl", token.SHR: "Shr",
+}
+
+var compareHelpers = map[token.Token]struct {
+	name               string
+	boundary, negation token.Token
+}{
+	token.LSS: {"Lss", token.LEQ, token.GEQ},
+	token.LEQ: {"Leq", token.LSS, token.GTR},
+	token.GTR: {"Gtr", token.GEQ, token.LEQ},
+	token.GEQ: {"Geq", token.GTR, token.LSS},
+}
+
+// assignHelpers name the simple-statement helper for each assignment
+// operator and its two replacements, in the helper's argument order.
+var assignHelpers = map[token.Token]struct {
+	name   string
+	first  token.Token
+	second token.Token
+}{
+	token.ADD_ASSIGN:     {"AsgAdd", token.SUB_ASSIGN, token.ASSIGN},
+	token.SUB_ASSIGN:     {"AsgSub", token.ADD_ASSIGN, token.ASSIGN},
+	token.MUL_ASSIGN:     {"AsgMul", token.QUO_ASSIGN, token.ASSIGN},
+	token.QUO_ASSIGN:     {"AsgQuo", token.MUL_ASSIGN, token.ASSIGN},
+	token.REM_ASSIGN:     {"AsgRem", token.MUL_ASSIGN, token.ASSIGN},
+	token.AND_ASSIGN:     {"AsgAnd", token.ASSIGN, token.OR_ASSIGN},
+	token.OR_ASSIGN:      {"AsgOr", token.ASSIGN, token.AND_ASSIGN},
+	token.XOR_ASSIGN:     {"AsgXor", token.ASSIGN, token.AND_ASSIGN},
+	token.AND_NOT_ASSIGN: {"AsgAndNot", token.ASSIGN, token.AND_ASSIGN},
+	token.SHL_ASSIGN:     {"AsgShl", token.ASSIGN, token.SHR_ASSIGN},
+	token.SHR_ASSIGN:     {"AsgShr", token.ASSIGN, token.SHL_ASSIGN},
+}
+
+// emitSite writes the rewrite of one site and returns the form's name. When
+// the site can't be expressed it writes nothing and returns false with the
+// reason in place of the form.
+func (e *emitter) emitSite(s span, children []span) (string, bool) {
+	site := s.site
+	switch n := site.Node.(type) {
+	case *ast.BinaryExpr:
+		return e.binary(site, n, children)
+	case *ast.UnaryExpr:
+		name := "Neg"
+		id := ids(site, token.ADD)[0]
+		if n.Op == token.ADD {
+			name = "Pos"
+			id = ids(site, token.SUB)[0]
+		}
+		targ, ok := e.typeArg(n, n.X)
+		if !ok {
+			return "the operand's type can't be named in this file", false
+		}
+		fmt.Fprintf(&e.out, "%s%s%s(%d, ", Prefix, name, targ, id)
+		e.node(n.X, children)
+		e.out.WriteString(")")
+		return "unary", true
+	case *ast.IncDecStmt:
+		to := token.DEC
+		if n.Tok == token.DEC {
+			to = token.INC
+		}
+		id := ids(site, to)[0]
+		if site.Simple {
+			if !plainOperand(n.X) {
+				return "an inc/dec of a complex operand where only a simple statement is allowed", false
+			}
+			name := "Inc"
+			if n.Tok == token.DEC {
+				name = "Dec"
+			}
+			x := e.text(n.X)
+			fmt.Fprintf(&e.out, "%s = %s%s(%d, %s)", x, Prefix, name, id, x)
+			return "stmt-helper", true
+		}
+		fmt.Fprintf(&e.out, "if %sHit1(%d) == 1 { ", Prefix, id)
+		e.node(n.X, children)
+		e.out.WriteString(to.String() + " } else { ")
+		e.node(n.X, children)
+		e.out.WriteString(n.Tok.String() + " }")
+		return "stmt-if", true
+	case *ast.AssignStmt:
+		return e.assign(site, n, children)
+	case *ast.BranchStmt:
+		to := token.CONTINUE
+		if n.Tok == token.CONTINUE {
+			to = token.BREAK
+		}
+		label := ""
+		if n.Label != nil {
+			label = " " + n.Label.Name
+		}
+		fmt.Fprintf(&e.out, "if %sHit1(%d) == 1 { %s%s } else { %s%s }", Prefix, ids(site, to)[0], to, label, n.Tok, label)
+		return "branch", true
+	}
+	return "unsupported syntax", false
+}
+
+func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span) (string, bool) {
+	switch n.Op {
+	case token.LAND, token.LOR:
+		to := token.LOR
+		if n.Op == token.LOR {
+			to = token.LAND
+		}
+		id := ids(site, to)[0]
+		fmt.Fprintf(&e.out, "%sNot(%d, %sNot(%d, ", Prefix, id, Prefix, id)
+		e.node(n.X, children)
+		fmt.Fprintf(&e.out, ") %s %sNot(%d, ", n.Op, Prefix, id)
+		e.node(n.Y, children)
+		e.out.WriteString("))")
+		return "logical", true
+	case token.EQL, token.NEQ:
+		to := token.NEQ
+		if n.Op == token.NEQ {
+			to = token.EQL
+		}
+		fmt.Fprintf(&e.out, "%sNot(%d, (", Prefix, ids(site, to)[0])
+		e.node(n.X, children)
+		fmt.Fprintf(&e.out, " %s ", n.Op)
+		e.node(n.Y, children)
+		e.out.WriteString("))")
+		return "equality", true
+	}
+	if h, ok := compareHelpers[n.Op]; ok {
+		targ, ok := e.typeArg(n.X, n.X, n.Y)
+		if !ok {
+			return "the operands' type can't be named in this file", false
+		}
+		got := ids(site, h.boundary, h.negation)
+		fmt.Fprintf(&e.out, "%s%s%s(%d, %d, ", Prefix, h.name, targ, got[0], got[1])
+		e.node(n.X, children)
+		e.out.WriteString(", ")
+		e.node(n.Y, children)
+		e.out.WriteString(")")
+		return "ordered", true
+	}
+	name, ok := binaryHelpers[n.Op]
+	if !ok {
+		return "unsupported operator", false
+	}
+	form := "arith"
+	operands := []ast.Expr{n.X, n.Y}
+	if n.Op == token.SHL || n.Op == token.SHR {
+		form = "shift"
+		operands = operands[:1]
+	}
+	targ, ok := e.typeArg(n, operands...)
+	if !ok {
+		return "the operands' type can't be named in this file", false
+	}
+	var to token.Token
+	for _, m := range site.Mutants {
+		to = m.To
+	}
+	fmt.Fprintf(&e.out, "%s%s%s(%d, ", Prefix, name, targ, ids(site, to)[0])
+	e.node(n.X, children)
+	e.out.WriteString(", ")
+	e.node(n.Y, children)
+	e.out.WriteString(")")
+	return form, true
+}
+
+func (e *emitter) assign(site *mutation.Site, n *ast.AssignStmt, children []span) (string, bool) {
+	h := assignHelpers[n.Tok]
+	got := ids(site, h.first, h.second)
+	if site.Simple {
+		if !plainOperand(n.Lhs[0]) {
+			return "an assignment to a complex operand where only a simple statement is allowed", false
+		}
+		x := e.text(n.Lhs[0])
+		fmt.Fprintf(&e.out, "%s = %s%s(%d, %d, %s, ", x, Prefix, h.name, got[0], got[1], x)
+		e.node(n.Rhs[0], children)
+		e.out.WriteString(")")
+		return "stmt-helper", true
+	}
+	type branch struct {
+		id int
+		op token.Token
+	}
+	var branches []branch
+	if got[0] != 0 {
+		branches = append(branches, branch{got[0], h.first})
+	}
+	if got[1] != 0 {
+		branches = append(branches, branch{got[1], h.second})
+	}
+	stmt := func(op token.Token) {
+		e.node(n.Lhs[0], children)
+		fmt.Fprintf(&e.out, " %s ", op)
+		e.node(n.Rhs[0], children)
+	}
+	if len(branches) == 1 {
+		fmt.Fprintf(&e.out, "if %sHit1(%d) == 1 { ", Prefix, branches[0].id)
+	} else {
+		fmt.Fprintf(&e.out, "if %sK := %sHit2(%d, %d); %sK == 1 { ", Prefix, Prefix, branches[0].id, branches[1].id, Prefix)
+	}
+	stmt(branches[0].op)
+	if len(branches) == 2 {
+		fmt.Fprintf(&e.out, " } else if %sK == 2 { ", Prefix)
+		stmt(branches[1].op)
+	}
+	e.out.WriteString(" } else { ")
+	stmt(n.Tok)
+	e.out.WriteString(" }")
+	return "stmt-if", true
+}
+
+// plainOperand reports whether evaluating x twice is the same as once: an
+// identifier or a selector chain of identifiers.
+func plainOperand(x ast.Expr) bool {
+	switch x := x.(type) {
+	case *ast.Ident:
+		return x.Name != "_"
+	case *ast.SelectorExpr:
+		return plainOperand(x.X)
+	case *ast.ParenExpr:
+		return plainOperand(x.X)
+	}
+	return false
+}
+
+// typeArg returns an explicit type argument for a helper when every operand
+// takes its type from context (an untyped constant, or a shift of one), so
+// inference would otherwise pick the constant's default type. It returns
+// "" when inference is enough, and false when the type can't be named.
+func (e *emitter) typeArg(result ast.Expr, operands ...ast.Expr) (string, bool) {
+	info := e.f.Pkg.Info
+	for _, op := range operands {
+		if !untypedInSource(info, op) {
+			return "", true
+		}
+	}
+	t := info.TypeOf(result)
+	if t == nil {
+		return "", false
+	}
+	if b, ok := t.(*types.Basic); ok && b.Info()&types.IsUntyped != 0 {
+		return "", false
+	}
+	name, ok := e.typeName(t)
+	if !ok {
+		return "", false
+	}
+	return "[" + name + "]", true
+}
+
+func untypedInSource(info *types.Info, x ast.Expr) bool {
+	tv, ok := info.Types[x]
+	if ok && tv.Value != nil {
+		return true
+	}
+	switch x := x.(type) {
+	case *ast.ParenExpr:
+		return untypedInSource(info, x.X)
+	case *ast.BinaryExpr:
+		if x.Op == token.SHL || x.Op == token.SHR {
+			return untypedInSource(info, x.X)
+		}
+		return untypedInSource(info, x.X) && untypedInSource(info, x.Y)
+	case *ast.UnaryExpr:
+		return untypedInSource(info, x.X)
+	}
+	return false
+}
+
+// typeName writes t as this file would: unqualified for the package's own
+// types, through the file's import names for others.
+func (e *emitter) typeName(t types.Type) (string, bool) {
+	names := map[string]string{}
+	for _, imp := range e.f.AST.Imports {
+		path := strings.Trim(imp.Path.Value, `"`)
+		if imp.Name != nil {
+			names[path] = imp.Name.Name
+			continue
+		}
+		for _, p := range e.f.Pkg.Types.Imports() {
+			if p.Path() == path {
+				names[path] = p.Name()
+			}
+		}
+	}
+	ok := true
+	name := types.TypeString(t, func(p *types.Package) string {
+		if p == e.f.Pkg.Types {
+			return ""
+		}
+		n, found := names[p.Path()]
+		if !found || n == "_" {
+			ok = false
+			return p.Name()
+		}
+		if n == "." {
+			return ""
+		}
+		return n
+	})
+	return name, ok
+}
+
+// typeCheck checks the package with the rewritten files and returns the
+// sites the errors blame.
+func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutation.File]*rendered, runtime []byte) (map[*mutation.Site]string, error) {
+	byPath := map[string]*rendered{}
+	for f, r := range files {
+		byPath[f.Path] = r
+	}
+	fset := token.NewFileSet()
+	var syntax []*ast.File
+	for _, path := range pkg.SyntaxPaths {
+		src, err := sourceFor(path, byPath)
+		if err != nil {
+			return nil, err
+		}
+		f, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+		if err != nil {
+			if r := byPath[path]; r != nil {
+				return blameAll(r, "the rewrite does not parse: "+err.Error()), nil
+			}
+			return nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+		syntax = append(syntax, f)
+	}
+	runtimePath := filepath.Join(pkg.Dir, RuntimeFileName)
+	rf, err := parser.ParseFile(fset, runtimePath, runtime, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, fmt.Errorf("parse the runtime: %w", err)
+	}
+	syntax = append(syntax, rf)
+
+	var errs []types.Error
+	conf := types.Config{
+		Importer:  prog.Importer(pkg),
+		GoVersion: pkg.Types.GoVersion(),
+		Error: func(err error) {
+			if te, ok := err.(types.Error); ok {
+				errs = append(errs, te)
+			}
+		},
+	}
+	_, _ = conf.Check(pkg.Path, fset, syntax, nil)
+
+	blamed := map[*mutation.Site]string{}
+	for _, te := range errs {
+		pos := fset.Position(te.Pos)
+		r := byPath[pos.Filename]
+		if r == nil {
+			if pos.Filename == runtimePath {
+				return nil, fmt.Errorf("the runtime does not type-check in %s: %s", pkg.Path, te.Msg)
+			}
+			// An error in an untouched file means the package's code reacts
+			// to something the rewrite changed; give up on the package.
+			for _, r := range files {
+				for s, reason := range blameAll(r, "the rewrite broke "+pos.String()+": "+te.Msg) {
+					blamed[s] = reason
+				}
+			}
+			continue
+		}
+		site := innermost(r, pos.Offset)
+		if site != nil {
+			blamed[site] = "the rewrite does not type-check: " + te.Msg
+			continue
+		}
+		for _, s := range enclosingFuncSites(r, pos.Line) {
+			blamed[s] = "the rewrite does not type-check in this function: " + te.Msg
+		}
+	}
+	return blamed, nil
+}
+
+func sourceFor(path string, byPath map[string]*rendered) ([]byte, error) {
+	if r := byPath[path]; r != nil {
+		return r.src, nil
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	return src, nil
+}
+
+func blameAll(r *rendered, reason string) map[*mutation.Site]string {
+	out := map[*mutation.Site]string{}
+	for s := range r.spans {
+		out[s] = reason
+	}
+	return out
+}
+
+// innermost is the smallest site span holding the offset.
+func innermost(r *rendered, offset int) *mutation.Site {
+	var best *mutation.Site
+	bestLen := -1
+	for s, spans := range r.spans {
+		for _, sp := range spans {
+			if offset >= sp[0] && offset < sp[1] && (bestLen < 0 || sp[1]-sp[0] < bestLen) {
+				best = s
+				bestLen = sp[1] - sp[0]
+			}
+		}
+	}
+	return best
+}
+
+// enclosingFuncSites blames the sites of the declaration holding line, for
+// errors such as "missing return" that land on a closing brace. Rewrites
+// keep line numbers, so the original AST's lines apply.
+func enclosingFuncSites(r *rendered, line int) []*mutation.Site {
+	fset := r.file.Pkg.Fset
+	var lo, hi int
+	for _, d := range r.file.AST.Decls {
+		start, end := fset.Position(d.Pos()).Line, fset.Position(d.End()).Line
+		if line >= start && line <= end {
+			lo, hi = start, end
+		}
+	}
+	var out []*mutation.Site
+	for s := range r.spans {
+		l := s.Position().Line
+		if hi == 0 || (l >= lo && l <= hi) {
+			out = append(out, s)
+		}
+	}
+	slices.SortFunc(out, func(a, b *mutation.Site) int { return int(a.OpPos - b.OpPos) })
+	return out
+}

@@ -1,0 +1,352 @@
+package mutation
+
+import (
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+)
+
+// FindConfig narrows which mutants Find makes.
+type FindConfig struct {
+	// Operators enabled; nil means all.
+	Operators map[Operator]bool
+	// Lines reports whether a line of a file (by absolute path) is in
+	// scope; nil means every line.
+	Lines func(path string, line int) bool
+}
+
+// Find returns the sites in the program's packages, in source order, with
+// their mutants numbered from 1 across the whole program.
+func Find(prog *Program, cfg FindConfig) []*Site {
+	var sites []*Site
+	nextID := 1
+	for _, pkg := range prog.Packages {
+		for _, file := range pkg.Files {
+			f := &finder{file: file, info: pkg.Info, cfg: cfg, ids: map[string]int{}, skip: map[ast.Node]bool{}}
+			f.walk()
+			for _, s := range f.sites {
+				for _, m := range s.Mutants {
+					if m.Status == NotViable {
+						continue
+					}
+					m.ID = nextID
+					nextID++
+				}
+			}
+			sites = append(sites, f.sites...)
+		}
+	}
+	return sites
+}
+
+type finder struct {
+	file  *File
+	info  *types.Info
+	cfg   FindConfig
+	sites []*Site
+	stack []ast.Node
+	// ids counts mutants per decl and operator for stable IDs.
+	ids  map[string]int
+	decl string
+	// skip holds nodes gremlins never mutates, which must not count toward
+	// stable IDs either.
+	skip map[ast.Node]bool
+}
+
+func (f *finder) walk() {
+	for _, decl := range f.file.AST.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			f.decl = funcName(d)
+			f.inspect(d)
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				f.decl = specName(spec)
+				if d.Tok == token.CONST {
+					// Constant declarations can't hold a function call, and
+					// a constant mutant is no longer constant. They still
+					// count toward stable IDs, as in gremlins.
+					f.countOnly(spec)
+					continue
+				}
+				f.inspect(spec)
+			}
+		}
+	}
+}
+
+func (f *finder) inspect(root ast.Node) {
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			f.stack = f.stack[:len(f.stack)-1]
+			return true
+		}
+		if f.skip[n] {
+			return false
+		}
+		f.markSkipped(n)
+		f.visit(n)
+		f.stack = append(f.stack, n)
+		return true
+	})
+}
+
+func (f *finder) countOnly(root ast.Node) {
+	ast.Inspect(root, func(n ast.Node) bool {
+		if tok, unary, ok := operatorOf(n); ok {
+			for _, r := range replacementsFor(tok, unary, n) {
+				if f.enabled(r.op) {
+					f.nextStableID(r.op)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func (f *finder) nextStableID(op Operator) string {
+	key := fmt.Sprintf("%s:%s:%s", f.file.Rel, f.decl, op)
+	f.ids[key]++
+	return fmt.Sprintf("%s#%d", key, f.ids[key])
+}
+
+// operatorOf returns the token gremlins would mutate in n, if any.
+func operatorOf(n ast.Node) (token.Token, bool, bool) {
+	switch n := n.(type) {
+	case *ast.BinaryExpr:
+		return n.Op, false, true
+	case *ast.UnaryExpr:
+		return n.Op, true, n.Op == token.SUB || n.Op == token.ADD
+	case *ast.IncDecStmt:
+		return n.Tok, false, true
+	case *ast.AssignStmt:
+		_, ok := assignReplacements[n.Tok]
+		return n.Tok, false, ok
+	case *ast.BranchStmt:
+		return n.Tok, false, n.Tok == token.BREAK || n.Tok == token.CONTINUE
+	}
+	return token.ILLEGAL, false, false
+}
+
+func replacementsFor(tok token.Token, unary bool, n ast.Node) []replacement {
+	switch n.(type) {
+	case *ast.BinaryExpr:
+		return binaryReplacements[tok]
+	case *ast.UnaryExpr:
+		if unary {
+			return unaryReplacements[tok]
+		}
+	case *ast.IncDecStmt:
+		return incDecReplacements[tok]
+	case *ast.AssignStmt:
+		return assignReplacements[tok]
+	case *ast.BranchStmt:
+		return branchReplacements[tok]
+	}
+	return nil
+}
+
+func (f *finder) visit(n ast.Node) {
+	tok, unary, ok := operatorOf(n)
+	if !ok {
+		return
+	}
+	reps := replacementsFor(tok, unary, n)
+	if len(reps) == 0 {
+		return
+	}
+	site := &Site{File: f.file, Node: n, Tok: tok, Func: f.decl}
+	switch n := n.(type) {
+	case *ast.BinaryExpr:
+		site.Kind = KindBinary
+		site.OpPos = n.OpPos
+	case *ast.UnaryExpr:
+		site.Kind = KindUnary
+		site.OpPos = n.OpPos
+	case *ast.IncDecStmt:
+		site.Kind = KindIncDec
+		site.OpPos = n.TokPos
+		site.Simple = f.inSimplePosition(n)
+	case *ast.AssignStmt:
+		site.Kind = KindAssign
+		site.OpPos = n.TokPos
+		site.Simple = f.inSimplePosition(n)
+	case *ast.BranchStmt:
+		site.Kind = KindBranch
+		site.OpPos = n.TokPos
+	}
+
+	// Stable IDs count every enabled mutant gremlins would make, including
+	// constant and out-of-diff ones, so the numbering matches its own.
+	stableIDs := make([]string, len(reps))
+	for i, r := range reps {
+		if f.enabled(r.op) {
+			stableIDs[i] = f.nextStableID(r.op)
+		}
+	}
+
+	if f.isConstant(n) {
+		return
+	}
+	pos := site.Position()
+	if f.cfg.Lines != nil && !f.cfg.Lines(f.file.Path, pos.Line) {
+		return
+	}
+	for i, r := range reps {
+		if !f.enabled(r.op) {
+			continue
+		}
+		m := &Mutant{StableID: stableIDs[i], Site: site, Operator: r.op, To: r.to}
+		if reason := f.unviable(n, r); reason != "" {
+			m.Status = NotViable
+			m.Reason = reason
+		}
+		site.Mutants = append(site.Mutants, m)
+	}
+	if len(site.Mutants) > 0 {
+		f.sites = append(f.sites, site)
+	}
+}
+
+func (f *finder) isConstantZero(e ast.Expr) bool {
+	tv, ok := f.info.Types[e]
+	if !ok || tv.Value == nil {
+		return false
+	}
+	// Only integer division by a constant zero is a compile error; a float
+	// divided by zero is +Inf or NaN at run time.
+	if !Classify(tv.Type).Integer {
+		return false
+	}
+	return tv.Value.Kind() == constant.Int && constant.Sign(tv.Value) == 0
+}
+
+func (f *finder) enabled(op Operator) bool {
+	return f.cfg.Operators == nil || f.cfg.Operators[op]
+}
+
+func (f *finder) isConstant(n ast.Node) bool {
+	expr, ok := n.(ast.Expr)
+	if !ok {
+		return false
+	}
+	tv, ok := f.info.Types[expr]
+	return ok && tv.Value != nil
+}
+
+// inSimplePosition reports whether a statement sits where Go allows only a
+// simple statement, so an if statement can't replace it.
+func (f *finder) inSimplePosition(n ast.Stmt) bool {
+	if len(f.stack) == 0 {
+		return false
+	}
+	switch p := f.stack[len(f.stack)-1].(type) {
+	case *ast.ForStmt:
+		return p.Init == n || p.Post == n
+	case *ast.IfStmt:
+		return p.Init == n
+	case *ast.SwitchStmt:
+		return p.Init == n
+	case *ast.TypeSwitchStmt:
+		return p.Init == n
+	case *ast.CommClause:
+		return p.Comm == n
+	}
+	return false
+}
+
+// unviable says why a replacement wouldn't compile, or "" when it would.
+func (f *finder) unviable(n ast.Node, r replacement) string {
+	switch n := n.(type) {
+	case *ast.BinaryExpr:
+		if r.op == ArithmeticBase && !isNumeric(f.info.TypeOf(n.X)) && !isNumeric(f.info.TypeOf(n.Y)) {
+			return fmt.Sprintf("%s is not defined on %s", r.to, f.info.TypeOf(n))
+		}
+		if (r.to == token.QUO || r.to == token.REM) && f.isConstantZero(n.Y) {
+			return "division by a constant zero"
+		}
+	case *ast.AssignStmt:
+		lhs := f.info.TypeOf(n.Lhs[0])
+		rhs := f.info.TypeOf(n.Rhs[0])
+		switch r.op {
+		case InvertAssignments:
+			if !isNumeric(lhs) {
+				return fmt.Sprintf("%s is not defined on %s", r.to, lhs)
+			}
+			if r.to == token.QUO_ASSIGN && f.isConstantZero(n.Rhs[0]) {
+				return "division by a constant zero"
+			}
+		case RemoveSelfAssignments:
+			if n.Tok == token.SHL_ASSIGN || n.Tok == token.SHR_ASSIGN {
+				tv := f.info.Types[n.Rhs[0]]
+				if tv.Value != nil || rhs == nil || lhs == nil || !types.Identical(lhs, rhs) {
+					return "the shift count's type differs from the operand's"
+				}
+			}
+		}
+	case *ast.BranchStmt:
+		if n.Tok == token.BREAK && !f.breakCanContinue(n) {
+			return "continue is only valid inside a for loop"
+		}
+	}
+	return ""
+}
+
+// breakCanContinue reports whether turning a break into continue compiles:
+// the continue needs a for loop, the labelled one if there's a label.
+func (f *finder) breakCanContinue(n *ast.BranchStmt) bool {
+	for i := len(f.stack) - 1; i >= 0; i-- {
+		switch s := f.stack[i].(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ForStmt, *ast.RangeStmt:
+			if n.Label == nil {
+				return true
+			}
+		case *ast.LabeledStmt:
+			if n.Label != nil && s.Label.Name == n.Label.Name {
+				switch s.Stmt.(type) {
+				case *ast.ForStmt, *ast.RangeStmt:
+					return true
+				}
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func funcName(d *ast.FuncDecl) string {
+	if d.Recv == nil || len(d.Recv.List) == 0 {
+		return d.Name.Name
+	}
+	return recvTypeName(d.Recv.List[0].Type) + "." + d.Name.Name
+}
+
+func recvTypeName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.StarExpr:
+		return recvTypeName(e.X)
+	case *ast.IndexExpr:
+		return recvTypeName(e.X)
+	case *ast.IndexListExpr:
+		return recvTypeName(e.X)
+	case *ast.ParenExpr:
+		return recvTypeName(e.X)
+	case *ast.Ident:
+		return e.Name
+	}
+	return ""
+}
+
+func specName(spec ast.Spec) string {
+	switch s := spec.(type) {
+	case *ast.ValueSpec:
+		return s.Names[0].Name
+	case *ast.TypeSpec:
+		return s.Name.Name
+	}
+	return ""
+}
