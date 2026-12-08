@@ -1,0 +1,4 @@
+/bin/
+/.chimera/
+*.test
+coverage.out
