@@ -30,6 +30,8 @@ type Config struct {
 	Patterns []string
 	// Diff limits mutants to lines added since this git ref.
 	Diff string
+	// Include adds the mutants with these stable IDs to those Diff admits.
+	Include map[string]bool
 	// Mutant re-judges only the mutant with this stable ID (or a unique
 	// prefix of one).
 	Mutant             string
@@ -87,6 +89,18 @@ type Report struct {
 	Warnings       []string
 	// Reached maps a mutant's stable ID to the tests that reached it.
 	Reached map[string][]string
+	// Ratchet is set by a run that compared the branch's tests with the
+	// base's.
+	Ratchet *Ratchet
+}
+
+// Ratchet is what a ratchet run compared against the base's tests.
+type Ratchet struct {
+	// Packages are the import paths whose base tests were compared.
+	Packages []string
+	// BaseTime is how long copying the module and running the base's
+	// tests took.
+	BaseTime time.Duration
 }
 
 // Failed reports whether the run should fail CI: any mutant the tests
@@ -97,7 +111,7 @@ func (r *Report) Failed() bool {
 	}
 	for _, m := range r.Mutants {
 		switch m.Status {
-		case mutation.Lived, mutation.NotCovered, mutation.Flaky:
+		case mutation.Lived, mutation.NotCovered, mutation.Flaky, mutation.Weakened:
 			return true
 		}
 	}
@@ -317,7 +331,7 @@ func (e *engine) warn(format string, args ...any) {
 }
 
 func (e *engine) findSites() error {
-	findCfg := mutation.FindConfig{Operators: e.cfg.Operators}
+	findCfg := mutation.FindConfig{Operators: e.cfg.Operators, Include: e.cfg.Include}
 	if e.cfg.Diff != "" && e.cfg.Mutant == "" {
 		lines, err := diff.Changed(e.prog.ModuleDir, e.cfg.Diff)
 		if err != nil {

@@ -33,7 +33,7 @@ func Text(w io.Writer, r *engine.Report) {
 	}
 	attention := sorted(r.Mutants, func(m *mutation.Mutant) bool {
 		switch m.Status {
-		case mutation.Lived, mutation.NotCovered, mutation.Flaky:
+		case mutation.Lived, mutation.NotCovered, mutation.Flaky, mutation.Weakened:
 			return true
 		}
 		return false
@@ -44,10 +44,18 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "            id: %s\n", m.StableID)
 		fmt.Fprintf(w, "            - %s\n", strings.TrimSpace(m.Original()))
 		fmt.Fprintf(w, "            + %s\n", strings.TrimSpace(m.Mutated()))
-		if len(m.TestsRun) > 0 && m.Status == mutation.Lived {
+		if m.Status == mutation.Weakened {
+			if m.KilledOnBaseBy != "" {
+				fmt.Fprintf(w, "            killed on the base by %s; the branch's tests don't catch it\n", m.KilledOnBaseBy)
+			} else {
+				fmt.Fprintf(w, "            timed out on the base; the branch's tests don't catch it\n")
+			}
+		}
+		lived := m.Status == mutation.Lived || m.Status == mutation.Weakened
+		if len(m.TestsRun) > 0 && lived {
 			fmt.Fprintf(w, "            reached by %s\n", summarise(m.TestsRun, 5))
 		}
-		if m.Status == mutation.Lived && m.Gap != "" {
+		if lived && m.Gap != "" {
 			fmt.Fprintf(w, "            %s gap: %s\n", m.Gap, m.Hint)
 		}
 		if m.Reason != "" && m.Status != mutation.NotCovered {
@@ -63,9 +71,13 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "DISAGREE    %s:%d:%d %s: schemata %s, classic %s\n", d.Mutant.Site.File.Rel, pos.Line, pos.Column, d.Mutant.StableID, d.Schemata, d.Classic)
 	}
 
-	fmt.Fprintf(w, "Killed: %d, Lived: %d, Not covered: %d, Timed out: %d, Flaky: %d, Not viable: %d\n",
+	fmt.Fprintf(w, "Killed: %d, Lived: %d, Not covered: %d, Timed out: %d, Flaky: %d, Not viable: %d",
 		counts[mutation.Killed], counts[mutation.Lived], counts[mutation.NotCovered],
 		counts[mutation.TimedOut], counts[mutation.Flaky], counts[mutation.NotViable])
+	if r.Ratchet != nil {
+		fmt.Fprintf(w, ", Weakened: %d", counts[mutation.Weakened])
+	}
+	fmt.Fprintln(w)
 	judged := counts[mutation.Killed] + counts[mutation.Lived] + counts[mutation.TimedOut]
 	if judged > 0 {
 		fmt.Fprintf(w, "Test efficacy: %.2f%%\n", 100*float64(counts[mutation.Killed]+counts[mutation.TimedOut])/float64(judged))

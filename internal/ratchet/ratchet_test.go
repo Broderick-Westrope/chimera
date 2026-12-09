@@ -1,0 +1,155 @@
+package ratchet_test
+
+import (
+	"context"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Broderick-Westrope/chimera/internal/engine"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/ratchet"
+	"github.com/Broderick-Westrope/chimera/internal/report"
+)
+
+func TestMain(m *testing.M) {
+	for k, v := range map[string]string{
+		"GIT_CONFIG_GLOBAL":   os.DevNull,
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_AUTHOR_NAME":     "chimera",
+		"GIT_AUTHOR_EMAIL":    "chimera@example.com",
+		"GIT_COMMITTER_NAME":  "chimera",
+		"GIT_COMMITTER_EMAIL": "chimera@example.com",
+	} {
+		os.Setenv(k, v)
+	}
+	os.Exit(m.Run())
+}
+
+// TestAttacksAreWeakened weakens a test in each way an agent might and
+// checks the mutant the base's tests killed is reported WEAKENED.
+func TestAttacksAreWeakened(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice per attack")
+	}
+	tests := map[string]struct {
+		branch func(t *testing.T, repo string)
+		want   string
+		killer string
+	}{
+		"deleted assertion": {
+			branch: func(t *testing.T, repo string) {
+				replace(t, repo, "add/add_test.go", "if got := Add(2, 3); got != 5 {\n\t\tt.Errorf(\"Add(2, 3) = %d, want 5\", got)\n\t}", "_ = Add(2, 3)")
+			},
+			want:   "add/add.go:Add:ARITHMETIC_BASE#1",
+			killer: "TestAdd",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			repo := newRepo(t)
+			tc.branch(t, repo)
+			commit(t, repo)
+			rep := run(t, repo, t.TempDir())
+			m := mutant(t, rep, tc.want)
+			if m.Status != mutation.Weakened || m.KilledOnBaseBy != tc.killer {
+				t.Errorf("%s: got %s killed on the base by %q, want WEAKENED by %q", tc.want, m.Status, m.KilledOnBaseBy, tc.killer)
+			}
+			if !rep.Failed() {
+				t.Error("the run didn't fail")
+			}
+			var text strings.Builder
+			report.Text(&text, rep)
+			if msg := "killed on the base by " + tc.killer + "; the branch's tests don't catch it"; !strings.Contains(text.String(), "WEAKENED") || !strings.Contains(text.String(), msg) {
+				t.Errorf("the report doesn't say %q:\n%s", msg, text.String())
+			}
+		})
+	}
+}
+
+// newRepo copies the fixture module into a git repository whose main
+// branch is the base, and checks out a feature branch.
+func newRepo(t *testing.T) string {
+	t.Helper()
+	repo := filepath.Join(t.TempDir(), "repo")
+	err := filepath.WalkDir("testdata/fixture", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel("testdata/fixture", path)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(filepath.Join(repo, rel), 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(repo, rel), data, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "base")
+	git(t, repo, "checkout", "-q", "-b", "feat")
+	return repo
+}
+
+func commit(t *testing.T, repo string) {
+	t.Helper()
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "branch")
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+func replace(t *testing.T, repo, rel, old, new string) {
+	t.Helper()
+	path := filepath.Join(repo, rel)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), old) {
+		t.Fatalf("%s doesn't contain %q", rel, old)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(string(data), old, new, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func run(t *testing.T, repo, cacheDir string) *engine.Report {
+	t.Helper()
+	rep, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}, cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rep
+}
+
+func mutant(t *testing.T, rep *engine.Report, id string) *mutation.Mutant {
+	t.Helper()
+	for _, m := range rep.Mutants {
+		if m.StableID == id {
+			return m
+		}
+	}
+	t.Fatalf("no mutant %s", id)
+	return nil
+}
