@@ -105,9 +105,15 @@ type Report struct {
 	// LeftOut maps a package's import path to the tests SkipFailingTests
 	// left out of it.
 	LeftOut map[string][]string
+	// SuiteTime maps a package's import path to its tests' traced durations
+	// added up.
+	SuiteTime map[string]time.Duration
 	// Ratchet is set by a run that compared the branch's tests with the
 	// base's.
 	Ratchet *Ratchet
+	// FailToPass is set by a run that undid the branch's non-test changes
+	// and ran its tests on the old code.
+	FailToPass *FailToPass
 }
 
 // Ratchet is what a ratchet run compared against the base's tests.
@@ -130,10 +136,49 @@ type Ratchet struct {
 	BaseTime time.Duration
 }
 
+// FailToPass is what running the branch's tests on the merge base's
+// non-test code found.
+type FailToPass struct {
+	// Untested is true when no test failed on the old code and passed on
+	// the branch's, and no package was tested by compilation.
+	Untested bool
+	// Changed are the non-test files undone whose packages' tests ran,
+	// relative to the module.
+	Changed []string
+	// NotChecked are changed files this platform doesn't compile, relative
+	// to the module.
+	NotChecked []string
+	Packages   []FailToPassPackage
+	// Time is how long the copy, its builds and both runs took.
+	Time time.Duration
+}
+
+// FailToPassPackage is one package's part of a fail-to-pass check.
+type FailToPassPackage struct {
+	ImportPath string
+	// RegressionTests failed on the old code and pass on the branch's.
+	RegressionTests []string
+	// TestedByCompilation is true when none of the package's test files
+	// builds without the branch's code; CompileErrors says why.
+	TestedByCompilation bool
+	CompileErrors       string
+	// FilesLeftOut are test files, relative to the module, that need the
+	// branch's code to build, so the old run went without them.
+	FilesLeftOut []string
+	// FailingForOtherReasons failed on the old code and on the branch's in
+	// the copy.
+	FailingForOtherReasons []string
+	// TimedOut are tests that ran out of time on the old code, which
+	// counts as failing there.
+	TimedOut []string
+	NoTests  bool
+}
+
 // Failed reports whether the run should fail CI: any mutant the tests
-// didn't catch or couldn't judge, or a disagreement between engines.
+// didn't catch or couldn't judge, a disagreement between engines, or a
+// change no test fails without.
 func (r *Report) Failed() bool {
-	if len(r.Disagreements) > 0 {
+	if len(r.Disagreements) > 0 || (r.FailToPass != nil && r.FailToPass.Untested) {
 		return true
 	}
 	for _, m := range r.Mutants {
@@ -223,7 +268,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		log = io.Discard
 	}
 	start := time.Now()
-	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}, Tests: map[string][]string{}, LeftOut: map[string][]string{}}}
+	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}, Tests: map[string][]string{}, LeftOut: map[string][]string{}, SuiteTime: map[string]time.Duration{}}}
 	if os.Getenv("GOMAXPROCS") == "" {
 		// Every worker runs a test process, and each would otherwise
 		// start a thread per CPU; past about twice the CPUs in total the

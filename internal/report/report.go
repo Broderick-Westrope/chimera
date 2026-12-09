@@ -118,6 +118,44 @@ func Text(w io.Writer, r *engine.Report) {
 			fmt.Fprintln(w)
 		}
 	}
+	if f := r.FailToPass; f != nil {
+		if f.Untested {
+			fmt.Fprintf(w, "%-11s no test fails when this change is undone\n", "UNTESTED")
+			fmt.Fprintf(w, "            changed: %s\n", summarise(f.Changed, 10))
+			fmt.Fprintln(w)
+		}
+		for _, p := range f.Packages {
+			fmt.Fprintf(w, "Fail-to-pass %s:\n", p.ImportPath)
+			for _, list := range []struct {
+				title string
+				items []string
+			}{
+				{"regression tests", p.RegressionTests},
+				{"timed out on the old code", p.TimedOut},
+				{"failing for other reasons, on the old code and the branch's", p.FailingForOtherReasons},
+				{"test files left out, since they need the branch's code", p.FilesLeftOut},
+			} {
+				if len(list.items) > 0 {
+					fmt.Fprintf(w, "  %s: %s\n", list.title, summarise(list.items, 5))
+				}
+			}
+			if p.TestedByCompilation {
+				fmt.Fprintln(w, "  tested by compilation: no test file builds without the branch's code")
+				for _, line := range strings.Split(strings.TrimRight(p.CompileErrors, "\n"), "\n") {
+					fmt.Fprintf(w, "    %s\n", line)
+				}
+			}
+			if p.NoTests {
+				fmt.Fprintln(w, "  no tests")
+			}
+		}
+		if len(f.NotChecked) > 0 {
+			fmt.Fprintf(w, "Fail-to-pass: changed files not checked on this platform: %s\n", summarise(f.NotChecked, 10))
+		}
+		if len(f.Packages) > 0 || len(f.NotChecked) > 0 {
+			fmt.Fprintln(w)
+		}
+	}
 
 	for _, d := range r.Disagreements {
 		pos := d.Mutant.Site.Position()
@@ -169,6 +207,25 @@ func Text(w io.Writer, r *engine.Report) {
 	}
 	if r.Ratchet != nil {
 		fmt.Fprintf(w, "Ratchet: compared the base's tests of %d packages with the branch's (%s)\n", len(r.Ratchet.Packages), r.Ratchet.BaseTime.Round(time.Millisecond))
+	}
+	if f := r.FailToPass; f != nil {
+		if len(f.Changed) == 0 {
+			fmt.Fprintln(w, "Fail-to-pass: no non-test change to undo on this platform")
+		} else {
+			regressions := 0
+			withRegressions := 0
+			byCompilation := 0
+			for _, p := range f.Packages {
+				regressions += len(p.RegressionTests)
+				if len(p.RegressionTests) > 0 {
+					withRegressions++
+				}
+				if p.TestedByCompilation {
+					byCompilation++
+				}
+			}
+			fmt.Fprintf(w, "Fail-to-pass: %d regression tests in %d of %d packages, %d tested by compilation (%s)\n", regressions, withRegressions, len(f.Packages), byCompilation, f.Time.Round(time.Millisecond))
+		}
 	}
 	var phases []string
 	for _, p := range r.Phases {
@@ -240,9 +297,29 @@ type jsonReport struct {
 	Warnings       []string       `json:"warnings"`
 	Counts         map[string]int `json:"counts"`
 	// Gaps counts LIVED mutants by operator and then gap.
-	Gaps    map[string]map[string]int `json:"gaps"`
-	Ratchet *jsonRatchet              `json:"ratchet,omitempty"`
-	Mutants []jsonMutant              `json:"mutants"`
+	Gaps       map[string]map[string]int `json:"gaps"`
+	Ratchet    *jsonRatchet              `json:"ratchet,omitempty"`
+	FailToPass *jsonFailToPass           `json:"fail_to_pass,omitempty"`
+	Mutants    []jsonMutant              `json:"mutants"`
+}
+
+type jsonFailToPass struct {
+	Untested   bool                    `json:"untested"`
+	Changed    []string                `json:"changed"`
+	NotChecked []string                `json:"not_checked"`
+	Packages   []jsonFailToPassPackage `json:"packages"`
+	Seconds    float64                 `json:"seconds"`
+}
+
+type jsonFailToPassPackage struct {
+	Package                string   `json:"package"`
+	RegressionTests        []string `json:"regression_tests"`
+	TestedByCompilation    bool     `json:"tested_by_compilation"`
+	CompileErrors          string   `json:"compile_errors,omitempty"`
+	FilesLeftOut           []string `json:"files_left_out"`
+	FailingForOtherReasons []string `json:"failing_for_other_reasons"`
+	TimedOut               []string `json:"timed_out"`
+	NoTests                bool     `json:"no_tests"`
 }
 
 type jsonRatchet struct {
@@ -318,6 +395,27 @@ func JSON(path string, r *engine.Report) error {
 			TestsDropped:        nonNil(rt.TestsDropped),
 			FilesNotCompared:    nonNil(rt.FilesNotCompared),
 			BaseSeconds:         rt.BaseTime.Seconds(),
+		}
+	}
+	if f := r.FailToPass; f != nil {
+		out.FailToPass = &jsonFailToPass{
+			Untested:   f.Untested,
+			Changed:    nonNil(f.Changed),
+			NotChecked: nonNil(f.NotChecked),
+			Packages:   []jsonFailToPassPackage{},
+			Seconds:    f.Time.Seconds(),
+		}
+		for _, p := range f.Packages {
+			out.FailToPass.Packages = append(out.FailToPass.Packages, jsonFailToPassPackage{
+				Package:                p.ImportPath,
+				RegressionTests:        nonNil(p.RegressionTests),
+				TestedByCompilation:    p.TestedByCompilation,
+				CompileErrors:          p.CompileErrors,
+				FilesLeftOut:           nonNil(p.FilesLeftOut),
+				FailingForOtherReasons: nonNil(p.FailingForOtherReasons),
+				TimedOut:               nonNil(p.TimedOut),
+				NoTests:                p.NoTests,
+			})
 		}
 	}
 	for _, d := range r.Disagreements {

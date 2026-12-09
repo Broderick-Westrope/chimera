@@ -154,3 +154,113 @@ func TestWeakenedIsGroupedByKiller(t *testing.T) {
 		t.Errorf("the TestShared group doesn't hold its two mutants:\n%s", group)
 	}
 }
+
+func failToPassReport() *engine.Report {
+	return &engine.Report{Reached: map[string][]string{}, FailToPass: &engine.FailToPass{
+		Changed:    []string{"clamp/clamp.go", "clamp/limit.go"},
+		NotChecked: []string{"clamp/clamp_linux.go"},
+		Packages: []engine.FailToPassPackage{
+			{
+				ImportPath:             "example.com/m/clamp",
+				RegressionTests:        []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestF"},
+				FilesLeftOut:           []string{"clamp/export_test.go"},
+				FailingForOtherReasons: []string{"TestGit"},
+				TimedOut:               []string{"TestHang"},
+			},
+			{ImportPath: "example.com/m/limit", TestedByCompilation: true, CompileErrors: "./limit_test.go:5:9: undefined: New\n"},
+			{ImportPath: "example.com/m/empty", NoTests: true},
+		},
+	}}
+}
+
+func TestTextFailToPass(t *testing.T) {
+	var b strings.Builder
+	report.Text(&b, failToPassReport())
+	got := b.String()
+	for _, want := range []string{
+		"Fail-to-pass example.com/m/clamp:\n" +
+			"  regression tests: TestA, TestB, TestC, TestD, TestE and 1 more\n" +
+			"  timed out on the old code: TestHang\n" +
+			"  failing for other reasons, on the old code and the branch's: TestGit\n" +
+			"  test files left out, since they need the branch's code: clamp/export_test.go\n",
+		"Fail-to-pass example.com/m/limit:\n  tested by compilation: no test file builds without the branch's code\n    ./limit_test.go:5:9: undefined: New\n",
+		"Fail-to-pass example.com/m/empty:\n  no tests\n",
+		"Fail-to-pass: changed files not checked on this platform: clamp/clamp_linux.go\n",
+		"Fail-to-pass: 6 regression tests in 1 of 3 packages, 1 tested by compilation",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing:\n%s\nin:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "UNTESTED") {
+		t.Errorf("a tested change is reported UNTESTED:\n%s", got)
+	}
+}
+
+func TestTextUntestedChange(t *testing.T) {
+	rep := &engine.Report{Reached: map[string][]string{}, FailToPass: &engine.FailToPass{
+		Untested: true,
+		Changed:  []string{"clamp/clamp.go"},
+		Packages: []engine.FailToPassPackage{{ImportPath: "example.com/m/clamp"}},
+	}}
+	var b strings.Builder
+	report.Text(&b, rep)
+	if want := "UNTESTED    no test fails when this change is undone\n            changed: clamp/clamp.go\n"; !strings.Contains(b.String(), want) {
+		t.Errorf("missing:\n%s\nin:\n%s", want, b.String())
+	}
+}
+
+func TestTextNothingToUndo(t *testing.T) {
+	rep := &engine.Report{Reached: map[string][]string{}, FailToPass: &engine.FailToPass{NotChecked: []string{"x_linux.go"}}}
+	var b strings.Builder
+	report.Text(&b, rep)
+	if want := "Fail-to-pass: no non-test change to undo on this platform\n"; !strings.Contains(b.String(), want) {
+		t.Errorf("missing:\n%s\nin:\n%s", want, b.String())
+	}
+}
+
+func TestJSONFailToPass(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	if err := report.JSON(path, failToPassReport()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type pkg struct {
+		Package                string   `json:"package"`
+		RegressionTests        []string `json:"regression_tests"`
+		TestedByCompilation    bool     `json:"tested_by_compilation"`
+		CompileErrors          string   `json:"compile_errors"`
+		FilesLeftOut           []string `json:"files_left_out"`
+		FailingForOtherReasons []string `json:"failing_for_other_reasons"`
+		TimedOut               []string `json:"timed_out"`
+		NoTests                bool     `json:"no_tests"`
+	}
+	var got struct {
+		FailToPass struct {
+			Untested   bool     `json:"untested"`
+			Changed    []string `json:"changed"`
+			NotChecked []string `json:"not_checked"`
+			Packages   []pkg    `json:"packages"`
+		} `json:"fail_to_pass"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	f := got.FailToPass
+	if f.Untested || !slices.Equal(f.Changed, []string{"clamp/clamp.go", "clamp/limit.go"}) || !slices.Equal(f.NotChecked, []string{"clamp/clamp_linux.go"}) || len(f.Packages) != 3 {
+		t.Fatalf("fail_to_pass = %+v", f)
+	}
+	want := pkg{Package: "example.com/m/clamp", RegressionTests: []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestF"}, FilesLeftOut: []string{"clamp/export_test.go"}, FailingForOtherReasons: []string{"TestGit"}, TimedOut: []string{"TestHang"}}
+	if !reflect.DeepEqual(f.Packages[0], want) {
+		t.Errorf("package = %+v, want %+v", f.Packages[0], want)
+	}
+	if p := f.Packages[1]; !p.TestedByCompilation || p.CompileErrors == "" || p.RegressionTests == nil {
+		t.Errorf("tested-by-compilation package = %+v, want its errors and an empty list of regression tests", p)
+	}
+	if !strings.Contains(string(data), `"fail_to_pass": {`) {
+		t.Errorf("no fail_to_pass field:\n%s", data)
+	}
+}

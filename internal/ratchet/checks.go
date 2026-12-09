@@ -81,31 +81,8 @@ func (p *plan) checkReplaces() error {
 // back, and every package's non-test code as the working tree has it. A
 // copy that silently differs would report nothing WEAKENED and pass.
 func (p *plan) checkCopy(root string) error {
-	for _, c := range p.restore {
-		if p.givenBack(c.Path) {
-			continue
-		}
-		inBase, err := copyPath(root, c.Path)
-		if err != nil {
-			return err
-		}
-		got, exists, err := readEntry(inBase)
-		if err != nil {
-			return err
-		}
-		if c.Added {
-			if exists {
-				return fmt.Errorf("ratchet: the base copy has %s, which the merge base doesn't", c.Path)
-			}
-			continue
-		}
-		want, err := p.branch.BaseFile(c.Path)
-		if err != nil {
-			return err
-		}
-		if !exists || !bytes.Equal(got, want.Data) {
-			return fmt.Errorf("ratchet: the base copy's %s differs from the merge base's", c.Path)
-		}
+	if err := p.checkRestored(root); err != nil {
+		return err
 	}
 	for _, pk := range p.pkgs {
 		names := map[string]struct{}{}
@@ -316,4 +293,36 @@ func declaredTests(file string) ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+// checkRestored makes sure every restored path in the copy at root is as
+// the merge base has it, unless the restore loop gave it back.
+func (p *plan) checkRestored(root string) error {
+	for _, c := range p.restore {
+		if p.givenBack(c.Path) {
+			continue
+		}
+		inBase, err := copyPath(root, c.Path)
+		if err != nil {
+			return err
+		}
+		got, exists, err := readEntry(inBase)
+		if err != nil {
+			return err
+		}
+		if c.Added {
+			if exists {
+				return fmt.Errorf("ratchet: the base copy has %s, which the merge base doesn't", c.Path)
+			}
+			continue
+		}
+		want, err := p.branch.BaseFile(c.Path)
+		if err != nil {
+			return err
+		}
+		if !exists || !bytes.Equal(got, want.Data) {
+			return fmt.Errorf("ratchet: the base copy's %s differs from the merge base's", c.Path)
+		}
+	}
+	return nil
 }

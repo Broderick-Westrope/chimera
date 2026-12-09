@@ -69,6 +69,9 @@ func run(args []string) int {
 	} else {
 		rep, err = engine.Run(ctx, cfg)
 	}
+	if err == nil && opts.failToPass {
+		err = ratchet.FailToPass(ctx, cfg, copyRoot(), rep)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, "chimera: interrupted")
@@ -109,6 +112,7 @@ func run(args []string) int {
 type options struct {
 	diff        string
 	ratchet     bool
+	failToPass  bool
 	mutant      string
 	workers     int
 	coefficient float64
@@ -134,6 +138,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs := flag.NewFlagSet("chimera run", flag.ContinueOnError)
 	fs.StringVar(&o.diff, "diff", "", "mutate only lines added since the merge base with this git `ref`")
 	fs.BoolVar(&o.ratchet, "ratchet", false, "with --diff, also fail on mutants the base's tests kill and the branch's tests don't")
+	fs.BoolVar(&o.failToPass, "fail-to-pass", false, "with --diff, also fail unless some test fails on the merge base's non-test code and passes on the branch's")
 	fs.StringVar(&o.mutant, "mutant", "", "re-judge only the mutant with this stable `id` (or a unique prefix)")
 	fs.IntVar(&o.workers, "workers", 0, "test processes to run at once (default: number of CPUs)")
 	fs.Float64Var(&o.coefficient, "timeout-coefficient", 5, "a stage times out after this many times its tests' traced duration, plus 2s")
@@ -186,6 +191,12 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 	}
 	if o.ratchet && o.diff == "" {
 		return cfg, errors.New("--ratchet needs --diff")
+	}
+	if o.failToPass && o.diff == "" {
+		return cfg, errors.New("--fail-to-pass needs --diff")
+	}
+	if o.failToPass && o.mutant != "" {
+		return cfg, errors.New("--fail-to-pass can't be combined with --mutant")
 	}
 	if !o.sharedCache {
 		prog, err := cacheProg()

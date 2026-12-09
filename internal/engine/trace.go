@@ -128,6 +128,11 @@ func (e *engine) trace(ctx context.Context) error {
 		}
 		if pr.hasTests {
 			e.report.Tests[pr.pkg.Path] = pr.tests
+			var sum time.Duration
+			for _, t := range pr.tests {
+				sum += pr.duration[t]
+			}
+			e.report.SuiteTime[pr.pkg.Path] = sum
 		}
 	}
 	return nil

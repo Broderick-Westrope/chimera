@@ -16,10 +16,20 @@ import (
 	"github.com/Broderick-Westrope/chimera/internal/diff"
 )
 
-// copyBase syncs a copy of the toplevel, at a path that stays the same
-// across runs so the build cache stays warm, and gives the changed test
-// files and testdata their base state. It returns the copy's root.
+// copyBase syncs a copy of the toplevel and gives the restored paths their
+// base state. It returns the copy's root.
 func (p *plan) copyBase(cacheDir string) (string, error) {
+	root, err := p.syncCopy(cacheDir)
+	if err != nil {
+		return "", err
+	}
+	return root, p.restoreBase(root)
+}
+
+// syncCopy makes the copy of the toplevel match the working tree, at a path
+// that stays the same across runs so the build cache stays warm. It returns
+// the copy's root.
+func (p *plan) syncCopy(cacheDir string) (string, error) {
 	root := filepath.Join(p.copyDir(cacheDir), "base")
 	if err := writeFile(filepath.Join(p.copyDir(cacheDir), "module"), []byte(p.moduleDir), 0o644); err != nil {
 		return "", err
@@ -32,26 +42,32 @@ func (p *plan) copyBase(cacheDir string) (string, error) {
 	if err := syncTree(p.branch.Root, root, files); err != nil {
 		return "", err
 	}
+	return root, nil
+}
+
+// restoreBase gives the restored paths in the copy at root their merge
+// base versions, deleting those the branch added.
+func (p *plan) restoreBase(root string) error {
 	for _, c := range p.restore {
 		dst, err := copyPath(root, c.Path)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if c.Added {
 			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return "", fmt.Errorf("remove %s from the base copy: %w", c.Path, err)
+				return fmt.Errorf("remove %s from the base copy: %w", c.Path, err)
 			}
 			continue
 		}
 		f, err := p.branch.BaseFile(c.Path)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if err := writeFile(dst, f.Data, f.Mode); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return root, nil
+	return nil
 }
 
 // maxRestoreRounds bounds how often files are given their branch versions
