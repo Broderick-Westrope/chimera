@@ -3,12 +3,14 @@ package report_test
 import (
 	"context"
 	"encoding/json"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
 	"github.com/Broderick-Westrope/chimera/internal/report"
 )
 
@@ -113,5 +115,44 @@ func TestMTE(t *testing.T) {
 	body := string(page)
 	if !strings.Contains(body, "<mutation-test-report-app") || strings.Count(body, "</script>") != 2 {
 		t.Errorf("the page doesn't embed the report safely:\n%s", body[:min(len(body), 400)])
+	}
+}
+
+// TestMTEColumnsAreUTF16 checks columns count UTF-16 code units, as the
+// viewer's JavaScript does, on a line with non-ASCII text before the
+// mutant, and that the page embeds a source holding </script> safely.
+func TestMTEColumnsAreUTF16(t *testing.T) {
+	const src = "package p\n\nfunc Add(a, b int) int { _ = \"é😀</script>\"; return a + b }\n"
+	fset := token.NewFileSet()
+	tf := fset.AddFile("p.go", -1, len(src))
+	tf.SetLinesForContent([]byte(src))
+	file := &mutation.File{Path: "/m/p/p.go", Rel: "p/p.go", Src: []byte(src), Pkg: &mutation.Package{Path: "example.com/m/p", Fset: fset}}
+	plus := strings.Index(src, "+ b")
+	site := &mutation.Site{File: file, Tok: token.ADD, OpPos: tf.Pos(plus), Func: "Add"}
+	rep := &engine.Report{Reached: map[string][]string{}, Mutants: []*mutation.Mutant{
+		{StableID: "p/p.go:Add:ARITHMETIC_BASE#1", Site: site, Operator: mutation.ArithmeticBase, To: token.SUB, Status: mutation.Lived, Engine: mutation.EngineSchemata},
+	}}
+	lineStart := strings.LastIndexByte(src[:plus], '\n') + 1
+	// é is one code unit and 😀 two, where they're two and four bytes.
+	want := plus - lineStart + 1 - 1 - 2
+	got := readMTE(t, rep).Files["p/p.go"].Mutants
+	if len(got) != 1 {
+		t.Fatalf("got %d mutants", len(got))
+	}
+	loc := got[0].Location
+	if loc.Start != (mtePosition{Line: 3, Column: want}) || loc.End != (mtePosition{Line: 3, Column: want + 1}) {
+		t.Errorf("location %+v, want columns %d to %d on line 3", loc, want, want+1)
+	}
+
+	path := filepath.Join(t.TempDir(), "report.html")
+	if err := report.HTML(path, rep); err != nil {
+		t.Fatal(err)
+	}
+	page, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(page), "</script>"); n != 2 {
+		t.Errorf("the page has %d </script> tags, want the 2 it opens", n)
 	}
 }

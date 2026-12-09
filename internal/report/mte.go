@@ -1,12 +1,14 @@
 package report
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"html"
 	"os"
 	"slices"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
@@ -108,14 +110,14 @@ func buildMTE(r *engine.Report) mteReport {
 		if !ok {
 			file = mteFile{Language: "go", Source: string(f.Src)}
 		}
-		pos := m.Site.Position()
+		start := f.Pkg.Fset.Position(m.Site.OpPos).Offset
 		mm := mteMutant{
 			ID:          m.StableID,
 			MutatorName: m.Operator.String(),
 			Replacement: m.To.String(),
 			Location: mteLocation{
-				Start: mtePosition{Line: pos.Line, Column: pos.Column},
-				End:   mtePosition{Line: pos.Line, Column: pos.Column + len(m.Site.Tok.String())},
+				Start: mteAt(f.Src, start),
+				End:   mteAt(f.Src, start+len(m.Site.Tok.String())),
 			},
 			Status:         mteStatus[m.Status],
 			TestsCompleted: len(m.TestsRun),
@@ -151,6 +153,15 @@ func buildMTE(r *engine.Report) mteReport {
 		out.TestFiles[pkg] = tf
 	}
 	return out
+}
+
+// mteAt is the position of a byte offset in src, with the column counted in
+// UTF-16 code units from 1, as the viewer's JavaScript counts them.
+func mteAt(src []byte, offset int) mtePosition {
+	before := src[:offset]
+	lineStart := bytes.LastIndexByte(before, '\n') + 1
+	units := len(utf16.Encode([]rune(string(before[lineStart:]))))
+	return mtePosition{Line: bytes.Count(before, []byte{'\n'}) + 1, Column: units + 1}
 }
 
 // MTE writes the run in the mutation-testing-elements schema, which the
