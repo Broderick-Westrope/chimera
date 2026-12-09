@@ -92,3 +92,24 @@ func TestCompileTestsNamesEveryFileWithAnError(t *testing.T) {
 		t.Errorf("error = %v, want the cancellation", err)
 	}
 }
+
+func TestExecSaysWhenItCutTheOutput(t *testing.T) {
+	tests := map[string]struct {
+		script    string
+		truncated bool
+	}{
+		"short": {script: "echo hi"},
+		"long":  {script: "head -c 300000 /dev/zero | tr '\\0' x", truncated: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			res := gotest.Exec(context.Background(), t.TempDir(), 10*time.Second, nil, "sh", "-c", tc.script)
+			if res.Err != nil {
+				t.Fatal(res.Err)
+			}
+			if res.Truncated != tc.truncated {
+				t.Errorf("truncated = %v, want %v (output %d bytes)", res.Truncated, tc.truncated, len(res.Output))
+			}
+		})
+	}
+}

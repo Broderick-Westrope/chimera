@@ -174,7 +174,7 @@ func failToPassReport() *engine.Report {
 				FlakyOnOld:               []string{"TestFlaky"},
 			},
 			{ImportPath: "example.com/m/limit", CodeChanged: true, TestedByCompilation: true, NewTestsNotBuilt: []string{"TestNew"}, CompileErrors: "./limit_test.go:5:9: undefined: New\n"},
-			{ImportPath: "example.com/m/empty", CodeChanged: true, NoTests: true},
+			{ImportPath: "example.com/m/empty", CodeChanged: true, NoTests: true, OutputTruncated: true},
 			{ImportPath: "example.com/m/integration"},
 			{ImportPath: "example.com/m/chain", CodeChanged: true, NotBuilt: true, CompileErrors: "./h6_test.go:3:30: undefined: h5\n"},
 		},
@@ -193,7 +193,7 @@ func TestTextFailToPass(t *testing.T) {
 			"  test files left out, since they need the branch's code: clamp/export_test.go\n" +
 			"  test files left out, since they use one left out: clamp/limit_test.go\n",
 		"Fail-to-pass example.com/m/limit:\n  tested by compilation: TestNew, new on the branch, doesn't build without the branch's code\n    ./limit_test.go:5:9: undefined: New\n",
-		"Fail-to-pass example.com/m/empty:\n  no tests\n",
+		"Fail-to-pass example.com/m/empty:\n  test output passed 256 KiB and was cut, so tests whose results it lost were run again\n  no tests\n",
 		"  failed once on the old code and passed when run again: TestFlaky\n",
 		"Fail-to-pass example.com/m/chain:\n  not checked: its tests still don't build on the old code after leaving test files out for five rounds\n    ./h6_test.go:3:30: undefined: h5\n",
 		"Fail-to-pass: changed files not checked on this platform: clamp/clamp_linux.go\n",
@@ -260,6 +260,7 @@ func TestJSONFailToPass(t *testing.T) {
 		TimedOut               []string `json:"timed_out"`
 		FlakyOnOld             []string `json:"flaky_on_old"`
 		NotBuilt               bool     `json:"not_built"`
+		Truncated              bool     `json:"output_truncated"`
 		NoTests                bool     `json:"no_tests"`
 	}
 	var got struct {
@@ -286,6 +287,9 @@ func TestJSONFailToPass(t *testing.T) {
 	}
 	if p := f.Packages[1]; !p.TestedByCompilation || p.CompileErrors == "" || p.RegressionTests == nil || !slices.Equal(p.NewTestsNotBuilt, []string{"TestNew"}) {
 		t.Errorf("tested-by-compilation package = %+v, want its errors and an empty list of regression tests", p)
+	}
+	if !f.Packages[2].Truncated {
+		t.Errorf("empty = %+v, want its output marked truncated", f.Packages[2])
 	}
 	if !f.Base {
 		t.Error("base_modules is false")

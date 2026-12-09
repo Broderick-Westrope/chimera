@@ -54,14 +54,14 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	}
 	plan, err := newPlan(cfg, goEnv)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ratchet: %w", err)
 	}
 	summary := &engine.Ratchet{}
 	killed := map[string]*mutation.Mutant{}
 	if len(plan.pkgs) > 0 {
 		summary, killed, err = plan.compareBase(ctx, cfg, cacheDir, log)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("ratchet: %w", err)
 		}
 	}
 	summary.BaseTime = time.Since(start)

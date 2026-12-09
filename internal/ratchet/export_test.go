@@ -65,7 +65,7 @@ func PrepareFailToPassCopy(cfg engine.Config, cacheDir string, old bool, corrupt
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	for i, pk := range fp.pkgs {
+	for i, pk := range fp.testPkgs {
 		pk.bin = filepath.Join(tmp, fmt.Sprintf("pkg%d.test", i))
 		if err := fp.buildOld(context.Background(), root, pk, cfg.Tags); err != nil {
 			return err

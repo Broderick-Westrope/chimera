@@ -55,7 +55,7 @@ func (p *plan) restoreBase(root string) error {
 		}
 		if c.Added {
 			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove %s from the base copy: %w", c.Path, err)
+				return fmt.Errorf("remove %s from the copy: %w", c.Path, err)
 			}
 			continue
 		}
@@ -100,14 +100,14 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]s
 			// copy itself is broken, which would compare nothing.
 			errs := gotest.CompileErrors(out)
 			if len(errs) == 0 {
-				return nil, fmt.Errorf("ratchet: building the base's tests of %s failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
+				return nil, fmt.Errorf("building the base's tests of %s failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
 			}
 			var named []string
 			for _, file := range slices.Sorted(maps.Keys(errs)) {
 				rel, err := filepath.Rel(root, filepath.Join(dir, file))
 				rel = filepath.ToSlash(rel)
 				if err != nil || rel == ".." || strings.HasPrefix(rel, "../") || !strings.HasSuffix(rel, "_test.go") {
-					return nil, fmt.Errorf("ratchet: building the base's tests of %s failed in %s, which the ratchet doesn't change, so the copy is broken:\n%s", pk.importPath, file, out)
+					return nil, fmt.Errorf("building the base's tests of %s failed in %s, which the ratchet doesn't change, so the copy is broken:\n%s", pk.importPath, file, out)
 				}
 				_, isRestored := restored[rel]
 				if isRestored && !p.givenBack(rel) && !slices.Contains(named, rel) {
@@ -159,7 +159,7 @@ func (p *plan) giveBack(root, rel string) error {
 		return err
 	}
 	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s from the base copy: %w", rel, err)
+		return fmt.Errorf("remove %s from the copy: %w", rel, err)
 	}
 	return nil
 }
@@ -170,7 +170,7 @@ func (p *plan) giveBack(root, rel string) error {
 func copyPath(root, rel string) (string, error) {
 	clean := filepath.Clean(filepath.FromSlash(rel))
 	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("ratchet: %s is outside the base copy", rel)
+		return "", fmt.Errorf("%s is outside the copy", rel)
 	}
 	dir := root
 	parts := strings.Split(clean, string(filepath.Separator))
@@ -184,7 +184,7 @@ func copyPath(root, rel string) (string, error) {
 			return "", fmt.Errorf("read %s: %w", dir, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("ratchet: %s is under the symlink %s in the base copy, so writing it could leave the copy", rel, path.Join(parts[:i+1]...))
+			return "", fmt.Errorf("%s is under the symlink %s in the copy, so writing it could leave it", rel, path.Join(parts[:i+1]...))
 		}
 	}
 	return filepath.Join(root, clean), nil
@@ -216,7 +216,7 @@ func syncTree(src, dst string, files []string) error {
 		}
 		if !keep[rel] {
 			if err := os.Remove(path); err != nil {
-				return fmt.Errorf("remove %s from the base copy: %w", rel, err)
+				return fmt.Errorf("remove %s from the copy: %w", rel, err)
 			}
 		}
 		return nil

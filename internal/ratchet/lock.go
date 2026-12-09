@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// copyDir holds the module's base copy and its lock.
+// copyDir holds the module's copy and its lock.
 func (p *plan) copyDir(cacheDir string) string {
 	sum := sha256.Sum256([]byte(p.moduleDir))
 	return filepath.Join(cacheDir, "chimera", hex.EncodeToString(sum[:8]))
@@ -39,7 +39,7 @@ func lock(ctx context.Context, dir string, log io.Writer) (func(), error) {
 		}
 		if !waiting {
 			waiting = true
-			fmt.Fprintf(log, "chimera: ratchet: waiting for another run on this module to finish with %s\n", dir)
+			fmt.Fprintf(log, "chimera: waiting for another run on this module to finish with its copy %s\n", dir)
 		}
 		select {
 		case <-ctx.Done():
@@ -57,7 +57,7 @@ func openLock(dir string) (*os.File, error) {
 	}
 	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("open the base copy's lock: %w", err)
+		return nil, fmt.Errorf("open the copy's lock: %w", err)
 	}
 	return f, nil
 }
@@ -72,7 +72,7 @@ func tryLock(f *os.File) (bool, error) {
 	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
 		return false, nil
 	}
-	return false, fmt.Errorf("lock the base copy: %w", err)
+	return false, fmt.Errorf("lock the copy: %w", err)
 }
 
 // prune removes base copies whose module directory no longer exists, or

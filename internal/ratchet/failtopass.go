@@ -62,10 +62,14 @@ func FailToPass(ctx context.Context, cfg engine.Config, opts FailToPassOptions, 
 	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
 	out, err := failToPass(ctx, cfg, opts, rep)
-	if err != nil && errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
+	switch {
+	case err == nil:
+		return out, nil
+	case errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil:
 		return nil, fmt.Errorf("fail-to-pass: ran past its deadline of %s: %w", opts.Timeout, err)
+	default:
+		return nil, fmt.Errorf("fail-to-pass: %w", err)
 	}
-	return out, err
 }
 
 func failToPass(ctx context.Context, cfg engine.Config, opts FailToPassOptions, rep *engine.Report) (*engine.FailToPass, error) {
@@ -98,7 +102,7 @@ func failToPass(ctx context.Context, cfg engine.Config, opts FailToPassOptions, 
 		}
 		out.BaseModules = fp.baseModules
 		out.Untested = true
-		for _, pk := range fp.pkgs {
+		for _, pk := range fp.testPkgs {
 			out.Packages = append(out.Packages, pk.result)
 			if len(pk.result.RegressionTests) > 0 || pk.result.TestedByCompilation {
 				out.Untested = false
@@ -113,7 +117,8 @@ func failToPass(ctx context.Context, cfg engine.Config, opts FailToPassOptions, 
 // failPlan is what a fail-to-pass check undoes and runs.
 type failPlan struct {
 	*plan
-	pkgs []*failPkg
+	// testPkgs are the packages whose tests run.
+	testPkgs []*failPkg
 	// changed and notChecked are relative to the module; unmapped and kept
 	// to the toplevel.
 	changed    []string
@@ -238,7 +243,7 @@ func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
 	for _, dir := range slices.Sorted(maps.Keys(run)) {
 		lp := inPatterns[dir]
 		_, changed := fp.codeChanged[dir]
-		fp.pkgs = append(fp.pkgs, &failPkg{
+		fp.testPkgs = append(fp.testPkgs, &failPkg{
 			pkg:      pkg{dir: dir, importPath: lp.ImportPath},
 			hasTests: len(lp.TestGoFiles)+len(lp.XTestGoFiles) > 0,
 			result:   engine.FailToPassPackage{ImportPath: lp.ImportPath, CodeChanged: changed},
@@ -474,7 +479,7 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 			suiteTime[importPath] += d
 		}
 	}
-	for i, pk := range fp.pkgs {
+	for i, pk := range fp.testPkgs {
 		if !pk.hasTests {
 			pk.result.NoTests = true
 			continue
@@ -492,14 +497,14 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 			return ctx.Err()
 		}
 		if err != nil {
-			return fmt.Errorf("fail-to-pass: the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
+			return fmt.Errorf("the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
 		}
 		if _, err := os.Stat(pk.bin); err != nil {
 			continue
 		}
 		res := gotest.Exec(ctx, dir, maxTiming, fp.goEnv, pk.bin, "-test.count=1", "-test.v", "-test.timeout="+maxTiming.String())
 		if res.Err != nil {
-			return fmt.Errorf("fail-to-pass: time the tests of %s: %w", pk.importPath, res.Err)
+			return fmt.Errorf("time the tests of %s: %w", pk.importPath, res.Err)
 		}
 		times := map[string]time.Duration{}
 		for _, m := range topResult.FindAllStringSubmatch(res.Output, -1) {
@@ -514,7 +519,7 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 	if err := fp.restoreBase(root); err != nil {
 		return err
 	}
-	fmt.Fprintf(log, "chimera: fail-to-pass: running the branch's tests of %d packages on the old code in %s\n", len(fp.pkgs), root)
+	fmt.Fprintf(log, "chimera: fail-to-pass: running the branch's tests of %d packages on the old code in %s\n", len(fp.testPkgs), root)
 	if err := fp.buildAllOld(ctx, cacheDir, root, cfg.Tags); err != nil {
 		return err
 	}
@@ -543,7 +548,7 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 			return time.Duration(coefficient*float64(sum)) + opts.RunAllowance
 		}
 	}
-	for _, pk := range fp.pkgs {
+	for _, pk := range fp.testPkgs {
 		if pk.bin == "" {
 			continue
 		}
@@ -557,14 +562,14 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 				return err
 			}
 		}
-		failed, timedOut, err := fp.runTests(ctx, pk.bin, dir, tests, budget(pk))
+		failed, timedOut, err := fp.runTests(ctx, pk, dir, tests, budget(pk))
 		if err != nil {
 			return err
 		}
 		if len(failed) == 0 {
 			continue
 		}
-		again, _, err := fp.runTests(ctx, pk.bin, dir, failed, budget(pk))
+		again, _, err := fp.runTests(ctx, pk, dir, failed, budget(pk))
 		if err != nil {
 			return err
 		}
@@ -586,7 +591,7 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 	if err := fp.checkNew(root); err != nil {
 		return err
 	}
-	for _, pk := range fp.pkgs {
+	for _, pk := range fp.testPkgs {
 		if len(pk.failed) == 0 {
 			continue
 		}
@@ -596,9 +601,9 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 			return ctx.Err()
 		}
 		if err != nil {
-			return fmt.Errorf("fail-to-pass: the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
+			return fmt.Errorf("the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
 		}
-		stillFailing, _, err := fp.runTests(ctx, pk.bin, dir, pk.failed, budget(pk))
+		stillFailing, _, err := fp.runTests(ctx, pk, dir, pk.failed, budget(pk))
 		if err != nil {
 			return err
 		}
@@ -642,7 +647,7 @@ func (fp *failPlan) buildAllOld(ctx context.Context, cacheDir, root, tags string
 		if err := fp.restoreBase(root); err != nil {
 			return err
 		}
-		for _, pk := range fp.pkgs {
+		for _, pk := range fp.testPkgs {
 			pk.dropped = nil
 			pk.result = engine.FailToPassPackage{ImportPath: pk.importPath, CodeChanged: pk.result.CodeChanged, NoTests: pk.result.NoTests}
 		}
@@ -650,7 +655,7 @@ func (fp *failPlan) buildAllOld(ctx context.Context, cacheDir, root, tags string
 }
 
 func (fp *failPlan) buildEach(ctx context.Context, root, tags string) error {
-	for _, pk := range fp.pkgs {
+	for _, pk := range fp.testPkgs {
 		if pk.bin == "" {
 			continue
 		}
@@ -720,7 +725,7 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 			break
 		}
 		if len(errs) == 0 {
-			return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
+			return fmt.Errorf("building the tests of %s on the old code failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
 		}
 		var named []string
 		for _, file := range slices.Sorted(maps.Keys(errs)) {
@@ -730,7 +735,7 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 				if slices.ContainsFunc(errs[file], missingModule.MatchString) && !fp.baseModules {
 					return errBaseModules
 				}
-				return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed in %s, which isn't one of its test files, so the copy is broken:\n%s", pk.importPath, file, out)
+				return fmt.Errorf("building the tests of %s on the old code failed in %s, which isn't one of its test files, so the copy is broken:\n%s", pk.importPath, file, out)
 			}
 			if slices.Contains(pk.dropped, rel) {
 				continue
@@ -912,19 +917,22 @@ var (
 	runningTests = regexp.MustCompile(`(?m)^\t+([^\s/]+)\S* \(`)
 )
 
-// runTests runs the named tests with the binary and returns those that
-// failed, and of those the ones that timed out. A run that ends early
+// runTests runs the named tests with the package's binary and returns
+// those that failed, and of those the ones that timed out. A run that ends early
 // leaves the tests after the failing one unknown, so they run again; one
 // that fails without naming a test counts every test it ran as failed.
-func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []string, budgetFor func([]string) time.Duration) (failed, timedOut []string, err error) {
+func (fp *failPlan) runTests(ctx context.Context, pk *failPkg, dir string, tests []string, budgetFor func([]string) time.Duration) (failed, timedOut []string, err error) {
 	remaining := slices.Clone(tests)
 	for len(remaining) > 0 {
 		budget := budgetFor(remaining)
-		res := gotest.Exec(ctx, dir, budget+10*time.Second, fp.goEnv, bin,
+		res := gotest.Exec(ctx, dir, budget+10*time.Second, fp.goEnv, pk.bin,
 			"-test.run="+gotest.RunPattern(remaining), "-test.count=1", "-test.paniconexit0",
 			"-test.timeout="+budget.String())
 		if res.Err != nil {
 			return nil, nil, fmt.Errorf("run the tests in %s: %w", dir, res.Err)
+		}
+		if res.Truncated {
+			pk.result.OutputTruncated = true
 		}
 		if res.Passed {
 			break
@@ -1002,7 +1010,7 @@ func (fp *failPlan) checkOld(root string) error {
 	if err := fp.checkRestored(root); err != nil {
 		return err
 	}
-	return fp.checkTests(root)
+	return fp.checkTestFiles(root)
 }
 
 // moveToNew gives the copy the branch's code back, leaving out the test
@@ -1013,7 +1021,7 @@ func (fp *failPlan) moveToNew(cacheDir string) error {
 	if err != nil {
 		return err
 	}
-	for _, pk := range fp.pkgs {
+	for _, pk := range fp.testPkgs {
 		for _, rel := range pk.dropped {
 			if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 				return fmt.Errorf("leave %s out of the copy: %w", rel, err)
@@ -1032,16 +1040,16 @@ func (fp *failPlan) checkNew(root string) error {
 			return err
 		}
 	}
-	return fp.checkTests(root)
+	return fp.checkTestFiles(root)
 }
 
-// checkTests checks the changed tests and testdata, and every test file of
+// checkTestFiles checks the changed tests and testdata, and every test file of
 // the packages run, match the working tree, or are missing from the copy
 // when the old build left them out.
-func (fp *failPlan) checkTests(root string) error {
+func (fp *failPlan) checkTestFiles(root string) error {
 	paths := slices.Clone(fp.tests)
 	dropped := map[string]struct{}{}
-	for _, pk := range fp.pkgs {
+	for _, pk := range fp.testPkgs {
 		for _, rel := range pk.dropped {
 			dropped[rel] = struct{}{}
 		}
@@ -1068,7 +1076,7 @@ func (fp *failPlan) checkTests(root string) error {
 				return err
 			}
 			if exists {
-				return fmt.Errorf("fail-to-pass: the copy has %s, which the old build left out", rel)
+				return fmt.Errorf("the copy has %s, which the old build left out", rel)
 			}
 			continue
 		}
@@ -1095,7 +1103,7 @@ func (fp *failPlan) matchesTree(root, rel string) error {
 		return err
 	}
 	if exists != inTree || !bytes.Equal(got, want) {
-		return fmt.Errorf("fail-to-pass: the copy's %s differs from the working tree's", rel)
+		return fmt.Errorf("the copy's %s differs from the working tree's", rel)
 	}
 	return nil
 }

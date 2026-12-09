@@ -161,6 +161,8 @@ type Result struct {
 	// FirstFail is the first top-level test that printed --- FAIL.
 	FirstFail string
 	Output    string
+	// Truncated is true when the process wrote more than Output keeps.
+	Truncated bool
 	Err       error
 }
 
@@ -207,7 +209,7 @@ func Exec(ctx context.Context, dir string, timeout time.Duration, env []string, 
 	}
 	killGroup(cmd)
 
-	res := Result{Wall: time.Since(start), Output: out.String(), TimedOut: timedOut}
+	res := Result{Wall: time.Since(start), Output: out.String(), Truncated: out.truncated, TimedOut: timedOut}
 	if cmd.ProcessState != nil {
 		res.CPU = cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
 	}
@@ -277,18 +279,18 @@ func cleanEnv(dir string, extra []string) []string {
 
 // limitedBuffer keeps the first maxOutput bytes of a process's output.
 type limitedBuffer struct {
-	buf bytes.Buffer
+	buf       bytes.Buffer
+	truncated bool
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if room := maxOutput - b.buf.Len(); room > 0 {
-		if len(p) > room {
-			b.buf.Write(p[:room])
-		} else {
-			b.buf.Write(p)
-		}
+	n := len(p)
+	if room := maxOutput - b.buf.Len(); n > room {
+		b.truncated = true
+		p = p[:max(room, 0)]
 	}
-	return len(p), nil
+	b.buf.Write(p)
+	return n, nil
 }
 
 func (b *limitedBuffer) String() string {

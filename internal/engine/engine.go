@@ -196,7 +196,10 @@ type FailToPassPackage struct {
 	// NotBuilt is true when the package's tests still didn't build on the
 	// old code after the rounds of leaving test files out, so none ran.
 	NotBuilt bool
-	NoTests  bool
+	// OutputTruncated is true when a test run's output passed what Chimera
+	// keeps, so tests whose results were cut off ran again.
+	OutputTruncated bool
+	NoTests         bool
 }
 
 // Failed reports whether the run should fail CI: any mutant the tests

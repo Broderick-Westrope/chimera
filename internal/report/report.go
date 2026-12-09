@@ -151,6 +151,9 @@ func Text(w io.Writer, r *engine.Report) {
 					fmt.Fprintf(w, "    %s\n", line)
 				}
 			}
+			if p.OutputTruncated {
+				fmt.Fprintln(w, "  test output passed 256 KiB and was cut, so tests whose results it lost were run again")
+			}
 			if p.NotBuilt {
 				fmt.Fprintln(w, "  not checked: its tests still don't build on the old code after leaving test files out for five rounds")
 				for _, line := range strings.Split(strings.TrimRight(p.CompileErrors, "\n"), "\n") {
@@ -368,6 +371,7 @@ type jsonFailToPassPackage struct {
 	TimedOut                 []string `json:"timed_out"`
 	FlakyOnOld               []string `json:"flaky_on_old"`
 	NotBuilt                 bool     `json:"not_built"`
+	OutputTruncated          bool     `json:"output_truncated"`
 	NoTests                  bool     `json:"no_tests"`
 }
 
@@ -471,6 +475,7 @@ func JSON(path string, r *engine.Report) error {
 				TimedOut:                 nonNil(p.TimedOut),
 				FlakyOnOld:               nonNil(p.FlakyOnOld),
 				NotBuilt:                 p.NotBuilt,
+				OutputTruncated:          p.OutputTruncated,
 				NoTests:                  p.NoTests,
 			})
 		}
