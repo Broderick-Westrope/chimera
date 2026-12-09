@@ -66,7 +66,7 @@ func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string) (bool, er
 	args = append(args, ".")
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = pkgDir
-	cmd.Env = cleanEnv(nil)
+	cmd.Env = cleanEnv(pkgDir, nil)
 	inGroup(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -86,7 +86,7 @@ func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string) (bool, er
 func ListTests(ctx context.Context, bin, dir string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, bin, "-test.list", ".")
 	cmd.Dir = dir
-	cmd.Env = cleanEnv(nil)
+	cmd.Env = cleanEnv(dir, nil)
 	inGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -134,7 +134,7 @@ var failLine = regexp.MustCompile(`(?m)^\s*--- FAIL: ([^\s/]+)`)
 func Exec(ctx context.Context, dir string, timeout time.Duration, env []string, name string, args ...string) Result {
 	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
-	cmd.Env = cleanEnv(env)
+	cmd.Env = cleanEnv(dir, env)
 	var out limitedBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -217,14 +217,20 @@ func killGroup(cmd *exec.Cmd) {
 }
 
 // cleanEnv is the inherited environment without Chimera's own variables,
-// plus extra.
-func cleanEnv(extra []string) []string {
+// with PWD set to dir, plus extra. The go command takes its working
+// directory from PWD when PWD names it, and overlay paths only match when
+// that spelling of the path (/tmp, not /private/tmp) is the one go/packages
+// reported.
+func cleanEnv(dir string, extra []string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "CHIMERA_") {
+		if strings.HasPrefix(kv, "CHIMERA_") || strings.HasPrefix(kv, "PWD=") {
 			continue
 		}
 		env = append(env, kv)
+	}
+	if dir != "" {
+		env = append(env, "PWD="+dir)
 	}
 	return append(env, extra...)
 }

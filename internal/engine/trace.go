@@ -135,8 +135,11 @@ func (e *engine) triageFailures(ctx context.Context, pr *pkgRun) error {
 			e.recordTrace(pr, test, tr)
 			continue
 		}
-		orig := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, nil, "go", "test", "-count=1", "-vet=off",
-			"-run", gotest.RunPattern([]string{test}), ".")
+		args := []string{"test", "-count=1", "-vet=off", "-run", gotest.RunPattern([]string{test})}
+		if e.cfg.Tags != "" {
+			args = append(args, "-tags", e.cfg.Tags)
+		}
+		orig := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, e.procEnv, "go", append(args, ".")...)
 		if !orig.Passed {
 			if e.cfg.SkipFailingTests {
 				e.warn("%s: %s fails without any mutant, so it was left out", pr.pkg.Path, test)

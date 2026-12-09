@@ -1,7 +1,10 @@
 // Package calc exercises every rewrite form Chimera has.
 package calc
 
-import "time"
+import (
+	"runtime"
+	"time"
+)
 
 // Flag is a named boolean, which the logical form must keep.
 type Flag bool
@@ -148,4 +151,79 @@ func Kind(x int) string {
 		return "zero"
 	}
 	return "positive"
+}
+
+// Total adds a value computed over several lines, which statement forms
+// copy, so line numbers after it must still match.
+func Total(xs []int) int {
+	total := 0
+	total += func() int {
+		sum := 0
+		for _, x := range xs {
+			sum += x
+		}
+		return sum
+	}()
+	return total
+}
+
+// Caller reports its own line, which a rewrite must not move.
+func Caller() int {
+	_, _, line, _ := runtime.Caller(0)
+	return line
+}
+
+func Positive(x int) Flag { return x > 0 }
+
+func Same(a, b int) Flag {
+	var f Flag = a == b
+	return f
+}
+
+func Timeout(n int) time.Duration { return 30 * time.Second * time.Duration(n) }
+
+func Ratio() float64 { return 0.1 * 3 }
+
+func Folded(n int) int { return n + 2*3 }
+
+func Rotate(x uint8) uint8 {
+	x <<= 1
+	return x
+}
+
+func Repeat(s string, n int) string {
+	out := ""
+	for i := 0; i < n; out += s {
+		i++
+	}
+	return out
+}
+
+// Forever only returns from inside its loop, so turning the continue into
+// a break would make it fall off the end.
+func Forever(xs []int) int {
+	i := 0
+	for {
+		if i < len(xs) && xs[i] < 0 {
+			i++
+			continue
+		}
+		return i
+	}
+}
+
+func Fused(a, b int) bool { return a < b+-1 }
+
+func Labelled(grid [][]int) int {
+	found := 0
+outer:
+	for _, row := range grid {
+		for _, v := range row {
+			if v == 0 {
+				continue outer
+			}
+			found++
+		}
+	}
+	return found
 }

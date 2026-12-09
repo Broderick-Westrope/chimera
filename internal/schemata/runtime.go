@@ -50,16 +50,20 @@ var _chimeraActive = _chimeraEnvInt("CHIMERA_MUTANT")
 
 var _chimeraTrace = _chimeraOpen("CHIMERA_TRACE")
 
+var _chimeraTracing = _chimeraTrace != nil
+
 var _chimeraReached = _chimeraOpen("CHIMERA_REACHED")
 
 var _chimeraSeen [WORDS]uint32
 
 var _chimeraReachedOnce uint32
 
+// _chimeraEnvInt returns -1 when the variable is unset, so no guard's ID
+// (from 1) or absent mutant (0) ever matches.
 func _chimeraEnvInt(name string) int {
 	n, err := _chimerastrconv.Atoi(_chimeraos.Getenv(name))
-	if err != nil {
-		return 0
+	if err != nil || n <= 0 {
+		return -1
 	}
 	return n
 }
@@ -94,24 +98,40 @@ func _chimeraHitActive() {
 	}
 }
 
+// _chimeraHit1 and _chimeraHit2 are small enough to inline, so an inactive
+// guard costs a compare or two; the slow paths run only when tracing or
+// when one of the guard's mutants is the active one.
 func _chimeraHit1(a int) int {
-	if _chimeraTrace != nil {
+	if a == _chimeraActive || _chimeraTracing {
+		return _chimeraHit1Slow(a)
+	}
+	return 0
+}
+
+func _chimeraHit2(a, b int) int {
+	if a == _chimeraActive || b == _chimeraActive || _chimeraTracing {
+		return _chimeraHit2Slow(a, b)
+	}
+	return 0
+}
+
+//go:noinline
+func _chimeraHit1Slow(a int) int {
+	if _chimeraTracing {
 		_chimeraMark(a)
 	}
-	if a != 0 && a == _chimeraActive {
+	if a == _chimeraActive {
 		_chimeraHitActive()
 		return 1
 	}
 	return 0
 }
 
-func _chimeraHit2(a, b int) int {
-	if _chimeraTrace != nil {
+//go:noinline
+func _chimeraHit2Slow(a, b int) int {
+	if _chimeraTracing {
 		_chimeraMark(a)
 		_chimeraMark(b)
-	}
-	if _chimeraActive == 0 {
-		return 0
 	}
 	if a == _chimeraActive {
 		_chimeraHitActive()
@@ -293,6 +313,14 @@ func _chimeraAsgAdd[T _chimeraNumber](invert, remove int, x, y T) T {
 	case 1:
 		return x - y
 	case 2:
+		return y
+	}
+	return x + y
+}
+
+// _chimeraAsgCat is += on strings, which can only become =.
+func _chimeraAsgCat[T ~string](invert, remove int, x, y T) T {
+	if _chimeraHit2(invert, remove) == 2 {
 		return y
 	}
 	return x + y

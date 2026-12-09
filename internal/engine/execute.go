@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,8 @@ type stageOutcome struct {
 	kind     stageKind
 	killedBy string
 	reason   string
+	// reached is true when a run of the stage reached the mutant.
+	reached bool
 }
 
 var runCounter atomic.Int64
@@ -94,15 +97,14 @@ func (e *engine) execute(ctx context.Context) {
 	defer progress()
 
 	var retry []job
-	var retryMu = make(chan struct{}, 1)
-	retryMu <- struct{}{}
+	var retryMu sync.Mutex
 	var fns []func()
 	for _, j := range jobs {
 		fns = append(fns, func() {
 			if !e.evaluate(ctx, j.pr, j.m, 1) {
-				<-retryMu
+				retryMu.Lock()
 				retry = append(retry, j)
-				retryMu <- struct{}{}
+				retryMu.Unlock()
 			}
 			finished.Add(1)
 		})
@@ -156,9 +158,11 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, m
 	}
 	stages = append(stages, rest)
 	m.TestsRun = nil
+	reached := false
 	for i, stage := range stages {
 		m.TestsRun = append(m.TestsRun, stage...)
 		out := e.judgeStage(ctx, pr, m.ID, stage, multiplier)
+		reached = reached || out.reached
 		if i == 0 && multiplier == 1 {
 			e.statsMu.Lock()
 			e.report.StageOneTried++
@@ -193,7 +197,47 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, m
 			return true
 		}
 	}
+	if !reached {
+		// Every stage passed without the mutant's guard running, so no
+		// run judged it. Tests traced alone may skip it when run together
+		// (a sync.Once, a shared cache), so look for one that reaches it
+		// alone.
+		return e.judgeAlone(ctx, pr, m, tests, multiplier)
+	}
 	m.Status = mutation.Lived
+	return true
+}
+
+// judgeAlone runs reaching tests one at a time until one reaches the
+// mutant, for a mutant no stage reached.
+func (e *engine) judgeAlone(ctx context.Context, pr *pkgRun, m *mutation.Mutant, tests []string, multiplier float64) bool {
+	for _, t := range tests[:min(len(tests), maxSplitStage)] {
+		run := e.runStage(ctx, pr, m.ID, []string{t}, multiplier)
+		if out, done := e.settled(run, multiplier); done {
+			switch {
+			case out.kind == stageStarved:
+				return false
+			case out.kind == stagePassed && !run.reached:
+				continue
+			case out.kind == stagePassed:
+				m.Status = mutation.Lived
+			case out.kind == stageTimedOut:
+				m.Status = mutation.TimedOut
+				m.Reason = out.reason
+			default:
+				m.Status = mutation.Flaky
+				m.Reason = out.reason
+			}
+			return true
+		}
+		if run.reached && e.baseline(ctx, pr, []string{t}) {
+			m.Status = mutation.Killed
+			m.KilledBy = t
+			return true
+		}
+	}
+	m.Status = mutation.NotCovered
+	m.Reason = "the tests that reached it while tracing didn't reach it again"
 	return true
 }
 
@@ -262,12 +306,12 @@ func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []str
 		return out
 	}
 	// The cheap confirmation: the first failing test, run alone with the
-	// mutant on, fails again and reaches it. The trace already saw it pass
-	// alone with no mutant on, so the mutant is what fails it.
+	// mutant on, fails again and reaches it, and passes alone with no
+	// mutant on.
 	if killer := first.res.FirstFail; killer != "" && slices.Contains(tests, killer) {
 		alone := e.runStage(ctx, pr, id, []string{killer}, multiplier)
-		if !alone.res.Passed && !alone.res.TimedOut && alone.res.Err == nil && alone.reached {
-			return stageOutcome{kind: stageKilled, killedBy: killer}
+		if !alone.res.Passed && !alone.res.TimedOut && alone.res.Err == nil && alone.reached && e.baseline(ctx, pr, []string{killer}) {
+			return stageOutcome{kind: stageKilled, killedBy: killer, reached: true}
 		}
 	}
 	second := e.runStage(ctx, pr, id, tests, multiplier)
@@ -280,8 +324,8 @@ func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []str
 		killedBy = second.res.FirstFail
 	}
 	if first.reached || second.reached {
-		if e.baseline(ctx, pr, tests).Passed {
-			return stageOutcome{kind: stageKilled, killedBy: killedBy}
+		if e.baseline(ctx, pr, tests) {
+			return stageOutcome{kind: stageKilled, killedBy: killedBy, reached: true}
 		}
 	}
 
@@ -294,8 +338,10 @@ func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []str
 	if len(tests) == 1 {
 		return stageOutcome{kind: stageFlaky, reason: tests[0] + " fails with the mutant but never reaches it"}
 	}
+	reached := false
 	for _, t := range tests {
 		alone := e.runStage(ctx, pr, id, []string{t}, multiplier)
+		reached = reached || alone.reached
 		if alone.res.TimedOut {
 			if out, done := e.settled(alone, multiplier); done {
 				return out
@@ -303,10 +349,10 @@ func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []str
 			continue
 		}
 		if !alone.res.Passed && alone.reached {
-			return stageOutcome{kind: stageKilled, killedBy: t}
+			return stageOutcome{kind: stageKilled, killedBy: t, reached: true}
 		}
 	}
-	return stageOutcome{kind: stagePassed}
+	return stageOutcome{kind: stagePassed, reached: reached}
 }
 
 // settled turns a run that passed or timed out into an outcome. A failure
@@ -319,7 +365,7 @@ func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) 
 	case res.NoTests:
 		return stageOutcome{kind: stageError, reason: "the stage ran no tests"}, true
 	case res.Passed:
-		return stageOutcome{kind: stagePassed}, true
+		return stageOutcome{kind: stagePassed, reached: run.reached}, true
 	case res.TimedOut:
 		if res.Spinning || multiplier > 1 {
 			return stageOutcome{kind: stageTimedOut, reason: fmt.Sprintf("ran past %s", res.Wall.Round(time.Millisecond))}, true
@@ -329,18 +375,20 @@ func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) 
 	return stageOutcome{}, false
 }
 
-// baseline runs the tests with no mutant on, once per set of tests.
-func (e *engine) baseline(ctx context.Context, pr *pkgRun, tests []string) gotest.Result {
-	key := strings.Join(tests, "|")
+// baseline reports whether the tests pass together with no mutant on,
+// running them once per set of tests.
+func (e *engine) baseline(ctx context.Context, pr *pkgRun, tests []string) bool {
+	sorted := slices.Sorted(slices.Values(tests))
+	key := strings.Join(sorted, "|")
 	pr.mu.Lock()
-	res, ok := pr.baselineOff[key]
+	passed, ok := pr.baselineOff[key]
 	pr.mu.Unlock()
 	if ok {
-		return res
+		return passed
 	}
-	res = e.runStage(ctx, pr, 0, tests, 2).res
+	passed = e.runStage(ctx, pr, 0, sorted, 2).res.Passed
 	pr.mu.Lock()
-	pr.baselineOff[key] = res
+	pr.baselineOff[key] = passed
 	pr.mu.Unlock()
-	return res
+	return passed
 }

@@ -140,3 +140,57 @@ func TestConcat(t *testing.T) {
 		t.Fatal("Concat")
 	}
 }
+
+func TestTotal(t *testing.T) {
+	if Total([]int{1, 2, 3}) != 6 {
+		t.Fatal("Total")
+	}
+}
+
+func TestCallerLine(t *testing.T) {
+	if got := Caller(); got != 172 {
+		t.Fatalf("Caller reported line %d", got)
+	}
+}
+
+func TestFlags(t *testing.T) {
+	if !Positive(1) || Positive(0) || !Same(1, 1) || Same(1, 2) {
+		t.Fatal("flags")
+	}
+}
+
+func TestConstants(t *testing.T) {
+	if Timeout(2) != time.Minute || Folded(1) != 7 || Ratio() != 0.1*3 {
+		t.Fatal("constants")
+	}
+}
+
+func TestRotate(t *testing.T) {
+	if Rotate(3) != 6 {
+		t.Fatal("Rotate")
+	}
+}
+
+func TestRepeat(t *testing.T) {
+	if Repeat("ab", 2) != "abab" {
+		t.Fatal("Repeat")
+	}
+}
+
+func TestForever(t *testing.T) {
+	if Forever([]int{-1, -2, 3}) != 2 {
+		t.Fatal("Forever")
+	}
+}
+
+func TestFused(t *testing.T) {
+	if !Fused(1, 5) || Fused(4, 5) {
+		t.Fatal("Fused")
+	}
+}
+
+func TestLabelled(t *testing.T) {
+	if Labelled([][]int{{1, 2}, {0, 9}, {3}}) != 3 {
+		t.Fatal("Labelled")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,6 +106,10 @@ func (e *engine) classicJudge(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 	case res.TimedOut:
 		return mutation.TimedOut
 	}
+	if !failedATest(res) {
+		m.Reason = "go test failed without a test failing: " + tail(res.Output, 5)
+		return mutation.Flaky
+	}
 	m.KilledBy = res.FirstFail
 	if again := run(); again.Passed {
 		m.Reason = "the classic engine's kill did not repeat"
@@ -164,8 +169,10 @@ func (e *engine) verify(ctx context.Context) {
 	var fns []func()
 	for _, c := range sample {
 		fns = append(fns, func() {
+			// A NOT COVERED or LIVED verdict rests on the trace's reach, so
+			// those run the whole suite to check the reach too.
 			var tests []string
-			if c.m.Status != mutation.NotCovered {
+			if c.m.Status.Detected() {
 				tests = c.pr.reach[c.m.ID]
 			}
 			// classicJudge records its own reason and killer; keep the
@@ -214,4 +221,19 @@ func (e *engine) measureOverhead(ctx context.Context) {
 			Rewritten: timeSuite(pr.bin),
 		})
 	}
+}
+
+// failedATest reports whether go test's output shows a test failing or the
+// test binary dying, as opposed to the go command failing for another
+// reason such as a module download.
+func failedATest(res gotest.Result) bool {
+	if res.FirstFail != "" {
+		return true
+	}
+	for _, marker := range []string{"panic: ", "\nFAIL\t", "\nFAIL\n", "signal: "} {
+		if strings.Contains(res.Output, marker) {
+			return true
+		}
+	}
+	return false
 }

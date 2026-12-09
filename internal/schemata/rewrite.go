@@ -40,12 +40,21 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 	}
 	runtimePath := filepath.Join(pkg.Dir, RuntimeFileName)
 	if _, err := os.Stat(runtimePath); err == nil {
-		return nil, fmt.Errorf("%s already exists, so the runtime can't be added", runtimePath)
+		for _, s := range sites {
+			if s.File.Pkg == pkg && res.Fallback[s] == "" {
+				res.Fallback[s] = runtimePath + " already exists, so the runtime can't be added"
+			}
+		}
+		return res, nil
 	}
 
 	active := map[*mutation.Site]bool{}
 	for _, s := range sites {
 		if s.File.Pkg != pkg || res.Fallback[s] != "" || !hasRunnable(s) {
+			continue
+		}
+		if s.ClassicOnly != "" {
+			res.Fallback[s] = s.ClassicOnly
 			continue
 		}
 		active[s] = true
@@ -64,9 +73,7 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 	for range maxRounds {
 		files := map[*mutation.File]*rendered{}
 		for s := range active {
-			if files[s.File] == nil {
-				files[s.File] = nil
-			}
+			files[s.File] = nil
 		}
 		if len(files) == 0 {
 			return res, nil
@@ -203,6 +210,7 @@ func (e *emitter) emitRange(lo, hi int, spans []span) {
 			e.r.spans[s.site] = append(e.r.spans[s.site], [2]int{start, e.out.Len()})
 			e.r.forms[s.site] = form
 		}
+		e.syncLine(s.end)
 		pos = s.end
 		i = j
 	}
@@ -219,6 +227,18 @@ func (e *emitter) node(n ast.Node, children []span) {
 		}
 	}
 	e.emitRange(lo, hi, inside)
+}
+
+// syncLine puts a line directive in the output when the text written so
+// far has more lines than the original up to offset, which happens when a
+// statement form copies a multi-line operand. Everything after it then
+// reports the original line again.
+func (e *emitter) syncLine(offset int) {
+	want := e.tf.PositionFor(e.tf.Pos(offset), false)
+	if strings.Count(e.out.String(), "\n") == want.Line-1 {
+		return
+	}
+	fmt.Fprintf(&e.out, "/*line %s:%d:%d*/", e.f.Path, want.Line, want.Column)
 }
 
 func (e *emitter) text(n ast.Node) string {
@@ -319,6 +339,7 @@ func (e *emitter) emitSite(s span, children []span) (string, bool) {
 		fmt.Fprintf(&e.out, "if %sHit1(%d) == 1 { ", Prefix, id)
 		e.node(n.X, children)
 		e.out.WriteString(to.String() + " } else { ")
+		e.syncLine(e.tf.Offset(n.Pos()))
 		e.node(n.X, children)
 		e.out.WriteString(n.Tok.String() + " }")
 		return "stmt-if", true
@@ -358,11 +379,18 @@ func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span
 		if n.Op == token.NEQ {
 			to = token.EQL
 		}
-		fmt.Fprintf(&e.out, "%sNot(%d, (", Prefix, ids(site, to)[0])
+		open, ok := e.boolConversion(n)
+		if !ok {
+			return "the comparison's named boolean type can't be named in this file", false
+		}
+		fmt.Fprintf(&e.out, "%s%sNot(%d, (", open, Prefix, ids(site, to)[0])
 		e.node(n.X, children)
 		fmt.Fprintf(&e.out, " %s ", n.Op)
 		e.node(n.Y, children)
 		e.out.WriteString("))")
+		if open != "" {
+			e.out.WriteString(")")
+		}
 		return "equality", true
 	}
 	if h, ok := compareHelpers[n.Op]; ok {
@@ -370,12 +398,19 @@ func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span
 		if !ok {
 			return "the operands' type can't be named in this file", false
 		}
+		open, ok := e.boolConversion(n)
+		if !ok {
+			return "the comparison's named boolean type can't be named in this file", false
+		}
 		got := ids(site, h.boundary, h.negation)
-		fmt.Fprintf(&e.out, "%s%s%s(%d, %d, ", Prefix, h.name, targ, got[0], got[1])
+		fmt.Fprintf(&e.out, "%s%s%s%s(%d, %d, ", open, Prefix, h.name, targ, got[0], got[1])
 		e.node(n.X, children)
 		e.out.WriteString(", ")
 		e.node(n.Y, children)
 		e.out.WriteString(")")
+		if open != "" {
+			e.out.WriteString(")")
+		}
 		return "ordered", true
 	}
 	name, ok := binaryHelpers[n.Op]
@@ -412,7 +447,11 @@ func (e *emitter) assign(site *mutation.Site, n *ast.AssignStmt, children []span
 			return "an assignment to a complex operand where only a simple statement is allowed", false
 		}
 		x := e.text(n.Lhs[0])
-		fmt.Fprintf(&e.out, "%s = %s%s(%d, %d, %s, ", x, Prefix, h.name, got[0], got[1], x)
+		name := h.name
+		if n.Tok == token.ADD_ASSIGN && mutation.Classify(e.f.Pkg.Info.TypeOf(n.Lhs[0])).String {
+			name = "AsgCat"
+		}
+		fmt.Fprintf(&e.out, "%s = %s%s(%d, %d, %s, ", x, Prefix, name, got[0], got[1], x)
 		e.node(n.Rhs[0], children)
 		e.out.WriteString(")")
 		return "stmt-helper", true
@@ -444,9 +483,28 @@ func (e *emitter) assign(site *mutation.Site, n *ast.AssignStmt, children []span
 		stmt(branches[1].op)
 	}
 	e.out.WriteString(" } else { ")
+	e.syncLine(e.tf.Offset(n.Pos()))
 	stmt(n.Tok)
 	e.out.WriteString(" }")
 	return "stmt-if", true
+}
+
+// boolConversion returns the opening of a conversion to the comparison's
+// type when Go gave it a named boolean type from context (var b MyBool =
+// x < y), since the helpers return plain bool. It returns "" for bool.
+func (e *emitter) boolConversion(n ast.Expr) (string, bool) {
+	t := e.f.Pkg.Info.TypeOf(n)
+	if t == nil {
+		return "", true
+	}
+	if b, ok := t.(*types.Basic); ok && (b.Kind() == types.Bool || b.Kind() == types.UntypedBool) {
+		return "", true
+	}
+	name, ok := e.typeName(t)
+	if !ok {
+		return "", false
+	}
+	return name + "(", true
 }
 
 // plainOperand reports whether evaluating x twice is the same as once: an
@@ -550,6 +608,7 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 	}
 	fset := token.NewFileSet()
 	var syntax []*ast.File
+	astByPath := map[string]*ast.File{}
 	for _, path := range pkg.SyntaxPaths {
 		src, err := sourceFor(path, byPath)
 		if err != nil {
@@ -563,6 +622,7 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 			return nil, fmt.Errorf("parse %s: %w", path, err)
 		}
 		syntax = append(syntax, f)
+		astByPath[path] = f
 	}
 	runtimePath := filepath.Join(pkg.Dir, RuntimeFileName)
 	rf, err := parser.ParseFile(fset, runtimePath, runtime, parser.SkipObjectResolution)
@@ -585,7 +645,8 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 
 	blamed := map[*mutation.Site]string{}
 	for _, te := range errs {
-		pos := fset.Position(te.Pos)
+		// Unadjusted, so the rewrite's own line directives don't move it.
+		pos := fset.PositionFor(te.Pos, false)
 		r := byPath[pos.Filename]
 		if r == nil {
 			if pos.Filename == runtimePath {
@@ -605,7 +666,7 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 			blamed[site] = "the rewrite does not type-check: " + te.Msg
 			continue
 		}
-		for _, s := range enclosingFuncSites(r, pos.Line) {
+		for _, s := range enclosingFuncSites(r, astByPath[pos.Filename], fset, te) {
 			blamed[s] = "the rewrite does not type-check in this function: " + te.Msg
 		}
 	}
@@ -646,25 +707,51 @@ func innermost(r *rendered, offset int) *mutation.Site {
 	return best
 }
 
-// enclosingFuncSites blames the sites of the declaration holding line, for
-// errors such as "missing return" that land on a closing brace. Rewrites
-// keep line numbers, so the original AST's lines apply.
-func enclosingFuncSites(r *rendered, line int) []*mutation.Site {
-	fset := r.file.Pkg.Fset
+// enclosingFuncSites blames sites for an error outside every site's span,
+// such as "missing return" on a function's closing brace. It finds the
+// innermost function holding the error in the rewritten file and blames
+// the sites inside it. A missing return can only come from a continue
+// turned into break, which ends a for loop that used to never end, so for
+// that error only those sites are blamed.
+func enclosingFuncSites(r *rendered, f *ast.File, fset *token.FileSet, te types.Error) []*mutation.Site {
+	tf := fset.File(te.Pos)
 	var lo, hi int
-	for _, d := range r.file.AST.Decls {
-		start, end := fset.Position(d.Pos()).Line, fset.Position(d.End()).Line
-		if line >= start && line <= end {
-			lo, hi = start, end
+	found := false
+	if f != nil && tf != nil {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if n == nil {
+				return true
+			}
+			switch n.(type) {
+			case *ast.FuncDecl, *ast.FuncLit:
+				if n.Pos() <= te.Pos && te.Pos <= n.End() {
+					lo, hi = tf.Offset(n.Pos()), tf.Offset(n.End())
+					found = true
+				}
+			}
+			return n.Pos() <= te.Pos && te.Pos <= n.End()
+		})
+	}
+	var inside []*mutation.Site
+	for s, spans := range r.spans {
+		for _, sp := range spans {
+			if !found || (sp[0] >= lo && sp[1] <= hi) {
+				inside = append(inside, s)
+				break
+			}
 		}
 	}
-	var out []*mutation.Site
-	for s := range r.spans {
-		l := s.Position().Line
-		if hi == 0 || (l >= lo && l <= hi) {
-			out = append(out, s)
+	if strings.Contains(te.Msg, "missing return") {
+		var continues []*mutation.Site
+		for _, s := range inside {
+			if s.Kind == mutation.KindBranch && s.Tok == token.CONTINUE {
+				continues = append(continues, s)
+			}
+		}
+		if len(continues) > 0 {
+			inside = continues
 		}
 	}
-	slices.SortFunc(out, func(a, b *mutation.Site) int { return int(a.OpPos - b.OpPos) })
-	return out
+	slices.SortFunc(inside, func(a, b *mutation.Site) int { return int(a.OpPos - b.OpPos) })
+	return inside
 }

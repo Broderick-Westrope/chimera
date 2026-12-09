@@ -1,6 +1,10 @@
 package mutation
 
-import "go/types"
+import (
+	"go/constant"
+	"go/token"
+	"go/types"
+)
 
 // TypeClass is the operator families a type supports. A type parameter
 // supports a family only when every type in its constraint does.
@@ -84,4 +88,47 @@ func termTypes(t types.Type, depth int) []types.Type {
 		return interfaceTerms(inner, depth+1)
 	}
 	return []types.Type{t.Underlying()}
+}
+
+// representable reports whether an integer constant fits every type t can
+// be.
+func representable(v constant.Value, t types.Type) bool {
+	v = constant.ToInt(v)
+	if v.Kind() != constant.Int {
+		return false
+	}
+	terms := underlyingTerms(t)
+	if len(terms) == 0 {
+		return false
+	}
+	for _, term := range terms {
+		b, ok := term.(*types.Basic)
+		if !ok || b.Info()&types.IsInteger == 0 {
+			return false
+		}
+		lo, hi := intRange(b.Kind())
+		if constant.Compare(v, token.LSS, lo) || constant.Compare(v, token.GTR, hi) {
+			return false
+		}
+	}
+	return true
+}
+
+func intRange(k types.BasicKind) (constant.Value, constant.Value) {
+	bits := map[types.BasicKind]uint{
+		types.Int8: 8, types.Int16: 16, types.Int32: 32, types.Int64: 64, types.Int: 64,
+		types.Uint8: 8, types.Uint16: 16, types.Uint32: 32, types.Uint64: 64, types.Uint: 64, types.Uintptr: 64,
+	}[k]
+	one := constant.MakeInt64(1)
+	switch k {
+	case types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uint, types.Uintptr:
+		hi := constant.BinaryOp(constant.Shift(one, token.SHL, bits), token.SUB, one)
+		return constant.MakeInt64(0), hi
+	}
+	if bits == 0 {
+		bits = 64
+	}
+	hi := constant.BinaryOp(constant.Shift(one, token.SHL, bits-1), token.SUB, one)
+	lo := constant.UnaryOp(token.SUB, constant.Shift(one, token.SHL, bits-1), 0)
+	return lo, hi
 }

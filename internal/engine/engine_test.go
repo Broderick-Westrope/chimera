@@ -37,8 +37,9 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		if m.Status == mutation.Flaky {
 			t.Errorf("%s is FLAKY: %s", m.StableID, m.Reason)
 		}
-		if m.Engine == mutation.EngineClassic {
-			t.Errorf("%s fell back to the classic engine: %s", m.StableID, m.Reason)
+		expectedClassic := m.Site.Func == "Ratio" || (m.Site.Func == "Forever" && m.Operator == mutation.InvertLoopCtrl)
+		if (m.Engine == mutation.EngineClassic) != expectedClassic {
+			t.Errorf("%s: engine %s (%s)", m.StableID, m.Engine, m.Reason)
 		}
 	}
 	if rep.Verified == 0 {
@@ -63,6 +64,17 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		"calc/calc.go:Concat:INVERT_ASSIGNMENTS#1":      mutation.NotViable,
 		"calc/calc.go:Step:INVERT_ASSIGNMENTS#1":        mutation.TimedOut,
 		"calc/calc.go:Kind:CONDITIONALS_NEGATION#2":     mutation.Killed,
+		"calc/calc.go:Total:INVERT_ASSIGNMENTS#1":       mutation.Killed,
+		"calc/calc.go:Positive:CONDITIONALS_NEGATION#1": mutation.Killed,
+		"calc/calc.go:Same:CONDITIONALS_NEGATION#1":     mutation.Killed,
+		"calc/calc.go:Timeout:ARITHMETIC_BASE#1":        mutation.Killed,
+		"calc/calc.go:Ratio:ARITHMETIC_BASE#1":          mutation.Killed,
+		"calc/calc.go:Folded:ARITHMETIC_BASE#1":         mutation.Killed,
+		"calc/calc.go:Rotate:REMOVE_SELF_ASSIGNMENTS#1": mutation.Killed,
+		"calc/calc.go:Repeat:REMOVE_SELF_ASSIGNMENTS#1": mutation.Killed,
+		"calc/calc.go:Forever:INVERT_LOOPCTRL#1":        mutation.NotViable,
+		"calc/calc.go:Fused:ARITHMETIC_BASE#1":          mutation.Killed,
+		"calc/calc.go:Labelled:INVERT_LOOPCTRL#1":       mutation.Killed,
 	}
 	for id, status := range want {
 		m := byID[id]

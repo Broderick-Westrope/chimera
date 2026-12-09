@@ -62,14 +62,18 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
 		return 2
 	}
-	report.Text(os.Stdout, rep)
+	text := os.Stdout
+	if opts.json == "-" {
+		text = os.Stderr
+	}
+	report.Text(text, rep)
 	if opts.json != "" {
 		if err := report.JSON(opts.json, rep); err != nil {
 			fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
 			return 2
 		}
 	}
-	if rep.Failed() && !opts.noFail {
+	if len(rep.Disagreements) > 0 || (rep.Failed() && !opts.noFail) {
 		return 1
 	}
 	return 0
@@ -108,7 +112,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.Int64Var(&o.verifySeed, "verify-seed", 1, "seed for --verify's sample")
 	fs.BoolVar(&o.overhead, "overhead", false, "time each package's whole suite with and without the rewrite")
 	fs.StringVar(&o.json, "json", "", "write every mutant as JSON to this `file` (- for stdout)")
-	fs.BoolVar(&o.noFail, "no-fail", false, "exit 0 after a complete run even if mutants survive")
+	fs.BoolVar(&o.noFail, "no-fail", false, "exit 0 after a complete run even if mutants survive (engine disagreements still fail)")
 	fs.BoolVar(&o.noCache, "no-cache", false, "don't read or write the last-run cache --mutant uses")
 	fs.BoolVar(&o.quiet, "quiet", false, "don't print progress")
 	fs.StringVar(&o.dir, "C", "", "run as if started in `dir`")

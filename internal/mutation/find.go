@@ -53,6 +53,8 @@ type finder struct {
 	// skip holds nodes gremlins never mutates, which must not count toward
 	// stable IDs either.
 	skip map[ast.Node]bool
+	// inConst is true inside a const declaration.
+	inConst bool
 }
 
 func (f *finder) walk() {
@@ -64,14 +66,9 @@ func (f *finder) walk() {
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
 				f.decl = specName(spec)
-				if d.Tok == token.CONST {
-					// Constant declarations can't hold a function call, and
-					// a constant mutant is no longer constant. They still
-					// count toward stable IDs, as in gremlins.
-					f.countOnly(spec)
-					continue
-				}
+				f.inConst = d.Tok == token.CONST
 				f.inspect(spec)
+				f.inConst = false
 			}
 		}
 	}
@@ -89,19 +86,6 @@ func (f *finder) inspect(root ast.Node) {
 		f.markSkipped(n)
 		f.visit(n)
 		f.stack = append(f.stack, n)
-		return true
-	})
-}
-
-func (f *finder) countOnly(root ast.Node) {
-	ast.Inspect(root, func(n ast.Node) bool {
-		if tok, unary, ok := operatorOf(n); ok {
-			for _, r := range replacementsFor(tok, unary, n) {
-				if f.enabled(r.op) {
-					f.nextStableID(r.op)
-				}
-			}
-		}
 		return true
 	})
 }
@@ -187,9 +171,7 @@ func (f *finder) visit(n ast.Node) {
 		}
 	}
 
-	if f.isConstant(n) {
-		return
-	}
+	site.ClassicOnly = f.classicOnly(n)
 	pos := site.Position()
 	if f.cfg.Lines != nil && !f.cfg.Lines(f.file.Path, pos.Line) {
 		return
@@ -221,6 +203,37 @@ func (f *finder) isConstantZero(e ast.Expr) bool {
 		return false
 	}
 	return tv.Value.Kind() == constant.Int && constant.Sign(tv.Value) == 0
+}
+
+// classicOnly says why a site must be judged by rebuilding rather than by
+// the schemata, or "" when the schemata can express it. A constant
+// expression can't call a helper where Go needs a constant, and evaluating
+// one at run time only matches the compiler's exact arithmetic for the
+// outermost operator of an integer expression.
+func (f *finder) classicOnly(n ast.Node) string {
+	if f.inConst {
+		return "it is in a constant declaration"
+	}
+	if !f.isConstant(n) {
+		return ""
+	}
+	if !Classify(f.info.TypeOf(n.(ast.Expr))).Integer {
+		return "it is a non-integer constant expression"
+	}
+	for i := len(f.stack) - 1; i >= 0; i-- {
+		parent, ok := f.stack[i].(ast.Expr)
+		if !ok {
+			break
+		}
+		if _, paren := parent.(*ast.ParenExpr); paren {
+			continue
+		}
+		if f.isConstant(parent) {
+			return "it is inside a larger constant expression"
+		}
+		break
+	}
+	return ""
 }
 
 func (f *finder) enabled(op Operator) bool {
@@ -281,7 +294,11 @@ func (f *finder) unviable(n ast.Node, r replacement) string {
 		case RemoveSelfAssignments:
 			if n.Tok == token.SHL_ASSIGN || n.Tok == token.SHR_ASSIGN {
 				tv := f.info.Types[n.Rhs[0]]
-				if tv.Value != nil || rhs == nil || lhs == nil || !types.Identical(lhs, rhs) {
+				if tv.Value != nil {
+					if !representable(tv.Value, lhs) {
+						return "the shift count can't be assigned to the operand"
+					}
+				} else if rhs == nil || lhs == nil || !types.Identical(lhs, rhs) {
 					return "the shift count's type differs from the operand's"
 				}
 			}

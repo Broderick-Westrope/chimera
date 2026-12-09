@@ -19,9 +19,8 @@ type Package struct {
 	Info  *types.Info
 	// Files are the files Chimera may mutate.
 	Files []*File
-	// Syntax and SyntaxPaths are every compiled file of the package, which
+	// SyntaxPaths are every compiled file of the package, which
 	// re-type-checking a rewrite needs.
-	Syntax      []*ast.File
 	SyntaxPaths []string
 }
 
@@ -57,6 +56,9 @@ type Site struct {
 	// Simple is true for a statement in a position Go allows only a simple
 	// statement (a for post, an if or switch init), where an if can't go.
 	Simple bool
+	// ClassicOnly, when set, says why only the classic engine can judge
+	// this site.
+	ClassicOnly string
 }
 
 // Position is where the site's operator is.
@@ -162,9 +164,13 @@ func (m *Mutant) MutatedSource() []byte {
 	src := m.Site.File.Src
 	offset := m.Site.File.Pkg.Fset.Position(m.Site.OpPos).Offset
 	from := m.Site.Tok.String()
-	out := make([]byte, 0, len(src)+2)
+	// Spaces keep the new token from fusing with its neighbours: b+-1
+	// with + replaced must read b - -1, not b--1.
+	out := make([]byte, 0, len(src)+4)
 	out = append(out, src[:offset]...)
+	out = append(out, ' ')
 	out = append(out, m.To.String()...)
+	out = append(out, ' ')
 	out = append(out, src[offset+len(from):]...)
 	return out
 }

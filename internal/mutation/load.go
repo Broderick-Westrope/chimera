@@ -98,13 +98,14 @@ func newPackage(p *packages.Package, prog *Program) *Package {
 		Types: p.Types,
 		Info:  p.TypesInfo,
 	}
+	// CompiledGoFiles of a cgo package live in the build cache, so the
+	// package's directory comes from GoFiles.
+	if len(p.GoFiles) > 0 {
+		pkg.Dir = filepath.Dir(p.GoFiles[0])
+	}
 	for i, syntax := range p.Syntax {
 		path := p.CompiledGoFiles[i]
-		pkg.Syntax = append(pkg.Syntax, syntax)
 		pkg.SyntaxPaths = append(pkg.SyntaxPaths, path)
-		if pkg.Dir == "" {
-			pkg.Dir = filepath.Dir(path)
-		}
 		if !mutable(path, syntax) {
 			continue
 		}
@@ -117,9 +118,6 @@ func newPackage(p *packages.Package, prog *Program) *Package {
 			rel = path
 		}
 		pkg.Files = append(pkg.Files, &File{Path: path, Rel: filepath.ToSlash(rel), Src: src, AST: syntax, Pkg: pkg})
-	}
-	if pkg.Dir == "" && len(p.GoFiles) > 0 {
-		pkg.Dir = filepath.Dir(p.GoFiles[0])
 	}
 	return pkg
 }

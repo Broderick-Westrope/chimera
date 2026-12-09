@@ -117,7 +117,7 @@ type pkgRun struct {
 	kills map[string]int
 
 	mu          sync.Mutex
-	baselineOff map[string]gotest.Result
+	baselineOff map[string]bool
 }
 
 type engine struct {
@@ -265,7 +265,7 @@ func (e *engine) findSites() error {
 		}
 		pr := byPkg[s.File.Pkg]
 		if pr == nil {
-			pr = &pkgRun{pkg: s.File.Pkg, fallback: map[*mutation.Site]string{}, baselineOff: map[string]gotest.Result{}, kills: map[string]int{}}
+			pr = &pkgRun{pkg: s.File.Pkg, fallback: map[*mutation.Site]string{}, baselineOff: map[string]bool{}, kills: map[string]int{}}
 			byPkg[s.File.Pkg] = pr
 			e.runs = append(e.runs, pr)
 		}
@@ -435,35 +435,53 @@ func countRunnable(sites []*mutation.Site) int {
 	return n
 }
 
-// bisect finds the candidates whose removal makes passes return true, one
-// culprit at a time. It returns nil when it can't.
+// bisect finds the candidates whose removal makes passes return true,
+// where passes is told which candidates to exclude. It is group testing on
+// the included set: a half that still fails on its own is searched
+// further, so several culprits cost about one probe per culprit per level.
+// It returns nil when excluding every candidate doesn't help.
 func bisect(candidates []*mutation.Site, passes func(exclude []*mutation.Site) bool) []*mutation.Site {
-	const maxCulprits = 16
-	var culprits []*mutation.Site
-	remaining := slices.Clone(candidates)
-	for range maxCulprits {
-		if passes(culprits) {
-			return culprits
-		}
-		if len(remaining) == 0 {
-			return nil
-		}
-		lo := remaining
-		for len(lo) > 1 {
-			half := lo[:len(lo)/2]
-			if passes(append(slices.Clone(culprits), half...)) {
-				lo = half
-			} else {
-				lo = lo[len(lo)/2:]
-			}
-		}
-		culprits = append(culprits, lo[0])
-		remaining = slices.DeleteFunc(remaining, func(s *mutation.Site) bool { return s == lo[0] })
+	if len(candidates) == 0 || !passes(candidates) {
+		return nil
 	}
-	if passes(culprits) {
-		return culprits
+	without := func(set []*mutation.Site) []*mutation.Site {
+		return slices.DeleteFunc(slices.Clone(candidates), func(s *mutation.Site) bool {
+			return slices.Contains(set, s)
+		})
 	}
-	return nil
+	// failsWith reports whether including only set, of all the
+	// candidates, still fails.
+	failsWith := func(set []*mutation.Site) bool {
+		return !passes(without(set))
+	}
+	var search func(set []*mutation.Site) []*mutation.Site
+	search = func(set []*mutation.Site) []*mutation.Site {
+		if len(set) == 1 {
+			return set
+		}
+		left, right := set[:len(set)/2], set[len(set)/2:]
+		var found []*mutation.Site
+		if failsWith(left) {
+			found = append(found, search(left)...)
+		}
+		if failsWith(right) {
+			found = append(found, search(right)...)
+		}
+		if len(found) == 0 {
+			// Neither half fails alone, so the failure needs sites from
+			// both; blame the whole set.
+			return set
+		}
+		return found
+	}
+	if !failsWith(candidates) {
+		return nil
+	}
+	culprits := search(candidates)
+	if !passes(culprits) {
+		return nil
+	}
+	return culprits
 }
 
 func (e *engine) collectReached() {

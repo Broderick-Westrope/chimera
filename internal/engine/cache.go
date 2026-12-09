@@ -106,9 +106,10 @@ type cachedReach struct {
 	retrace []string
 }
 
-// reachFor answers from the last run when it can: the package's non-test
-// code must be unchanged and the mutant must have been judged. It returns
-// false otherwise.
+// reachFor answers from the last run when it can: every file the last run
+// saw must be unchanged (new test files are fine, and their tests are
+// traced) and the mutant must have been judged. It returns false
+// otherwise.
 func (lr *lastRun) reachFor(pkg *mutation.Package, stableID string, current []string) (cachedReach, bool) {
 	cp := lr.Packages[pkg.Path]
 	if cp == nil {
@@ -128,6 +129,11 @@ func (lr *lastRun) reachFor(pkg *mutation.Package, stableID string, current []st
 			return cachedReach{}, false
 		}
 		changedTestFiles = append(changedTestFiles, name)
+		// A changed test file can change what any test reaches through a
+		// shared helper, unless it only added tests in a new file.
+		if _, existed := cp.Files[name]; existed {
+			return cachedReach{}, false
+		}
 	}
 	for name := range cp.Files {
 		if _, ok := now[name]; !ok && !strings.HasSuffix(name, "_test.go") {
