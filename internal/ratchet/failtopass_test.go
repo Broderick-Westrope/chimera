@@ -339,6 +339,46 @@ func TestChangedEmbeddedAssetIsChecked(t *testing.T) {
 	}
 }
 
+func TestDeletedEmbeddedFileIsChecked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	static := "package static\n\nimport \"embed\"\n\n//go:embed files\nvar files embed.FS\n\n// Count is how many files there are.\nfunc Count() int {\n\tentries, _ := files.ReadDir(\"files\")\n\treturn len(entries)\n}\n"
+	repo := newModule(t, map[string]string{"static/static.go": static, "static/files/a.txt": "a\n", "static/files/b.txt": "b\n"})
+	remove(t, repo, "static/files/b.txt")
+	write(t, repo, "static/static_test.go", "package static\n\nimport \"testing\"\n\nfunc TestCount(t *testing.T) {\n\tif Count() != 1 {\n\t\tt.Errorf(\"Count() = %d\", Count())\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	if !slices.Equal(f.Changed, []string{"static/files/b.txt"}) {
+		t.Errorf("changed = %v, want the deleted static/files/b.txt", f.Changed)
+	}
+	if got := regressionTests(f, "example.com/f2p/static"); !slices.Equal(got, []string{"TestCount"}) {
+		t.Errorf("regression tests = %v, want [TestCount]", got)
+	}
+}
+
+// TestChangesTheCheckCantUndoAreListed changes a dependency file, a file
+// nothing builds from and a package outside the patterns, none of which
+// the check runs a test for.
+func TestChangesTheCheckCantUndoAreListed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest, "other/other.go": "package other\n\n// N is a number.\nconst N = 1\n", "README.md": "# f2p\n"})
+	replace(t, repo, "go.mod", "go 1.24", "go 1.25")
+	write(t, repo, "README.md", "# fail to pass\n")
+	replace(t, repo, "other/other.go", "N = 1", "N = 2")
+	commit(t, repo)
+	rep := failToPass(t, repo, "./clamp")
+	f := rep.FailToPass
+	if len(f.Changed) > 0 || f.Untested || rep.Failed() {
+		t.Errorf("fail-to-pass = %+v, want nothing to check", f)
+	}
+	if !slices.Equal(f.KeptFromBranch, []string{"README.md", "go.mod"}) || !slices.Equal(f.Unmapped, []string{"other/other.go"}) {
+		t.Errorf("kept %v, unmapped %v, want README.md and go.mod kept and other/other.go unmapped", f.KeptFromBranch, f.Unmapped)
+	}
+}
+
 func TestChangeOnlyInAnExcludedFileIsNotChecked(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs the engine")

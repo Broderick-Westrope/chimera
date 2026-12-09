@@ -157,10 +157,22 @@ func Text(w io.Writer, r *engine.Report) {
 				fmt.Fprintln(w, "  no test fails on the old code and passes on the branch's")
 			}
 		}
-		if len(f.NotChecked) > 0 {
-			fmt.Fprintf(w, "Fail-to-pass: changed files not checked on this platform: %s\n", summarise(f.NotChecked, 10))
+		lists := []struct {
+			title string
+			items []string
+		}{
+			{"changed files not checked on this platform", f.NotChecked},
+			{"changed files undone, but in no package whose tests ran", f.Unmapped},
+			{"changed files kept as the branch has them", f.KeptFromBranch},
 		}
-		if len(f.Packages) > 0 || len(f.NotChecked) > 0 {
+		listed := false
+		for _, list := range lists {
+			if len(list.items) > 0 {
+				fmt.Fprintf(w, "Fail-to-pass: %s: %s\n", list.title, summarise(list.items, 10))
+				listed = true
+			}
+		}
+		if len(f.Packages) > 0 || listed {
 			fmt.Fprintln(w)
 		}
 	}
@@ -218,21 +230,30 @@ func Text(w io.Writer, r *engine.Report) {
 	}
 	if f := r.FailToPass; f != nil {
 		if len(f.Changed) == 0 {
-			fmt.Fprintln(w, "Fail-to-pass: no non-test change to undo on this platform")
+			fmt.Fprintln(w, "Fail-to-pass: nothing checked: no changed file goes into the build of a package whose tests the run's patterns name, on this platform")
 		} else {
 			regressions := 0
-			withRegressions := 0
 			byCompilation := 0
+			changed := 0
+			untested := 0
 			for _, p := range f.Packages {
 				regressions += len(p.RegressionTests)
-				if len(p.RegressionTests) > 0 {
-					withRegressions++
-				}
 				if p.TestedByCompilation {
 					byCompilation++
 				}
+				if p.CodeChanged {
+					changed++
+					if len(p.RegressionTests) == 0 && !p.TestedByCompilation {
+						untested++
+					}
+				}
 			}
-			fmt.Fprintf(w, "Fail-to-pass: %d regression tests in %d of %d packages, %d tested by compilation (%s)\n", regressions, withRegressions, len(f.Packages), byCompilation, f.Time.Round(time.Millisecond))
+			noun := "packages"
+			if byCompilation == 1 {
+				noun = "package"
+			}
+			fmt.Fprintf(w, "Fail-to-pass: %d regression tests, %d %s tested by compilation; %d of %d changed packages have no regression test (%s)\n",
+				regressions, byCompilation, noun, untested, changed, f.Time.Round(time.Millisecond))
 		}
 	}
 	var phases []string
@@ -312,15 +333,18 @@ type jsonReport struct {
 }
 
 type jsonFailToPass struct {
-	Untested   bool                    `json:"untested"`
-	Changed    []string                `json:"changed"`
-	NotChecked []string                `json:"not_checked"`
-	Packages   []jsonFailToPassPackage `json:"packages"`
-	Seconds    float64                 `json:"seconds"`
+	Untested       bool                    `json:"untested"`
+	Changed        []string                `json:"changed"`
+	NotChecked     []string                `json:"not_checked"`
+	Unmapped       []string                `json:"unmapped"`
+	KeptFromBranch []string                `json:"kept_from_branch"`
+	Packages       []jsonFailToPassPackage `json:"packages"`
+	Seconds        float64                 `json:"seconds"`
 }
 
 type jsonFailToPassPackage struct {
 	Package                  string   `json:"package"`
+	CodeChanged              bool     `json:"code_changed"`
 	RegressionTests          []string `json:"regression_tests"`
 	TestedByCompilation      bool     `json:"tested_by_compilation"`
 	NewTestsNotBuilt         []string `json:"new_tests_not_built"`
@@ -409,15 +433,18 @@ func JSON(path string, r *engine.Report) error {
 	}
 	if f := r.FailToPass; f != nil {
 		out.FailToPass = &jsonFailToPass{
-			Untested:   f.Untested,
-			Changed:    nonNil(f.Changed),
-			NotChecked: nonNil(f.NotChecked),
-			Packages:   []jsonFailToPassPackage{},
-			Seconds:    f.Time.Seconds(),
+			Untested:       f.Untested,
+			Changed:        nonNil(f.Changed),
+			NotChecked:     nonNil(f.NotChecked),
+			Unmapped:       nonNil(f.Unmapped),
+			KeptFromBranch: nonNil(f.KeptFromBranch),
+			Packages:       []jsonFailToPassPackage{},
+			Seconds:        f.Time.Seconds(),
 		}
 		for _, p := range f.Packages {
 			out.FailToPass.Packages = append(out.FailToPass.Packages, jsonFailToPassPackage{
 				Package:                  p.ImportPath,
+				CodeChanged:              p.CodeChanged,
 				RegressionTests:          nonNil(p.RegressionTests),
 				TestedByCompilation:      p.TestedByCompilation,
 				NewTestsNotBuilt:         nonNil(p.NewTestsNotBuilt),
