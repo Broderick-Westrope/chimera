@@ -68,6 +68,16 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 		if err != nil {
 			return nil, err
 		}
+		if cfg.CacheProg != "" {
+			tmp, err := os.MkdirTemp("", "chimera-ratchet-")
+			if err != nil {
+				return nil, fmt.Errorf("create temporary directory: %w", err)
+			}
+			defer os.RemoveAll(tmp)
+			if plan.goEnv, err = engine.CacheEnv(cfg.CacheProg, tmp); err != nil {
+				plan.warnings = append(plan.warnings, fmt.Sprintf("ratchet: building the base's tests will add to your Go build cache: %v", err))
+			}
+		}
 		compiled, err := plan.compileBase(ctx, root, cfg.Tags)
 		if err != nil {
 			return nil, err
@@ -192,6 +202,9 @@ type plan struct {
 	// returned are restored paths that got their branch versions back
 	// because the base's didn't compile.
 	returned map[string]bool
+	// goEnv is added to the environment of the go commands that build
+	// the copy's tests.
+	goEnv []string
 }
 
 type pkg struct {
@@ -610,6 +623,9 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 			}
 			cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
 			cmd.Dir = dir
+			if len(p.goEnv) > 0 {
+				cmd.Env = append(os.Environ(), p.goEnv...)
+			}
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				compiled[pk.dir] = true

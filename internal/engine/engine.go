@@ -319,6 +319,18 @@ func newBuildCache(prog, dir string) (*buildCache, error) {
 	return &buildCache{prog: prog, read: []string{base}, dir: dir}, nil
 }
 
+// CacheEnv is the environment that points the go command at the cache
+// program prog, reading the user's GOCACHE and keeping what builds add in
+// dir. It is nil, with no error, when the user's go env already names a
+// cache program or turns the cache off.
+func CacheEnv(prog, dir string) ([]string, error) {
+	bc, err := newBuildCache(prog, dir)
+	if bc == nil {
+		return nil, err
+	}
+	return bc.env(), nil
+}
+
 // env points the go command at the cache.
 func (c *buildCache) env() []string {
 	return []string{
