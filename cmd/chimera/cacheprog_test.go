@@ -5,21 +5,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Broderick-Westrope/chimera/internal/gocache"
 )
 
 // TestCacheProgLeavesTheUserCacheAlone builds a module through chimera's
-// cache program and checks the user's cache neither grows nor misses what
-// it already held.
+// cache program, from a path the go command has to unquote, and checks the
+// user's cache neither grows nor misses what it already held.
 func TestCacheProgLeavesTheUserCacheAlone(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds chimera and a module twice")
 	}
 	tmp := t.TempDir()
-	exe := filepath.Join(tmp, "chimera")
+	exe := filepath.Join(tmp, "Brodie's bin", "chimera")
 	if out, err := exec.Command("go", "build", "-o", exe, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build chimera: %v\n%s", err, out)
 	}
@@ -37,22 +37,30 @@ func TestCacheProgLeavesTheUserCacheAlone(t *testing.T) {
 	write("main.go", "package main\n\nimport \"example.com/mod/lib\"\n\nfunc main() { println(lib.Add(1, 2)) }\n")
 
 	base := filepath.Join(tmp, "usercache")
-	build := func(extra ...string) {
+	build := func(extra ...string) string {
 		t.Helper()
-		cmd := exec.Command("go", "build", "-o", filepath.Join(tmp, "out"), ".")
+		cmd := exec.Command("go", "build", "-x", "-o", filepath.Join(tmp, "out"), ".")
 		cmd.Dir = mod
 		cmd.Env = append(os.Environ(), append([]string{"GOCACHE=" + base, "GOCACHEPROG=", "GOFLAGS="}, extra...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
 			t.Fatalf("go build %v: %v\n%s", extra, err, out)
 		}
+		return string(out)
 	}
 	build()
 	before := tree(t, base)
 
 	scratch := filepath.Join(tmp, "scratch")
 	write("main.go", "package main\n\nimport \"example.com/mod/lib\"\n\nfunc main() { println(lib.Add(2, 3)) }\n")
-	prog := []string{"GOCACHEPROG=" + strconv.Quote(exe) + " " + gocache.Command, gocache.EnvRead + "=" + base, gocache.EnvDir + "=" + scratch}
-	build(prog...)
+	quoted, err := quoteArg(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := []string{"GOCACHEPROG=" + quoted + " " + gocache.Command, gocache.EnvRead + "=" + base, gocache.EnvDir + "=" + scratch}
+	if out := build(prog...); strings.Contains(out, "-p example.com/mod/lib ") {
+		t.Errorf("lib was compiled again instead of read from the user's cache:\n%s", out)
+	}
 	build(prog...)
 
 	after := tree(t, base)
@@ -83,4 +91,32 @@ func tree(t *testing.T, dir string) map[string]bool {
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestQuoteArg(t *testing.T) {
+	tests := map[string]struct {
+		in   string
+		want string
+	}{
+		"plain":        {in: "/usr/bin/chimera", want: "'/usr/bin/chimera'"},
+		"space":        {in: "/Users/a b/chimera", want: "'/Users/a b/chimera'"},
+		"backslash":    {in: `C:\bin\chimera.exe`, want: `'C:\bin\chimera.exe'`},
+		"single quote": {in: "/Users/Brodie's/chimera", want: `"/Users/Brodie's/chimera"`},
+		"double quote": {in: `/tmp/a"b/chimera`, want: `'/tmp/a"b/chimera'`},
+		"both quotes":  {in: `/tmp/a'b"c/chimera`, want: ""},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := quoteArg(tc.in)
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("got %s, want an error", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Errorf("got %s, %v, want %s", got, err, tc.want)
+			}
+		})
+	}
 }

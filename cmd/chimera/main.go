@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -151,7 +150,11 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 		cfg.Log = nil
 	}
 	if !o.sharedCache {
-		cfg.CacheProg = cacheProg()
+		prog, err := cacheProg()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chimera: warning: builds will add to your Go build cache: %v\n", err)
+		}
+		cfg.CacheProg = prog
 	}
 	if o.operators != "" || o.disable != "" {
 		enabled := map[mutation.Operator]bool{}
@@ -180,16 +183,30 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 }
 
 // cacheProg is the GOCACHEPROG command that runs this binary as the cache
-// program, or "" when the user already has one or turned the cache off.
-func cacheProg() string {
-	if os.Getenv("GOCACHEPROG") != "" || os.Getenv("GOCACHE") == "off" {
-		return ""
-	}
+// program. The run leaves it out when the user's go env already names one or
+// turns the cache off.
+func cacheProg() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("find this binary: %w", err)
 	}
-	return strconv.Quote(exe) + " " + gocache.Command
+	quoted, err := quoteArg(exe)
+	if err != nil {
+		return "", err
+	}
+	return quoted + " " + gocache.Command, nil
+}
+
+// quoteArg quotes s the way the go command splits GOCACHEPROG: a field
+// opened by ' or " runs to the same quote, with no escapes.
+func quoteArg(s string) (string, error) {
+	if !strings.Contains(s, "'") {
+		return "'" + s + "'", nil
+	}
+	if !strings.Contains(s, `"`) {
+		return `"` + s + `"`, nil
+	}
+	return "", fmt.Errorf("the go command can't quote %s, which holds both kinds of quote", s)
 }
 
 func splitList(s string) []string {
