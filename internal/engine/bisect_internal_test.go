@@ -2,6 +2,7 @@ package engine
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
@@ -45,5 +46,17 @@ func TestBisect(t *testing.T) {
 				t.Errorf("got %v, want %v", idx, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildFailure(t *testing.T) {
+	path := "/m/internal/agent/chief.go"
+	status, reason := buildFailure("# example.com/m/internal/agent\n./chief.go:97:12: invalid operation\nFAIL example.com/m/internal/agent [build failed]\n", path)
+	if status != mutation.NotViable || !strings.Contains(reason, "chief.go:97:12") {
+		t.Errorf("compile error in the mutated file: got %s %q", status, reason)
+	}
+	status, _ = buildFailure("go: writing stat cache: no space left on device\nFAIL example.com/m/internal/agent [setup failed]\n", path)
+	if status != mutation.Flaky {
+		t.Errorf("failure outside the mutated file: got %s", status)
 	}
 }

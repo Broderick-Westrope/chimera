@@ -94,13 +94,24 @@ func (e *engine) classicJudge(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 		return gotest.Exec(ctx, pr.pkg.Dir, budget, e.procEnv, "go", args...)
 	}
 	res := run()
+	if res.Err == nil && res.BuildFailed {
+		status, reason := buildFailure(res.Output, m.Site.File.Path)
+		if status != mutation.NotViable {
+			// A build that fails outside the mutated file is the machine,
+			// not the mutant (a full disk, a killed compiler), so try once
+			// more.
+			res = run()
+			status, reason = buildFailure(res.Output, m.Site.File.Path)
+		}
+		if res.BuildFailed {
+			m.Reason = reason
+			return status
+		}
+	}
 	switch {
 	case res.Err != nil:
 		m.Reason = res.Err.Error()
 		return mutation.Flaky
-	case res.BuildFailed:
-		m.Reason = "the mutant does not compile"
-		return mutation.NotViable
 	case res.Passed:
 		return mutation.Lived
 	case res.TimedOut:
@@ -182,6 +193,10 @@ func (e *engine) verify(ctx context.Context) {
 			if got.Detected() != c.m.Status.Detected() && got != mutation.Flaky {
 				got = e.classicJudge(ctx, c.pr, &probe, tests)
 			}
+			if got == mutation.Flaky {
+				e.warn("%s: the classic engine couldn't judge it, so it wasn't verified: %s", c.m.StableID, probe.Reason)
+				return
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			e.report.Verified++
@@ -236,4 +251,17 @@ func failedATest(res gotest.Result) bool {
 		}
 	}
 	return false
+}
+
+// buildFailure says what a failed classic build means: NOT VIABLE when the
+// compiler rejected the mutated file, FLAKY when the failure lies elsewhere,
+// since then nothing judged the mutant.
+func buildFailure(output, path string) (mutation.Status, string) {
+	name := filepath.Base(path)
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, name+":") {
+			return mutation.NotViable, "the mutant does not compile: " + strings.TrimSpace(line)
+		}
+	}
+	return mutation.Flaky, "the build failed outside the mutated file: " + tail(output, 5)
 }
