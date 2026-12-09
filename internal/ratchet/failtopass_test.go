@@ -244,6 +244,40 @@ func TestNonGoFilesOutsideTheBuildKeepTheBranchsVersion(t *testing.T) {
 	}
 }
 
+// TestRemovedDependencyComesBack removes a dependency the old code imports,
+// so the old state needs the merge base's go.mod, while a new test imports
+// a dependency only the branch's go.mod has.
+func TestRemovedDependencyComesBack(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	repo := newModule(t, map[string]string{
+		"old/go.mod":          "module example.com/old\n\ngo 1.24\n",
+		"old/old.go":          "package old\n\n// Limit is the limit.\nfunc Limit() int { return 11 }\n",
+		"new/go.mod":          "module example.com/new\n\ngo 1.24\n",
+		"new/new.go":          "package new\n\n// Twenty is twenty.\nfunc Twenty() int { return 20 }\n",
+		"clamp/clamp.go":      "package clamp\n\nimport \"example.com/old\"\n\n// Clamp limits x to at most 10.\nfunc Clamp(x int) int {\n\tif x > 10 {\n\t\treturn old.Limit()\n\t}\n\treturn x\n}\n",
+		"clamp/clamp_test.go": clampTest,
+	})
+	write(t, repo, "go.mod", "module example.com/f2p\n\ngo 1.24\n\nrequire example.com/old v0.0.0\n\nreplace example.com/old => ./old\n")
+	git(t, repo, "commit", "-q", "-am", "add old")
+	git(t, repo, "branch", "-f", "main")
+	write(t, repo, "go.mod", "module example.com/f2p\n\ngo 1.24\n\nrequire example.com/new v0.0.0\n\nreplace example.com/new => ./new\n")
+	write(t, repo, "clamp/clamp.go", clampGo)
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	write(t, repo, "clamp/new_test.go", "package clamp\n\nimport (\n\t\"testing\"\n\n\t\"example.com/new\"\n)\n\nfunc TestTwenty(t *testing.T) {\n\tif Clamp(new.Twenty()) != 10 {\n\t\tt.Error(\"Clamp(20) != 10\")\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	p := pkgResult(t, f, "example.com/f2p/clamp")
+	if !slices.Equal(p.RegressionTests, []string{"TestLarge"}) || !slices.Equal(p.FilesLeftOut, []string{"clamp/new_test.go"}) {
+		t.Errorf("clamp = %+v, want TestLarge a regression test and new_test.go left out", p)
+	}
+	if !f.BaseModules || slices.Contains(f.KeptFromBranch, "go.mod") {
+		t.Errorf("fail-to-pass = %+v, want the merge base's go.mod used", f)
+	}
+}
+
 func TestTestNeedingGitFailsForOtherReasons(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs a module copy twice")

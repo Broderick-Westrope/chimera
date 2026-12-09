@@ -174,6 +174,10 @@ func Text(w io.Writer, r *engine.Report) {
 			{"changed files kept as the branch has them", f.KeptFromBranch},
 		}
 		listed := false
+		if f.BaseModules {
+			fmt.Fprintln(w, "Fail-to-pass: the old code imports a dependency the branch removed, so the old run used the merge base's go.mod, go.sum and vendor/")
+			listed = true
+		}
 		for _, list := range lists {
 			if len(list.items) > 0 {
 				fmt.Fprintf(w, "Fail-to-pass: %s: %s\n", list.title, summarise(list.items, 10))
@@ -346,6 +350,7 @@ type jsonFailToPass struct {
 	NotChecked     []string                `json:"not_checked"`
 	Unmapped       []string                `json:"unmapped"`
 	KeptFromBranch []string                `json:"kept_from_branch"`
+	BaseModules    bool                    `json:"base_modules"`
 	Packages       []jsonFailToPassPackage `json:"packages"`
 	Seconds        float64                 `json:"seconds"`
 }
@@ -448,6 +453,7 @@ func JSON(path string, r *engine.Report) error {
 			NotChecked:     nonNil(f.NotChecked),
 			Unmapped:       nonNil(f.Unmapped),
 			KeptFromBranch: nonNil(f.KeptFromBranch),
+			BaseModules:    f.BaseModules,
 			Packages:       []jsonFailToPassPackage{},
 			Seconds:        f.Time.Seconds(),
 		}

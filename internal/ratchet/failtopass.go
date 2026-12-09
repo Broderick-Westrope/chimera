@@ -60,11 +60,12 @@ func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *en
 	if err != nil {
 		return err
 	}
-	out := &engine.FailToPass{Changed: fp.changed, NotChecked: fp.notChecked, Unmapped: fp.unmapped, KeptFromBranch: fp.kept}
+	out := &engine.FailToPass{Changed: fp.changed, NotChecked: fp.notChecked, Unmapped: fp.unmapped}
 	if len(fp.changed) > 0 {
 		if err := fp.check(ctx, cfg, cacheDir, tmp, rep, log); err != nil {
 			return err
 		}
+		out.BaseModules = fp.baseModules
 		out.Untested = true
 		for _, pk := range fp.pkgs {
 			out.Packages = append(out.Packages, pk.result)
@@ -73,6 +74,7 @@ func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *en
 			}
 		}
 	}
+	out.KeptFromBranch = fp.kept
 	out.Time = time.Since(start)
 	rep.FailToPass = out
 	return nil
@@ -88,6 +90,11 @@ type failPlan struct {
 	notChecked []string
 	unmapped   []string
 	kept       []string
+	// deps are the changed go.mod, go.sum and vendor/ files of the module,
+	// which the copy keeps as the branch has them unless the old code
+	// needs a dependency the branch removed.
+	deps        []diff.Change
+	baseModules bool
 	// codeChanged are the directories of packages in the patterns whose
 	// build inputs changed.
 	codeChanged map[string]struct{}
@@ -164,6 +171,9 @@ func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
 		modRel, ok := fp.inModule(c.Path)
 		if !ok || keptFromBranch(modRel) {
 			fp.kept = append(fp.kept, c.Path)
+			if ok && moduleDependencies(modRel) {
+				fp.deps = append(fp.deps, c)
+			}
 			continue
 		}
 		dir, _, isTest := owner(c.Path)
@@ -396,6 +406,12 @@ func (fp *failPlan) inModule(rel string) (string, bool) {
 	return modRel, ok
 }
 
+// moduleDependencies reports whether a path, relative to the module, says
+// which dependencies its code builds with.
+func moduleDependencies(modRel string) bool {
+	return modRel == "go.mod" || modRel == "go.sum" || strings.HasPrefix(modRel, "vendor/")
+}
+
 // keptFromBranch reports whether the copy keeps the branch's version of a
 // non-test path, relative to the module, since the branch's tests may need
 // the dependencies it names.
@@ -450,13 +466,8 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		return err
 	}
 	fmt.Fprintf(log, "chimera: fail-to-pass: running the branch's tests of %d packages on the old code in %s\n", len(fp.pkgs), root)
-	for _, pk := range fp.pkgs {
-		if pk.bin == "" {
-			continue
-		}
-		if err := fp.buildOld(ctx, root, pk, cfg.Tags); err != nil {
-			return err
-		}
+	if err := fp.buildAllOld(ctx, cacheDir, root, cfg.Tags); err != nil {
+		return err
 	}
 	if err := fp.checkOld(root); err != nil {
 		return err
@@ -543,6 +554,52 @@ const maxTiming = 10 * time.Minute
 // milliseconds isn't cut off by a slow start.
 var runAllowance = 30 * time.Second
 
+// errBaseModules is a build of the old code that needs a dependency the
+// branch's go.mod doesn't provide.
+var errBaseModules = errors.New("the old code needs the merge base's modules")
+
+// buildAllOld builds every package's tests on the old code. When the old
+// code imports a dependency the branch removed, the copy takes the merge
+// base's go.mod, go.sum and vendor/ and every package is built again, so
+// test files that import new dependencies are left out instead.
+func (fp *failPlan) buildAllOld(ctx context.Context, cacheDir, root, tags string) error {
+	for {
+		err := fp.buildEach(ctx, root, tags)
+		if !errors.Is(err, errBaseModules) || fp.baseModules {
+			return err
+		}
+		fp.baseModules = true
+		fp.restore = append(fp.restore, fp.deps...)
+		fp.kept = slices.DeleteFunc(fp.kept, func(rel string) bool {
+			return slices.ContainsFunc(fp.deps, func(c diff.Change) bool { return c.Path == rel })
+		})
+		if _, err := fp.syncCopy(cacheDir); err != nil {
+			return err
+		}
+		if err := fp.restoreBase(root); err != nil {
+			return err
+		}
+		for _, pk := range fp.pkgs {
+			pk.dropped = nil
+			pk.result = engine.FailToPassPackage{ImportPath: pk.importPath, CodeChanged: pk.result.CodeChanged, NoTests: pk.result.NoTests}
+		}
+	}
+}
+
+func (fp *failPlan) buildEach(ctx context.Context, root, tags string) error {
+	for _, pk := range fp.pkgs {
+		if pk.bin == "" {
+			continue
+		}
+		if err := fp.buildOld(ctx, root, pk, tags); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var missingModule = regexp.MustCompile(`no required module provides package|missing go\.sum entry|is not in vendor/modules\.txt|cannot find module providing package`)
+
 // buildOld builds a package's tests on the old code, leaving out the test
 // files the build names until the rest build. A file whose only errors use
 // what an earlier round left out is left out transitively. The package is
@@ -609,6 +666,9 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 			rel, err := filepath.Rel(root, filepath.Join(dir, file))
 			rel = filepath.ToSlash(rel)
 			if err != nil || path.Dir(rel) != pk.dir || !strings.HasSuffix(rel, "_test.go") {
+				if slices.ContainsFunc(errs[file], missingModule.MatchString) && !fp.baseModules {
+					return errBaseModules
+				}
 				return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed in %s, which isn't one of its test files, so the copy is broken:\n%s", pk.importPath, file, out)
 			}
 			if slices.Contains(pk.dropped, rel) {

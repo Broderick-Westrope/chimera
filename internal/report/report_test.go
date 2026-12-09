@@ -161,6 +161,7 @@ func failToPassReport() *engine.Report {
 		NotChecked:     []string{"clamp/clamp_linux.go"},
 		Unmapped:       []string{"other/other.go"},
 		KeptFromBranch: []string{"README.md", "go.mod"},
+		BaseModules:    true,
 		Packages: []engine.FailToPassPackage{
 			{
 				ImportPath:               "example.com/m/clamp",
@@ -198,6 +199,7 @@ func TestTextFailToPass(t *testing.T) {
 		"Fail-to-pass: changed files not checked on this platform: clamp/clamp_linux.go\n",
 		"Fail-to-pass: changed files undone, but in no package whose tests ran: other/other.go\n",
 		"Fail-to-pass: changed files kept as the branch has them: README.md, go.mod\n",
+		"Fail-to-pass: the old code imports a dependency the branch removed, so the old run used the merge base's go.mod, go.sum and vendor/\n",
 		"Fail-to-pass: 6 regression tests, 1 package tested by compilation; 2 of 4 changed packages have no regression test",
 	} {
 		if !strings.Contains(got, want) {
@@ -267,6 +269,7 @@ func TestJSONFailToPass(t *testing.T) {
 			NotChecked []string `json:"not_checked"`
 			Unmapped   []string `json:"unmapped"`
 			Kept       []string `json:"kept_from_branch"`
+			Base       bool     `json:"base_modules"`
 			Packages   []pkg    `json:"packages"`
 		} `json:"fail_to_pass"`
 	}
@@ -283,6 +286,9 @@ func TestJSONFailToPass(t *testing.T) {
 	}
 	if p := f.Packages[1]; !p.TestedByCompilation || p.CompileErrors == "" || p.RegressionTests == nil || !slices.Equal(p.NewTestsNotBuilt, []string{"TestNew"}) {
 		t.Errorf("tested-by-compilation package = %+v, want its errors and an empty list of regression tests", p)
+	}
+	if !f.Base {
+		t.Error("base_modules is false")
 	}
 	if !f.Packages[4].NotBuilt {
 		t.Errorf("chain = %+v, want not built", f.Packages[4])

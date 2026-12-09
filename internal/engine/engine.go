@@ -156,6 +156,10 @@ type FailToPass struct {
 	// the module and files no package builds from.
 	KeptFromBranch []string
 	Packages       []FailToPassPackage
+	// BaseModules is true when the old code imports a dependency the
+	// branch removed, so the copy took the merge base's go.mod, go.sum and
+	// vendor/.
+	BaseModules bool
 	// Time is how long the copy, its builds and both runs took.
 	Time time.Duration
 }
