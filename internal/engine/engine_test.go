@@ -477,3 +477,21 @@ func TestFixtureGoOperators(t *testing.T) {
 		}
 	}
 }
+
+// TestMutantEnablesItsOperator re-judges a Go operator's mutant by ID
+// without enabling the Go operators, as a --mutant run copied from a report
+// would.
+func TestMutantEnablesItsOperator(t *testing.T) {
+	dir, err := filepath.Abs("../../testdata/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "gooperators/nilerr.go:Atoi:NIL_ERROR#1"
+	rep, err := engine.Run(context.Background(), engine.Config{Dir: dir, Patterns: []string{"./gooperators"}, Mutant: id, NoCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Mutants) != 1 || rep.Mutants[0].StableID != id || rep.Mutants[0].Status != mutation.Lived {
+		t.Fatalf("got %v, want %s LIVED", rep.Mutants, id)
+	}
+}
