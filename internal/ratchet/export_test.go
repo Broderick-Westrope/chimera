@@ -84,7 +84,7 @@ func PrepareFailToPassCopy(cfg engine.Config, cacheDir string, old bool, corrupt
 		corrupt(root)
 		return fp.checkOld(root)
 	}
-	if _, err := fp.syncCopy(cacheDir); err != nil {
+	if err := fp.moveToNew(cacheDir); err != nil {
 		return err
 	}
 	corrupt(root)

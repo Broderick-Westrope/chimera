@@ -202,6 +202,27 @@ func TestOnlyNewTestsCountAsTestedByCompilation(t *testing.T) {
 	}
 }
 
+// TestNewRunLeavesOutWhatTheOldRunLeftOut adds a TestMain that needs the
+// branch's code, which another test depends on, so that test fails on the
+// old code only for lack of the TestMain.
+func TestNewRunLeavesOutWhatTheOldRunLeftOut(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	repo := newModule(t, map[string]string{
+		"ready/ready.go":      "package ready\n\n// Value is a value.\nfunc Value() int { return 1 }\n",
+		"ready/ready_test.go": "package ready\n\nimport \"testing\"\n\nvar ready bool\n\nfunc TestReady(t *testing.T) {\n\tif !ready {\n\t\tt.Fatal(\"not ready\")\n\t}\n}\n",
+	})
+	write(t, repo, "ready/ready.go", "package ready\n\n// Value is a value.\nfunc Value() int { return 1 }\n\n// Setup sets up.\nfunc Setup() bool { return true }\n")
+	write(t, repo, "ready/main_test.go", "package ready\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) {\n\tready = Setup()\n\tos.Exit(m.Run())\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	p := pkgResult(t, f, "example.com/f2p/ready")
+	if len(p.RegressionTests) > 0 || !slices.Equal(p.FailingForOtherReasons, []string{"TestReady"}) || !f.Untested {
+		t.Errorf("ready = %+v (untested %v), want TestReady failing for other reasons, since only the left-out TestMain changed", p, f.Untested)
+	}
+}
+
 func TestTestNeedingGitFailsForOtherReasons(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs a module copy twice")
@@ -432,7 +453,11 @@ func TestFailToPassChecksCatchACopyThatDiffers(t *testing.T) {
 			wantErr: "clamp/clamp.go",
 		},
 		"new test file differs from the working tree": {
-			corrupt: func(t *testing.T, root string) { remove(t, root, "clamp/export_test.go") },
+			corrupt: func(t *testing.T, root string) { remove(t, root, "clamp/large_test.go") },
+			wantErr: "clamp/large_test.go",
+		},
+		"new left-out test file is back": {
+			corrupt: func(t *testing.T, root string) { write(t, root, "clamp/export_test.go", "package clamp\n\nvar Limit = limit\n") },
 			wantErr: "clamp/export_test.go",
 		},
 	}

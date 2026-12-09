@@ -387,7 +387,7 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		}
 	}
 
-	if _, err := fp.syncCopy(cacheDir); err != nil {
+	if err := fp.moveToNew(cacheDir); err != nil {
 		return err
 	}
 	if err := fp.checkNew(root); err != nil {
@@ -769,31 +769,48 @@ func (fp *failPlan) checkOld(root string) error {
 	if err := fp.checkRestored(root); err != nil {
 		return err
 	}
-	return fp.checkTests(root, true)
+	return fp.checkTests(root)
+}
+
+// moveToNew gives the copy the branch's code back, leaving out the test
+// files the old run went without, so a test counts only when the code is
+// the one thing that changed between the runs.
+func (fp *failPlan) moveToNew(cacheDir string) error {
+	root, err := fp.syncCopy(cacheDir)
+	if err != nil {
+		return err
+	}
+	for _, pk := range fp.pkgs {
+		for _, rel := range pk.dropped {
+			if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+				return fmt.Errorf("leave %s out of the copy: %w", rel, err)
+			}
+		}
+	}
+	return nil
 }
 
 // checkNew makes sure the copy is back in the branch's state: every
-// restored path and test file as the working tree has it.
+// restored path and test file as the working tree has it, less the test
+// files left out.
 func (fp *failPlan) checkNew(root string) error {
 	for _, c := range fp.restore {
 		if err := fp.matchesTree(root, c.Path); err != nil {
 			return err
 		}
 	}
-	return fp.checkTests(root, false)
+	return fp.checkTests(root)
 }
 
 // checkTests checks the changed tests and testdata, and every test file of
-// the packages run, match the working tree, or with leftOut are missing
-// from the copy when the old build left them out.
-func (fp *failPlan) checkTests(root string, leftOut bool) error {
+// the packages run, match the working tree, or are missing from the copy
+// when the old build left them out.
+func (fp *failPlan) checkTests(root string) error {
 	paths := slices.Clone(fp.tests)
 	dropped := map[string]struct{}{}
 	for _, pk := range fp.pkgs {
-		if leftOut {
-			for _, rel := range pk.dropped {
-				dropped[rel] = struct{}{}
-			}
+		for _, rel := range pk.dropped {
+			dropped[rel] = struct{}{}
 		}
 		for _, dir := range []string{root, fp.branch.Root} {
 			entries, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(pk.dir)))
