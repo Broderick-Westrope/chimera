@@ -131,12 +131,14 @@ func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
 		return nil, err
 	}
 	listed := map[string]*listedPkg{}
-	dec := json.NewDecoder(strings.NewReader(string(out)))
+	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var lp listedPkg
-		if err := dec.Decode(&lp); errors.Is(err, io.EOF) {
+		err := dec.Decode(&lp)
+		if errors.Is(err, io.EOF) {
 			break
-		} else if err != nil {
+		}
+		if err != nil {
 			return nil, fmt.Errorf("read go list: %w", err)
 		}
 		if fp.moduleDir == "" && lp.Module != nil && lp.Module.Dir != "" {
@@ -163,7 +165,8 @@ func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
 		if !inModule || keptFromBranch(modRel) {
 			continue
 		}
-		if dir, _, ok := owner(c.Path); ok {
+		dir, _, isTest := owner(c.Path)
+		if isTest {
 			fp.tests = append(fp.tests, c.Path)
 			if _, ok := listed[dir]; ok {
 				run[dir] = struct{}{}
@@ -329,7 +332,8 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		// timed on the branch's code here instead.
 		fmt.Fprintf(log, "chimera: fail-to-pass: timing the branch's tests of %s\n", pk.importPath)
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
-		if out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags); err != nil {
+		out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags)
+		if err != nil {
 			return fmt.Errorf("fail-to-pass: the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
 		}
 		if _, err := os.Stat(pk.bin); err != nil {
@@ -394,7 +398,8 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 			continue
 		}
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
-		if out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags); err != nil {
+		out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags)
+		if err != nil {
 			return fmt.Errorf("fail-to-pass: the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
 		}
 		stillFailing, _, err := fp.runTests(ctx, pk.bin, dir, pk.failed, budget(pk))
@@ -582,7 +587,8 @@ func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []strin
 				named = append(named, m[1])
 			}
 		}
-		if _, running, ok := strings.Cut(res.Output, "running tests:\n"); ok {
+		_, running, timedOutRun := strings.Cut(res.Output, "running tests:\n")
+		if timedOutRun {
 			running, _, _ = strings.Cut(running, "\n\n")
 			for _, m := range runningTests.FindAllStringSubmatch(running, -1) {
 				if slices.Contains(remaining, m[1]) && !slices.Contains(timedOut, m[1]) {
@@ -693,9 +699,11 @@ func (fp *failPlan) checkTests(root string, leftOut bool) error {
 			if err != nil {
 				return err
 			}
-			if _, exists, err := readEntry(inCopy); err != nil {
+			_, exists, err := readEntry(inCopy)
+			if err != nil {
 				return err
-			} else if exists {
+			}
+			if exists {
 				return fmt.Errorf("fail-to-pass: the copy has %s, which the old build left out", rel)
 			}
 			continue
