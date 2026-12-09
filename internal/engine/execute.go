@@ -334,26 +334,48 @@ func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []str
 	}
 
 	// Either the tests fail together even with no mutant on, or failfast
-	// stopped before any test reached the mutant. Judge each test alone.
-	if len(tests) > maxSplitStage {
-		return stageOutcome{kind: stageFlaky, reason: fmt.Sprintf(
-			"the %d tests in this stage fail together without the mutant, or stop before reaching it, and are too many to run one by one", len(tests))}
-	}
+	// stopped before any test reached the mutant. Split them up.
 	if len(tests) == 1 {
 		return stageOutcome{kind: stageFlaky, reason: tests[0] + " fails with the mutant but never reaches it"}
 	}
+	return e.judgeSplit(ctx, pr, id, tests, multiplier)
+}
+
+// judgeSplit judges a stage whose tests can't be judged together: in
+// chunks when there are many, then one test at a time. A chunk or test
+// kills the mutant only if it fails twice with the mutant on, reaches it,
+// and passes with no mutant on.
+func (e *engine) judgeSplit(ctx context.Context, pr *pkgRun, id int, tests []string, multiplier float64) stageOutcome {
+	size := 1
+	if len(tests) > maxSplitStage {
+		size = maxSplitStage
+	}
 	reached := false
-	for _, t := range tests {
-		alone := e.runStage(ctx, pr, id, []string{t}, multiplier)
-		reached = reached || alone.reached
-		if alone.res.TimedOut {
-			if out, done := e.settled(alone, multiplier); done {
+	for chunk := range slices.Chunk(tests, size) {
+		run := e.runStage(ctx, pr, id, chunk, multiplier)
+		reached = reached || run.reached
+		if out, done := e.settled(run, multiplier); done {
+			if out.kind == stagePassed {
+				continue
+			}
+			return out
+		}
+		if run.reached {
+			again := e.runStage(ctx, pr, id, chunk, multiplier)
+			if !again.res.Passed && !again.res.TimedOut && again.res.Err == nil && e.baseline(ctx, pr, chunk) {
+				killedBy := run.res.FirstFail
+				if len(chunk) == 1 {
+					killedBy = chunk[0]
+				}
+				return stageOutcome{kind: stageKilled, killedBy: killedBy, reached: true}
+			}
+		}
+		if len(chunk) > 1 {
+			out := e.judgeSplit(ctx, pr, id, chunk, multiplier)
+			reached = reached || out.reached
+			if out.kind != stagePassed {
 				return out
 			}
-			continue
-		}
-		if !alone.res.Passed && alone.reached {
-			return stageOutcome{kind: stageKilled, killedBy: t, reached: true}
 		}
 	}
 	return stageOutcome{kind: stagePassed, reached: reached}
@@ -379,23 +401,21 @@ func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) 
 	return stageOutcome{}, false
 }
 
-// baseline reports whether the tests pass together with no mutant on. A
-// pass is remembered per set of tests; a failure is tried once more and
-// never remembered, so one slow moment can't weaken every later check.
+// baseline reports whether the tests pass together with no mutant on,
+// once per set of tests. A failure is tried once more before it counts, so
+// one slow moment can't mark a set of tests as failing for the whole run.
 func (e *engine) baseline(ctx context.Context, pr *pkgRun, tests []string) bool {
 	sorted := slices.Sorted(slices.Values(tests))
 	key := strings.Join(sorted, "|")
 	pr.mu.Lock()
-	passed := pr.baselineOff[key]
+	passed, known := pr.baselineOff[key]
 	pr.mu.Unlock()
-	if passed {
-		return true
+	if known {
+		return passed
 	}
 	passed = e.runStage(ctx, pr, 0, sorted, 2).res.Passed || e.runStage(ctx, pr, 0, sorted, 2).res.Passed
-	if passed {
-		pr.mu.Lock()
-		pr.baselineOff[key] = true
-		pr.mu.Unlock()
-	}
+	pr.mu.Lock()
+	pr.baselineOff[key] = passed
+	pr.mu.Unlock()
 	return passed
 }
