@@ -143,8 +143,9 @@ func (lr *lastRun) reachFor(pkg *mutation.Package, stableID string, current []st
 		}
 		changedTestFiles = append(changedTestFiles, name)
 		// A changed test file can change what any test reaches through a
-		// shared helper, unless it only added tests in a new file.
-		if _, existed := cp.Files[name]; existed {
+		// shared helper, unless it only added tests in a new file. Even a
+		// new file can, through setup every test runs.
+		if _, existed := cp.Files[name]; existed || hasSetup(filepath.Join(pkg.Dir, name)) {
 			return cachedReach{}, false
 		}
 	}
@@ -205,6 +206,34 @@ func hashFiles(dir string) map[string]string {
 		out[entry.Name()] = hex.EncodeToString(sum[:])
 	}
 	return out
+}
+
+// hasSetup reports whether a file declares something that runs before any
+// test: init, TestMain, or a package-level variable with an initializer.
+// It reports true when the file doesn't parse.
+func hasSetup(path string) bool {
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+	if err != nil {
+		return true
+	}
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Recv == nil && (d.Name.Name == "init" || d.Name.Name == "TestMain") {
+				return true
+			}
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				if len(spec.(*ast.ValueSpec).Values) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func testsDeclaredIn(path string) []string {

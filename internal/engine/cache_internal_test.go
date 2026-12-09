@@ -47,6 +47,29 @@ func TestReachFor(t *testing.T) {
 			t.Fatalf("got %+v, %v", got, ok)
 		}
 	})
+	t.Run("a new test file with setup can't be trusted", func(t *testing.T) {
+		setups := map[string]string{
+			"init":        "func init() { helper() }\n",
+			"TestMain":    "func TestMain(m *testing.M) { m.Run() }\n",
+			"initialized": "var cache = load()\n",
+		}
+		for name, decl := range setups {
+			t.Run(name, func(t *testing.T) {
+				pkg, lr := setup(t)
+				write(pkg.Dir, "new_test.go", "package p\n\n"+decl+"\nfunc TestC(t *testing.T) {}\n")
+				if _, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB", "TestC"}); ok {
+					t.Fatal("trusted the cache after a new test file added setup")
+				}
+			})
+		}
+	})
+	t.Run("a new test file with a plain var is traced", func(t *testing.T) {
+		pkg, lr := setup(t)
+		write(pkg.Dir, "new_test.go", "package p\n\nvar seen int\n\nfunc TestC(t *testing.T) {}\n")
+		if _, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB", "TestC"}); !ok {
+			t.Fatal("distrusted the cache over a var with no initializer")
+		}
+	})
 	t.Run("a changed test file can't be trusted", func(t *testing.T) {
 		pkg, lr := setup(t)
 		write(pkg.Dir, "p_test.go", "package p\n\nfunc TestA(t *testing.T) { helper() }\n")
