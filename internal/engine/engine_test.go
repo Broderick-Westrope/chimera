@@ -436,6 +436,7 @@ func TestFixtureGoOperators(t *testing.T) {
 		hint       string
 		infectedBy []string
 	}
+	const fromSetup = "changed during package setup (init or TestMain), which every test runs; tests may also change it, but nothing they check saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)"
 	cases := map[string]want{
 		"gooperators/nilerr.go:Parse:NIL_ERROR#1":         {mutation.Killed, "", "", nil},
 		"gooperators/nilerr.go:Atoi:NIL_ERROR#1":          {mutation.Lived, mutation.GapInput, "no test returns a non-nil error here: add a case where `err` is non-nil, or the code behaves the same there", nil},
@@ -454,6 +455,9 @@ func TestFixtureGoOperators(t *testing.T) {
 		"gooperators/zerobody.go:Wait:ZERO_BODY#1":        {mutation.Killed, "", "", nil},
 		"gooperators/defer.go:Counter.Inc:REMOVE_DEFER#1": {mutation.TimedOut, "", "", nil},
 		"gooperators/defer.go:Gauge.Set:REMOVE_DEFER#1":   {mutation.Lived, mutation.GapPropagation, "TestGauge ran this without the defer, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)", []string{"TestGauge"}},
+		"gooperators/setup.go:load:ZERO_BODY#1":           {mutation.Lived, mutation.GapPropagation, fromSetup, nil},
+		"gooperators/setup.go:countLoad:ZERO_BODY#1":      {mutation.Lived, mutation.GapPropagation, fromSetup, nil},
+		"gooperators/setup.go:load:REMOVE_DEFER#1":        {mutation.Lived, mutation.GapPropagation, fromSetup, nil},
 	}
 	byID := map[string]*mutation.Mutant{}
 	for _, m := range rep.Mutants {

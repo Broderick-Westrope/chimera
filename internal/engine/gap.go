@@ -364,10 +364,11 @@ walk:
 }
 
 // alwaysInfects reports whether reaching m's site changes what happens
-// next: swapping break and continue, or ++ and -- on an integer.
+// next: swapping break and continue, ++ and -- on an integer, returning
+// zero results at once, or skipping a defer.
 func alwaysInfects(m *mutation.Mutant) bool {
 	switch {
-	case m.Form == "branch":
+	case m.Form == "branch", m.Operator == mutation.ZeroBody, m.Operator == mutation.RemoveDefer:
 		return true
 	case m.Form == "stmt-if" && m.Site.Kind == mutation.KindIncDec:
 		x := m.Site.Node.(*ast.IncDecStmt).X
