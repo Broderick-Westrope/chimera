@@ -135,3 +135,47 @@ func checkLines(t *testing.T, path string, orig, rewritten []byte) {
 		t.Errorf("%s: declaration lines moved in the rewrite:\nwant %v\ngot  %v", path, want, got)
 	}
 }
+
+// TestImpureRightOperand checks which && right operands the rewrite treats
+// as having side effects the mutant would skip.
+func TestImpureRightOperand(t *testing.T) {
+	tests := map[string]struct {
+		right  string
+		impure bool
+	}{
+		"comparison":     {right: "x > 0", impure: false},
+		"len and cap":    {right: "len(s) > cap(s)", impure: false},
+		"conversion":     {right: "int8(x) > 0", impure: false},
+		"call":           {right: "f()", impure: true},
+		"receive":        {right: "<-ch", impure: true},
+		"function value": {right: "func() bool { return true }()", impure: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := "package p\n\nfunc f() bool { return true }\n\nfunc G(a bool, x int, s []int, ch chan bool) bool { return a && " + tc.right + " }\n"
+			files := map[string]string{"go.mod": "module example.com/m\n\ngo 1.27.4\n", "p.go": src}
+			for name, content := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prog, err := mutation.Load(mutation.LoadConfig{Dir: dir, Patterns: []string{"./..."}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sites := mutation.Find(prog, mutation.FindConfig{Operators: map[mutation.Operator]bool{mutation.InvertLogical: true}})
+			res, err := schemata.Rewrite(prog, prog.Packages[0], sites, nil, maxID(sites))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(res.Overlay[filepath.Join(prog.Packages[0].Dir, "p.go")])
+			if !strings.Contains(got, "_chimeraAndR") {
+				t.Fatalf("no && in the rewrite:\n%s", got)
+			}
+			if strings.Contains(got, "_chimeraAndRImpure(") != tc.impure {
+				t.Errorf("impure %v, got:\n%s", tc.impure, got)
+			}
+		})
+	}
+}

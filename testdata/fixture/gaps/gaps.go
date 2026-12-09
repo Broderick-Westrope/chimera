@@ -83,3 +83,11 @@ func Mask2(a, b uint8) uint8 { return a & b }
 
 // Sh is only tested shifting zero.
 func Sh(x, n uint) uint { return x << n }
+
+// Note's right operand writes through a pointer, which || would skip.
+func Note(ok bool, n *int) bool { return ok && count(n) }
+
+func count(n *int) bool {
+	*n++
+	return true
+}

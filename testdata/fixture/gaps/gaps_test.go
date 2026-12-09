@@ -86,3 +86,10 @@ func TestMask2(t *testing.T) {
 func TestSh(t *testing.T) {
 	_ = Sh(0, 1)
 }
+
+func TestNote(t *testing.T) {
+	n := 0
+	if !Note(true, &n) {
+		t.Fatal("Note")
+	}
+}

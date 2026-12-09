@@ -302,6 +302,7 @@ func _chimeraRecCmp(boundary, negation int, orig, boundaryMutated bool) {
 // only when A is false, as || does. While tracing, the operand helpers
 // record whether the mutant changed the result and, for the negation
 // mutant n in A (0 when there is none), whether its flip could change it.
+// The rewrite uses the Impure right helpers when B has side effects.
 func _chimeraLogic[T ~bool](id int, b T) T {
 	if _chimeraHit1(id) == 1 {
 		return !b
@@ -336,6 +337,25 @@ func _chimeraAndR[T ~bool](id, n int, b T) T {
 	return b
 }
 
+// _chimeraAndRImpure is _chimeraAndR for a B with side effects, which the
+// mutant skips: where the result is the same, it can't tell whether that
+// matters.
+func _chimeraAndRImpure[T ~bool](id, n int, b T) T {
+	if h := _chimeraHit1(id); h != 0 {
+		if h == 1 {
+			return !b
+		}
+		if b {
+			_chimeraFact(_chimeraKindDecidedTrue, n)
+			_chimeraFact(_chimeraKindUndecidable, id)
+		} else {
+			_chimeraFact(_chimeraKindInfected, id)
+			_chimeraFact(_chimeraKindUndecidable, n)
+		}
+	}
+	return b
+}
+
 func _chimeraOrL[T ~bool](id, n int, a T) T {
 	if h := _chimeraHit1(id); h != 0 {
 		if h == 1 {
@@ -358,6 +378,22 @@ func _chimeraOrR[T ~bool](id, n int, b T) T {
 			_chimeraFact(_chimeraKindInfected, id)
 		} else {
 			_chimeraFact(_chimeraKindDecidedFalse, n)
+		}
+	}
+	return b
+}
+
+func _chimeraOrRImpure[T ~bool](id, n int, b T) T {
+	if h := _chimeraHit1(id); h != 0 {
+		if h == 1 {
+			return !b
+		}
+		if b {
+			_chimeraFact(_chimeraKindInfected, id)
+			_chimeraFact(_chimeraKindUndecidable, n)
+		} else {
+			_chimeraFact(_chimeraKindDecidedFalse, n)
+			_chimeraFact(_chimeraKindUndecidable, id)
 		}
 	}
 	return b
@@ -758,6 +794,13 @@ func _chimeraAndR[T ~bool](id, n int, b T) T {
 	return b
 }
 
+func _chimeraAndRImpure[T ~bool](id, n int, b T) T {
+	if _chimeraHit1(id) == 1 {
+		return !b
+	}
+	return b
+}
+
 func _chimeraOrL[T ~bool](id, n int, a T) T {
 	if _chimeraHit1(id) == 1 {
 		return !a
@@ -766,6 +809,13 @@ func _chimeraOrL[T ~bool](id, n int, a T) T {
 }
 
 func _chimeraOrR[T ~bool](id, n int, b T) T {
+	if _chimeraHit1(id) == 1 {
+		return !b
+	}
+	return b
+}
+
+func _chimeraOrRImpure[T ~bool](id, n int, b T) T {
 	if _chimeraHit1(id) == 1 {
 		return !b
 	}

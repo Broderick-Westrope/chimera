@@ -388,9 +388,13 @@ func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span
 		if site.Logical == mutation.LogicalNone {
 			neg = leftNegation(n, children)
 		}
+		right := side + "R"
+		if !e.pure(n.Y) {
+			right += "Impure"
+		}
 		fmt.Fprintf(&e.out, "%sLogic(%d, %s%sL(%d, %d, ", Prefix, id, Prefix, side, id, neg)
 		e.node(n.X, children)
-		fmt.Fprintf(&e.out, ") %s %s%sR(%d, %d, ", n.Op, Prefix, side, id, neg)
+		fmt.Fprintf(&e.out, ") %s %s%s(%d, %d, ", n.Op, Prefix, right, id, neg)
 		e.node(n.Y, children)
 		e.out.WriteString("))")
 		return "logical", true
@@ -523,6 +527,36 @@ func leftNegation(n *ast.BinaryExpr, children []span) int {
 		}
 	}
 	return 0
+}
+
+// pure reports whether evaluating x can't change anything but its value:
+// it has no calls besides conversions, len and cap, no receives, and no
+// function literals.
+func (e *emitter) pure(x ast.Expr) bool {
+	info := e.f.Pkg.Info
+	pure := true
+	ast.Inspect(x, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			pure = false
+		case *ast.UnaryExpr:
+			if n.Op == token.ARROW {
+				pure = false
+			}
+		case *ast.CallExpr:
+			if tv, ok := info.Types[n.Fun]; ok && tv.IsType() {
+				break
+			}
+			if id, ok := ast.Unparen(n.Fun).(*ast.Ident); ok {
+				if b, ok := info.Uses[id].(*types.Builtin); ok && (b.Name() == "len" || b.Name() == "cap") {
+					break
+				}
+			}
+			pure = false
+		}
+		return pure
+	})
+	return pure
 }
 
 // boolConversion returns the opening of a conversion to the comparison's
