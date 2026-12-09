@@ -9,19 +9,25 @@ import (
 )
 
 func TestExec(t *testing.T) {
+	// The starved script burns a fixed slice of CPU per cycle and sleeps
+	// the rest, so its CPU share stays well above a hung process's and
+	// below a spinning one's however loaded the machine is.
+	const starved = "while :; do i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; sleep 0.1; done"
 	tests := map[string]struct {
 		script   string
 		timeout  time.Duration
 		passed   bool
 		timedOut bool
 		spinning bool
+		hung     bool
 		maxWall  time.Duration
 	}{
 		"pass":                         {script: "exit 0", timeout: 5 * time.Second, passed: true, maxWall: 2 * time.Second},
 		"fail":                         {script: "echo '--- FAIL: TestX (0.00s)'; exit 1", timeout: 5 * time.Second, maxWall: 2 * time.Second},
 		"a leaked child doesn't hold":  {script: "sleep 30 & echo done", timeout: 10 * time.Second, passed: true, maxWall: 5 * time.Second},
-		"a blocked process times out":  {script: "sleep 30", timeout: 500 * time.Millisecond, timedOut: true, maxWall: 5 * time.Second},
+		"a blocked process is hung":    {script: "sleep 30", timeout: 500 * time.Millisecond, timedOut: true, hung: true, maxWall: 5 * time.Second},
 		"a spinning process times out": {script: "while :; do :; done", timeout: time.Second, timedOut: true, spinning: true, maxWall: 5 * time.Second},
+		"a starved process isn't hung": {script: starved, timeout: 2 * time.Second, timedOut: true, maxWall: 6 * time.Second},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -30,8 +36,8 @@ func TestExec(t *testing.T) {
 			if res.Err != nil {
 				t.Fatal(res.Err)
 			}
-			if res.Passed != tc.passed || res.TimedOut != tc.timedOut || res.Spinning != tc.spinning {
-				t.Errorf("got passed=%v timedOut=%v spinning=%v (cpu %s, wall %s)", res.Passed, res.TimedOut, res.Spinning, res.CPU, res.Wall)
+			if res.Passed != tc.passed || res.TimedOut != tc.timedOut || res.Spinning != tc.spinning || res.Hung != tc.hung {
+				t.Errorf("got passed=%v timedOut=%v spinning=%v hung=%v (cpu %s, wall %s)", res.Passed, res.TimedOut, res.Spinning, res.Hung, res.CPU, res.Wall)
 			}
 			if res.Wall > tc.maxWall {
 				t.Errorf("took %s, want under %s", res.Wall, tc.maxWall)

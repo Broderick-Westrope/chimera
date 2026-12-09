@@ -393,7 +393,9 @@ func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) 
 	case res.Passed:
 		return stageOutcome{kind: stagePassed, reached: run.reached}, true
 	case res.TimedOut:
-		if res.Spinning || multiplier > 1 {
+		// Only a starved machine is worth a longer budget; a spinning or
+		// hung process would run past that one too.
+		if res.Spinning || res.Hung || multiplier > 1 {
 			return stageOutcome{kind: stageTimedOut, reason: fmt.Sprintf("ran past %s", res.Wall.Round(time.Millisecond))}, true
 		}
 		return stageOutcome{kind: stageStarved}, true

@@ -113,6 +113,9 @@ type Result struct {
 	// time on the CPU, which suggests an infinite loop rather than a
 	// starved machine.
 	Spinning bool
+	// Hung is true for a timed-out process that used almost no CPU, which
+	// suggests a deadlock: a starved process still gets far more.
+	Hung bool
 	// NoTests is true when the test binary ran nothing, which means the
 	// selection was wrong.
 	NoTests     bool
@@ -174,6 +177,7 @@ func Exec(ctx context.Context, dir string, timeout time.Duration, env []string, 
 	}
 	if timedOut {
 		res.Spinning = res.CPU >= res.Wall/2
+		res.Hung = res.CPU < res.Wall/50
 		return res
 	}
 	if m := failLine.FindStringSubmatch(res.Output); m != nil {
