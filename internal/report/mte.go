@@ -7,7 +7,6 @@ import (
 	"html"
 	"os"
 	"slices"
-	"strings"
 	"unicode/utf16"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
@@ -185,8 +184,7 @@ func HTML(path string, r *engine.Report) error {
 	if err != nil {
 		return fmt.Errorf("encode the HTML report: %w", err)
 	}
-	// The JSON sits inside a <script>, so "</" must not appear in it.
-	embedded := strings.ReplaceAll(string(data), "</", `<\/`)
+	// json.Marshal escapes <, > and &, so no </script> can end the embed.
 	page := fmt.Sprintf(`<!DOCTYPE html>
 <html>
 <head>
@@ -201,7 +199,7 @@ document.querySelector('mutation-test-report-app').report = %s;
 </script>
 </body>
 </html>
-`, html.EscapeString("Mutation report: "+r.ModuleDir), embedded)
+`, html.EscapeString("Mutation report: "+r.ModuleDir), data)
 	if err := os.WriteFile(path, []byte(page), 0o644); err != nil {
 		return fmt.Errorf("write the HTML report: %w", err)
 	}
