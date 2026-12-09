@@ -438,7 +438,8 @@ func TestAdd(t *testing.T) {
 
 // TestBaseTimeoutsAreNotAccused deletes the only test of a function with a
 // mutant that loops forever, and checks only the mutants the base killed
-// outright are WEAKENED: a timeout under load is too weak a signal.
+// outright are WEAKENED, since a timeout under load is too weak a signal,
+// and that the timeout left out is a warning.
 func TestBaseTimeoutsAreNotAccused(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs the engine twice and waits out a timeout")
@@ -455,6 +456,7 @@ func TestBaseTimeoutsAreNotAccused(t *testing.T) {
 			t.Errorf("the mutant that times out on the base is reported %s", m.Status)
 		}
 	}
+	wantWarning(t, rep, "ratchet: 1 mutant timed out on the base, so whether the branch still kills it wasn't compared: loop/loop.go:Count:INCREMENT_DECREMENT#1")
 }
 
 // TestBaseKillTheBranchTimesOutIsReported changes a test so the mutant the

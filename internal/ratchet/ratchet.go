@@ -172,15 +172,36 @@ func (p *plan) compareBase(ctx context.Context, cfg engine.Config, cacheDir stri
 			p.warnings = append(p.warnings, fmt.Sprintf("ratchet: the base's %s in %s failed in the base copy, so it wasn't compared: its expectation may have changed, or it may need files the copy doesn't have (.git, gitignored files)", test, importPath))
 		}
 	}
+	var timedOut []string
 	for _, m := range base.Mutants {
 		// A timeout on a loaded machine is too weak a signal to accuse
 		// the branch of losing a kill.
-		if m.Status == mutation.Killed {
+		switch m.Status {
+		case mutation.Killed:
 			killed[m.StableID] = m
+		case mutation.TimedOut:
+			timedOut = append(timedOut, m.StableID)
 		}
+	}
+	if len(timedOut) > 0 {
+		slices.Sort(timedOut)
+		noun := "mutants"
+		pronoun := "them"
+		if len(timedOut) == 1 {
+			noun = "mutant"
+			pronoun = "it"
+		}
+		listed := strings.Join(timedOut[:min(len(timedOut), maxListed)], ", ")
+		if len(timedOut) > maxListed {
+			listed += fmt.Sprintf(" and %d more", len(timedOut)-maxListed)
+		}
+		p.warnings = append(p.warnings, fmt.Sprintf("ratchet: %d %s timed out on the base, so whether the branch still kills %s wasn't compared: %s", len(timedOut), noun, pronoun, listed))
 	}
 	return summary, killed, nil
 }
+
+// maxListed caps the stable IDs a warning names.
+const maxListed = 10
 
 // plan is what the ratchet compares.
 type plan struct {
