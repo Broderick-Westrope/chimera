@@ -94,12 +94,12 @@ func buildMTE(r *engine.Report) mteReport {
 		TestFiles:     map[string]mteTestFile{},
 		Framework:     mteFramework{Name: "Chimera"},
 	}
-	tests := map[string]map[string]bool{}
+	tests := map[string]map[string]struct{}{}
 	testID := func(pkg, name string) string {
 		if tests[pkg] == nil {
-			tests[pkg] = map[string]bool{}
+			tests[pkg] = map[string]struct{}{}
 		}
-		tests[pkg][name] = true
+		tests[pkg][name] = struct{}{}
 		return pkg + "." + name
 	}
 	for _, m := range sorted(r.Mutants, func(*mutation.Mutant) bool { return true }) {
