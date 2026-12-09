@@ -1,10 +1,12 @@
 package ratchet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/build"
 	"io"
 	"maps"
 	"os"
@@ -166,12 +168,17 @@ func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
 			continue
 		}
 		fp.restore = append(fp.restore, c)
-		dir := path.Dir(c.Path)
-		if _, ok := listed[dir]; !ok || !strings.HasSuffix(c.Path, ".go") {
-			continue
+		dir, input, err := fp.buildInput(c, listed, cfg.Tags)
+		if err != nil {
+			return nil, err
 		}
-		run[dir] = struct{}{}
-		fp.changed = append(fp.changed, modRel)
+		switch input {
+		case inputOfPackage:
+			run[dir] = struct{}{}
+			fp.changed = append(fp.changed, modRel)
+		case inputExcluded:
+			fp.notChecked = append(fp.notChecked, modRel)
+		}
 	}
 	for _, dir := range slices.Sorted(maps.Keys(run)) {
 		lp := listed[dir]
@@ -182,6 +189,7 @@ func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
 		})
 	}
 	slices.Sort(fp.changed)
+	slices.Sort(fp.notChecked)
 	if len(fp.changed) > 0 {
 		if err := fp.checkWorkspace(cfg.Dir); err != nil {
 			return nil, err
@@ -191,6 +199,83 @@ func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
 		}
 	}
 	return fp, nil
+}
+
+type input int
+
+const (
+	// inputNone is a file no listed package builds from, on any platform.
+	inputNone input = iota
+	inputOfPackage
+	// inputExcluded is a Go file of a listed package this platform
+	// doesn't compile.
+	inputExcluded
+)
+
+// buildExtensions are the files besides Go files that go list names and
+// the go command builds from, for files the branch deleted.
+var buildExtensions = []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".f", ".F", ".for", ".f90", ".s", ".S", ".sx", ".swig", ".swigcxx", ".syso"}
+
+// buildInput is the directory of the listed package a changed non-test
+// file goes into the build of, and whether it does on this platform. A Go
+// file counts when either its branch or its merge base version matches the
+// platform and tags.
+func (fp *failPlan) buildInput(c diff.Change, listed map[string]*listedPkg, tags string) (string, input, error) {
+	dir := path.Dir(c.Path)
+	if strings.HasSuffix(c.Path, ".go") {
+		if _, ok := listed[dir]; !ok {
+			return "", inputNone, nil
+		}
+		ctxt := build.Default
+		ctxt.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' })
+		abs := filepath.Join(fp.branch.Root, filepath.FromSlash(c.Path))
+		if _, err := os.Stat(abs); err == nil {
+			match, err := ctxt.MatchFile(filepath.Dir(abs), filepath.Base(abs))
+			if err != nil {
+				return "", inputNone, fmt.Errorf("read the build constraints of %s: %w", c.Path, err)
+			}
+			if match {
+				return dir, inputOfPackage, nil
+			}
+		}
+		if !c.Added {
+			f, err := fp.branch.BaseFile(c.Path)
+			if err != nil {
+				return "", inputNone, err
+			}
+			ctxt.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(f.Data)), nil }
+			match, err := ctxt.MatchFile(filepath.Dir(abs), filepath.Base(abs))
+			if err != nil {
+				return "", inputNone, fmt.Errorf("read the merge base's build constraints of %s: %w", c.Path, err)
+			}
+			if match {
+				return dir, inputOfPackage, nil
+			}
+		}
+		return "", inputExcluded, nil
+	}
+	for _, d := range slices.Sorted(maps.Keys(listed)) {
+		lp := listed[d]
+		rel, ok := strings.CutPrefix(c.Path, d+"/")
+		if d == "." {
+			rel = c.Path
+			ok = true
+		}
+		if !ok {
+			continue
+		}
+		for _, files := range [][]string{lp.EmbedFiles, lp.CFiles, lp.CXXFiles, lp.HFiles, lp.MFiles, lp.FFiles, lp.SFiles, lp.SwigFiles, lp.SwigCXXFiles, lp.SysoFiles} {
+			if slices.Contains(files, rel) {
+				return d, inputOfPackage, nil
+			}
+		}
+	}
+	if _, ok := listed[dir]; ok && slices.Contains(buildExtensions, path.Ext(c.Path)) {
+		if _, err := os.Lstat(filepath.Join(fp.branch.Root, filepath.FromSlash(c.Path))); errors.Is(err, os.ErrNotExist) {
+			return dir, inputOfPackage, nil
+		}
+	}
+	return "", inputNone, nil
 }
 
 // inModule is rel, a path relative to the toplevel, relative to the module
@@ -255,7 +340,12 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
 		tests, err := gotest.ListTests(ctx, pk.bin, dir)
 		if err != nil {
-			return err
+			// TestMain runs before the binary lists its tests, and may
+			// fail on the old code.
+			tests, err = declared(dir, cfg.Tags)
+			if err != nil {
+				return err
+			}
 		}
 		pk.failed, pk.result.TimedOut = fp.runTests(ctx, pk.bin, dir, tests, budget(pk))
 	}
@@ -287,17 +377,62 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 // milliseconds isn't cut off by a slow start.
 var runAllowance = 30 * time.Second
 
-// buildOld builds a package's tests on the old code.
+// buildOld builds a package's tests on the old code, leaving out the test
+// files the build names, since they need the branch's code, until the rest
+// build. A package none of whose test files build without the branch's code
+// is tested by compilation.
 func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags string) error {
 	dir := filepath.Join(root, filepath.FromSlash(pk.dir))
-	out, err := fp.buildTests(ctx, dir, pk.bin, tags)
-	if err != nil {
-		return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed:\n%s", pk.importPath, out)
+	for round := range maxRestoreRounds + 1 {
+		out, err := fp.buildTests(ctx, dir, pk.bin, tags)
+		if err == nil {
+			if _, err := os.Stat(pk.bin); err != nil {
+				pk.bin = ""
+				pk.result.TestedByCompilation = len(pk.dropped) > 0
+			}
+			if !pk.result.TestedByCompilation {
+				pk.result.CompileErrors = ""
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if round == 0 {
+			pk.result.CompileErrors = string(out)
+		}
+		// Every changed package has its old code, which compiled at the
+		// merge base, so only test files can fail against it; anything
+		// else means the copy itself is broken.
+		matches := compileError.FindAllStringSubmatch(string(out), -1)
+		if len(matches) == 0 {
+			return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
+		}
+		var named []string
+		for _, m := range matches {
+			rel, err := filepath.Rel(root, filepath.Join(dir, m[1]))
+			rel = filepath.ToSlash(rel)
+			if err != nil || path.Dir(rel) != pk.dir || !strings.HasSuffix(rel, "_test.go") {
+				return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed in %s, which isn't one of its test files, so the copy is broken:\n%s", pk.importPath, m[1], out)
+			}
+			if !slices.Contains(named, rel) && !slices.Contains(pk.dropped, rel) {
+				named = append(named, rel)
+			}
+		}
+		if len(named) == 0 || round == maxRestoreRounds {
+			break
+		}
+		for _, rel := range named {
+			if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+				return fmt.Errorf("leave %s out of the copy: %w", rel, err)
+			}
+			pk.dropped = append(pk.dropped, rel)
+			modRel, _ := fp.inModule(rel)
+			pk.result.FilesLeftOut = append(pk.result.FilesLeftOut, modRel)
+		}
 	}
-	if _, err := os.Stat(pk.bin); err != nil {
-		pk.bin = ""
-		pk.result.NoTests = true
-	}
+	pk.bin = ""
+	pk.result.TestedByCompilation = true
 	return nil
 }
 
@@ -323,7 +458,7 @@ func (fp *failPlan) buildTests(ctx context.Context, dir, bin, tags string) ([]by
 
 var (
 	topFail      = regexp.MustCompile(`(?m)^--- FAIL: (\S+) \(`)
-	runningTests = regexp.MustCompile(`(?m)^\t([^\s/]+)\S* \(`)
+	runningTests = regexp.MustCompile(`(?m)^\t+([^\s/]+)\S* \(`)
 )
 
 // runTests runs the named tests with the binary and returns those that
@@ -366,4 +501,35 @@ func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []strin
 		remaining = slices.DeleteFunc(remaining, func(t string) bool { return slices.Contains(named, t) })
 	}
 	return failed, timedOut
+}
+
+// declared are the tests and fuzz targets the test files in dir declare,
+// for a binary that can't list its own.
+func declared(dir, tags string) ([]string, error) {
+	ctxt := build.Default
+	ctxt.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' })
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", dir, err)
+	}
+	var tests []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		match, err := ctxt.MatchFile(dir, e.Name())
+		if err != nil {
+			return nil, fmt.Errorf("read the build constraints of %s: %w", e.Name(), err)
+		}
+		if !match {
+			continue
+		}
+		names, err := declaredTests(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		tests = append(tests, names...)
+	}
+	slices.Sort(tests)
+	return tests, nil
 }

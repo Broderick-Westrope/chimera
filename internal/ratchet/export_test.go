@@ -2,6 +2,7 @@ package ratchet
 
 import (
 	"context"
+	"time"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
 )
@@ -39,4 +40,12 @@ func CheckTests(cfg engine.Config, cacheDir string, listed map[string][]string) 
 		return err
 	}
 	return p.checkTests(root, cfg.Tags, &engine.Report{Tests: listed})
+}
+
+// SetRunAllowance changes what every fail-to-pass run's timeout adds to the
+// traced durations, and returns a func that puts it back.
+func SetRunAllowance(d time.Duration) func() {
+	old := runAllowance
+	runAllowance = d
+	return func() { runAllowance = old }
 }

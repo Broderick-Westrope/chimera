@@ -4,7 +4,9 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
 	"github.com/Broderick-Westrope/chimera/internal/ratchet"
@@ -83,6 +85,186 @@ func TestFixWithoutATestFails(t *testing.T) {
 	}
 }
 
+func TestRegressionTestInAnotherPackagePasses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "integration/clamp_test.go", "package integration_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/f2p/clamp\"\n)\n\nfunc TestClampsLarge(t *testing.T) {\n\tif got := clamp.Clamp(20); got != 10 {\n\t\tt.Errorf(\"Clamp(20) = %d, want 10\", got)\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	if f.Untested {
+		t.Fatalf("fail-to-pass = %+v, want a tested change", f)
+	}
+	if got := regressionTests(f, "example.com/f2p/integration"); !slices.Equal(got, []string{"TestClampsLarge"}) {
+		t.Errorf("integration's regression tests = %v, want [TestClampsLarge]", got)
+	}
+	if got := regressionTests(f, "example.com/f2p/clamp"); len(got) > 0 {
+		t.Errorf("clamp's regression tests = %v, want none", got)
+	}
+}
+
+func TestExportTestNeedingNewCodeIsLeftOut(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "func Clamp", "const limit = 10\n\nfunc Clamp")
+	replace(t, repo, "clamp/clamp.go", "if x > 10 {\n\t\treturn 11", "if x > limit {\n\t\treturn limit")
+	write(t, repo, "clamp/export_test.go", "package clamp\n\nvar Limit = limit\n")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	p := pkgResult(t, f, "example.com/f2p/clamp")
+	if !slices.Equal(p.FilesLeftOut, []string{"clamp/export_test.go"}) || p.TestedByCompilation {
+		t.Errorf("clamp = %+v, want export_test.go left out and the rest run", p)
+	}
+	if !slices.Equal(p.RegressionTests, []string{"TestLarge"}) || f.Untested {
+		t.Errorf("regression tests = %v (untested %v), want [TestLarge]", p.RegressionTests, f.Untested)
+	}
+}
+
+func TestNewFunctionTestedOnlyThroughItIsTestedByCompilation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a module copy")
+	}
+	repo := newModule(t, map[string]string{"double/double.go": "package double\n\n// Half halves x.\nfunc Half(x int) int { return x / 2 }\n"})
+	replace(t, repo, "double/double.go", "func Half", "// Double doubles x.\nfunc Double(x int) int { return x * 2 }\n\n// Half halves x.\nfunc Half")
+	replace(t, repo, "double/double.go", "// Half halves x.\n// Double", "// Double")
+	write(t, repo, "double/double_test.go", "package double\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(2) != 4 {\n\t\tt.Error(\"Double(2) != 4\")\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	p := pkgResult(t, f, "example.com/f2p/double")
+	if !p.TestedByCompilation || !strings.Contains(p.CompileErrors, "undefined: Double") || f.Untested {
+		t.Errorf("double = %+v (untested %v), want tested by compilation with its error", p, f.Untested)
+	}
+}
+
+func TestTestNeedingGitFailsForOtherReasons(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	write(t, repo, "clamp/git_test.go", "package clamp\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestRepo(t *testing.T) {\n\tif _, err := os.Stat(\"../.git\"); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n")
+	commit(t, repo)
+	p := pkgResult(t, failToPass(t, repo).FailToPass, "example.com/f2p/clamp")
+	if !slices.Equal(p.RegressionTests, []string{"TestLarge"}) || !slices.Equal(p.FailingForOtherReasons, []string{"TestRepo"}) {
+		t.Errorf("clamp = %+v, want TestLarge a regression test and TestRepo failing for other reasons", p)
+	}
+}
+
+func TestOldDeadlockTimesOutAndCounts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for a deadlock to time out")
+	}
+	defer ratchet.SetRunAllowance(2 * time.Second)()
+	counter := "package counter\n\nimport \"sync\"\n\n// Counter counts.\ntype Counter struct {\n\tmu sync.Mutex\n\tn  int\n}\n\n// Inc adds one.\nfunc (c *Counter) Inc() {\n\tc.mu.Lock()\n\tc.n++\n}\n"
+	repo := newModule(t, map[string]string{"counter/counter.go": counter})
+	replace(t, repo, "counter/counter.go", "c.mu.Lock()\n", "c.mu.Lock()\n\tdefer c.mu.Unlock()\n")
+	write(t, repo, "counter/counter_test.go", "package counter\n\nimport \"testing\"\n\nfunc TestIncTwice(t *testing.T) {\n\tvar c Counter\n\tc.Inc()\n\tc.Inc()\n\tif c.n != 2 {\n\t\tt.Errorf(\"n = %d, want 2\", c.n)\n\t}\n}\n\nfunc TestZero(t *testing.T) {\n\tvar c Counter\n\tif c.n != 0 {\n\t\tt.Error(\"n != 0\")\n\t}\n}\n")
+	commit(t, repo)
+	cfg := engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}
+	rep, err := engine.Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 30*time.Second {
+		t.Errorf("the check took %s, want the deadlock cut off after a 2s budget", took)
+	}
+	p := pkgResult(t, rep.FailToPass, "example.com/f2p/counter")
+	if !slices.Equal(p.TimedOut, []string{"TestIncTwice"}) || !slices.Equal(p.RegressionTests, []string{"TestIncTwice"}) {
+		t.Errorf("counter = %+v, want TestIncTwice timed out on the old code and a regression test", p)
+	}
+}
+
+func TestFailingTestMainOnOldCodeCounts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	setup := "package setup\n\nimport \"errors\"\n\n// Ready reports why setup can't run.\nfunc Ready() error { return errors.New(\"not ready\") }\n"
+	repo := newModule(t, map[string]string{"setup/setup.go": setup})
+	replace(t, repo, "setup/setup.go", "return errors.New(\"not ready\")", "return nil")
+	replace(t, repo, "setup/setup.go", "import \"errors\"\n\n", "")
+	write(t, repo, "setup/main_test.go", "package setup\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) {\n\tif err := Ready(); err != nil {\n\t\tfmt.Println(err)\n\t\tos.Exit(1)\n\t}\n\tos.Exit(m.Run())\n}\n\nfunc TestA(t *testing.T) {}\n\nfunc TestB(t *testing.T) {}\n")
+	commit(t, repo)
+	p := pkgResult(t, failToPass(t, repo).FailToPass, "example.com/f2p/setup")
+	if !slices.Equal(p.RegressionTests, []string{"TestA", "TestB"}) {
+		t.Errorf("setup = %+v, want every test a regression test", p)
+	}
+}
+
+func TestChangedPackageWithNoTestsIsListed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest, "notests/notests.go": "package notests\n\n// N is a number.\nconst N = 1\n"})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	replace(t, repo, "notests/notests.go", "N = 1", "N = 2")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	if p := pkgResult(t, f, "example.com/f2p/notests"); !p.NoTests {
+		t.Errorf("notests = %+v, want it listed with no tests", p)
+	}
+	if f.Untested {
+		t.Error("the change is untested, but clamp has a regression test")
+	}
+}
+
+func TestChangedEmbeddedAssetIsChecked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	greet := "package greet\n\nimport (\n\t_ \"embed\"\n\t\"strings\"\n)\n\n//go:embed greeting.txt\nvar greeting string\n\n// Greet greets.\nfunc Greet() string { return strings.TrimSpace(greeting) }\n"
+	repo := newModule(t, map[string]string{"greet/greet.go": greet, "greet/greeting.txt": "helo\n"})
+	write(t, repo, "greet/greeting.txt", "hello\n")
+	write(t, repo, "greet/greet_test.go", "package greet\n\nimport \"testing\"\n\nfunc TestGreet(t *testing.T) {\n\tif got := Greet(); got != \"hello\" {\n\t\tt.Errorf(\"Greet() = %q\", got)\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	if !slices.Equal(f.Changed, []string{"greet/greeting.txt"}) {
+		t.Errorf("changed = %v, want [greet/greeting.txt]", f.Changed)
+	}
+	if got := regressionTests(f, "example.com/f2p/greet"); !slices.Equal(got, []string{"TestGreet"}) {
+		t.Errorf("regression tests = %v, want [TestGreet]", got)
+	}
+}
+
+func TestChangeOnlyInAnExcludedFileIsNotChecked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest, "clamp/clamp_plan9.go": "package clamp\n\nconst sep = \"/\"\n"})
+	replace(t, repo, "clamp/clamp_plan9.go", "\"/\"", "\"\\\\\"")
+	commit(t, repo)
+	rep := failToPass(t, repo)
+	f := rep.FailToPass
+	if !slices.Equal(f.NotChecked, []string{"clamp/clamp_plan9.go"}) || len(f.Changed) > 0 || f.Untested {
+		t.Errorf("fail-to-pass = %+v, want only clamp_plan9.go, not checked", f)
+	}
+	if rep.Failed() {
+		t.Error("the run failed")
+	}
+}
+
+func TestRefactorFails(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "if x > 10 {\n\t\treturn 11\n\t}\n\treturn x", "return min(x, 11)")
+	commit(t, repo)
+	if f := failToPass(t, repo).FailToPass; !f.Untested {
+		t.Errorf("fail-to-pass = %+v, want a refactor reported untested", f)
+	}
+}
+
 // newModule writes a go.mod for example.com/f2p and files into a git
 // repository whose main branch is the base, and checks out a feature branch.
 func newModule(t *testing.T, files map[string]string) string {
@@ -110,6 +292,17 @@ func failToPass(t *testing.T, repo string, patterns ...string) *engine.Report {
 		t.Fatal(err)
 	}
 	return rep
+}
+
+func pkgResult(t *testing.T, f *engine.FailToPass, importPath string) engine.FailToPassPackage {
+	t.Helper()
+	for _, p := range f.Packages {
+		if p.ImportPath == importPath {
+			return p
+		}
+	}
+	t.Fatalf("no package %s in %+v", importPath, f)
+	return engine.FailToPassPackage{}
 }
 
 func regressionTests(f *engine.FailToPass, importPath string) []string {
