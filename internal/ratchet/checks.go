@@ -1,0 +1,163 @@
+package ratchet
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/build"
+	"go/parser"
+	"go/token"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/Broderick-Westrope/chimera/internal/engine"
+)
+
+// checkWorkspace refuses a workspace file the copy wouldn't take along:
+// one outside the toplevel, or one named by GOWORK, which would make the
+// copy's go commands load the working tree's packages.
+func (p *plan) checkWorkspace(dir string) error {
+	out, err := goCmd(dir, "env", "GOWORK")
+	if err != nil {
+		return err
+	}
+	work := strings.TrimSpace(string(out))
+	if work == "" || work == "off" {
+		return nil
+	}
+	if env := os.Getenv("GOWORK"); env != "" && env != "off" {
+		return fmt.Errorf("ratchet: GOWORK names %s, which the base copy's go commands would read instead of its own; unset it or set GOWORK=off", work)
+	}
+	rel, err := filepath.Rel(p.branch.Root, resolve(work))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("ratchet: the workspace file %s is outside the git toplevel %s, so the base copy can't take it along; set GOWORK=off", work, p.branch.Root)
+	}
+	p.workspace = []string{filepath.ToSlash(rel), filepath.ToSlash(rel) + ".sum"}
+	return nil
+}
+
+// checkCopy makes sure the copy is what the ratchet meant to build: every
+// restored path as the merge base has it, unless the restore loop gave it
+// back, and every package's non-test code as the working tree has it. A
+// copy that silently differs would report nothing WEAKENED and pass.
+func (p *plan) checkCopy(root string) error {
+	for _, c := range p.restore {
+		if p.returned[c.Path] {
+			continue
+		}
+		got, exists, err := readEntry(filepath.Join(root, filepath.FromSlash(c.Path)))
+		if err != nil {
+			return err
+		}
+		if c.Added {
+			if exists {
+				return fmt.Errorf("ratchet: the base copy has %s, which the merge base doesn't", c.Path)
+			}
+			continue
+		}
+		want, err := p.branch.BaseFile(c.Path)
+		if err != nil {
+			return err
+		}
+		if !exists || !bytes.Equal(got, want.Data) {
+			return fmt.Errorf("ratchet: the base copy's %s differs from the merge base's", c.Path)
+		}
+	}
+	for _, pk := range p.pkgs {
+		names := map[string]bool{}
+		for _, dir := range []string{root, p.branch.Root} {
+			entries, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(pk.dir)))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("list %s: %w", pk.dir, err)
+			}
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
+					names[e.Name()] = true
+				}
+			}
+		}
+		for name := range names {
+			rel := path.Join(pk.dir, name)
+			got, inCopy, err := readEntry(filepath.Join(root, filepath.FromSlash(rel)))
+			if err != nil {
+				return err
+			}
+			want, inTree, err := readEntry(filepath.Join(p.branch.Root, filepath.FromSlash(rel)))
+			if err != nil {
+				return err
+			}
+			if inCopy != inTree || !bytes.Equal(got, want) {
+				return fmt.Errorf("ratchet: the base copy's %s differs from the working tree's", rel)
+			}
+		}
+	}
+	return nil
+}
+
+// checkTests makes sure the base run listed every test the compared base
+// test files declare, less those it left out for failing.
+func (p *plan) checkTests(root, tags string, base *engine.Report) error {
+	ctxt := build.Default
+	ctxt.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' })
+	for _, pk := range p.pkgs {
+		listed, ok := base.Tests[pk.importPath]
+		if !ok {
+			continue
+		}
+		for _, c := range p.restore {
+			if c.Added || p.returned[c.Path] || path.Dir(c.Path) != pk.dir || !strings.HasSuffix(c.Path, "_test.go") {
+				continue
+			}
+			dir := filepath.Join(root, filepath.FromSlash(pk.dir))
+			match, err := ctxt.MatchFile(dir, path.Base(c.Path))
+			if err != nil {
+				return fmt.Errorf("read the build constraints of %s: %w", c.Path, err)
+			}
+			if !match {
+				continue
+			}
+			declared, err := declaredTests(filepath.Join(root, filepath.FromSlash(c.Path)))
+			if err != nil {
+				return err
+			}
+			for _, test := range declared {
+				if !slices.Contains(listed, test) && !slices.Contains(base.LeftOut[pk.importPath], test) {
+					return fmt.Errorf("ratchet: the base's %s declares %s, but the base run's test binary doesn't list it", c.Path, test)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// declaredTests are the tests and fuzz targets a test file declares.
+// Examples are left out, since only those with output comments run.
+func declaredTests(file string) ([]string, error) {
+	f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", file, err)
+	}
+	var names []string
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Name.Name == "TestMain" {
+			continue
+		}
+		for _, prefix := range []string{"Test", "Fuzz"} {
+			rest, ok := strings.CutPrefix(fn.Name.Name, prefix)
+			if !ok {
+				continue
+			}
+			if r, _ := utf8.DecodeRuneInString(rest); rest == "" || !unicode.IsLower(r) {
+				names = append(names, fn.Name.Name)
+			}
+		}
+	}
+	return names, nil
+}
