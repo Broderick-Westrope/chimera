@@ -2,7 +2,7 @@
 
 Chimera is a mutation tester for Go that compiles every mutant of a package into one test binary and switches them on one at a time at run time. A mutant costs a test run, not a compile, a link and a test run, and each mutant runs only the tests that actually reach it, fastest and most-killing first.
 
-On Anvil's `internal/agent` package (760 tests, a 5,400-line branch, 413 runnable mutants) a full run takes about five minutes on a laptop. gremlins v0.6.0 took eleven CI jobs of 5-22 minutes each for the same diff.
+On Anvil's `internal/agent` package (760 tests, a 5,400-line branch, 413 runnable mutants) a run takes 4-5 minutes on an M-series laptop, and the rewritten suite runs at 1.03x the original's time. gremlins v0.6.0 needed eleven CI jobs of 5-22 minutes each for the same diff, and reported no survivors where Chimera found two that survive the full suite under a plain rebuild.
 
 ## Usage
 
