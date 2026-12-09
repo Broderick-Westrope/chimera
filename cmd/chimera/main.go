@@ -65,12 +65,7 @@ func run(args []string) int {
 	defer stop()
 	var rep *engine.Report
 	if opts.ratchet {
-		cacheDir, cacheErr := os.UserCacheDir()
-		if cacheErr != nil {
-			fmt.Fprintf(os.Stderr, "chimera: find the user cache directory: %v\n", cacheErr)
-			return 2
-		}
-		rep, err = ratchet.Run(ctx, cfg, cacheDir)
+		rep, err = ratchet.Run(ctx, cfg, copyRoot())
 	} else {
 		rep, err = engine.Run(ctx, cfg)
 	}
@@ -248,6 +243,16 @@ func quoteArg(s string) (string, error) {
 		return `"` + s + `"`, nil
 	}
 	return "", fmt.Errorf("the go command can't quote %s, which holds both kinds of quote", s)
+}
+
+// copyRoot is where the ratchet keeps its base copies: the user cache
+// directory, or the temporary directory when there's none.
+func copyRoot() string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return os.TempDir()
+	}
+	return dir
 }
 
 func splitList(s string) []string {
