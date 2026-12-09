@@ -104,6 +104,18 @@ func TestMTE(t *testing.T) {
 		}
 	}
 
+	for _, m := range rep.Mutants {
+		if m.StableID == over.ID {
+			m.Status = mutation.Weakened
+			m.KilledOnBaseBy = "TestOverBase"
+		}
+	}
+	for _, m := range readMTE(t, rep).Files["gaps/gaps.go"].Mutants {
+		if m.ID == over.ID && (m.Status != "Survived" || !strings.Contains(m.StatusReason, "killed on the base by TestOverBase")) {
+			t.Errorf("weakened mutant: status %q, reason %q", m.Status, m.StatusReason)
+		}
+	}
+
 	path := filepath.Join(t.TempDir(), "report.html")
 	if err := report.HTML(path, rep); err != nil {
 		t.Fatal(err)
