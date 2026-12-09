@@ -5,15 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/Broderick-Westrope/chimera/internal/diff"
+	"github.com/Broderick-Westrope/chimera/internal/gotest"
 )
 
 // copyBase syncs a copy of the toplevel and gives the restored paths their
@@ -74,8 +74,6 @@ func (p *plan) restoreBase(root string) error {
 // back, each time followed by another build.
 const maxRestoreRounds = 5
 
-var compileError = regexp.MustCompile(`(?m)^(\S[^:\n]*\.go):\d+:\d+: `)
-
 // compileBase builds each package's tests in the copy, and gives restored
 // files the build names their branch versions back until it compiles. It
 // returns the package directories that compile; summary lists the rest.
@@ -89,36 +87,27 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]s
 	for _, pk := range p.pkgs {
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
 		for round := range maxRestoreRounds + 1 {
-			// -e reports every error rather than the first ten, so one
-			// round finds every file that doesn't compile.
-			args := []string{"test", "-c", "-o", os.DevNull, "-vet=off", "-gcflags=-e"}
-			if tags != "" {
-				args = append(args, "-tags", tags)
+			out, err := gotest.CompileTests(ctx, dir, os.DevNull, tags, p.goEnv)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(), p.goEnv...)
-			out, err := cmd.CombinedOutput()
 			if err == nil {
 				compiled[pk.dir] = struct{}{}
 				break
 			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
 			// The branch's non-test code compiles in the working tree, so
 			// only test files can fail against it; anything else means the
 			// copy itself is broken, which would compare nothing.
-			matches := compileError.FindAllStringSubmatch(string(out), -1)
-			if len(matches) == 0 {
+			errs := gotest.CompileErrors(out)
+			if len(errs) == 0 {
 				return nil, fmt.Errorf("ratchet: building the base's tests of %s failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
 			}
 			var named []string
-			for _, m := range matches {
-				rel, err := filepath.Rel(root, filepath.Join(dir, m[1]))
+			for _, file := range slices.Sorted(maps.Keys(errs)) {
+				rel, err := filepath.Rel(root, filepath.Join(dir, file))
 				rel = filepath.ToSlash(rel)
 				if err != nil || rel == ".." || strings.HasPrefix(rel, "../") || !strings.HasSuffix(rel, "_test.go") {
-					return nil, fmt.Errorf("ratchet: building the base's tests of %s failed in %s, which the ratchet doesn't change, so the copy is broken:\n%s", pk.importPath, m[1], out)
+					return nil, fmt.Errorf("ratchet: building the base's tests of %s failed in %s, which the ratchet doesn't change, so the copy is broken:\n%s", pk.importPath, file, out)
 				}
 				_, isRestored := restored[rel]
 				if isRestored && !p.givenBack(rel) && !slices.Contains(named, rel) {

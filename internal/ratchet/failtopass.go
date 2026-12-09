@@ -13,7 +13,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -529,7 +528,7 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 		return func(tests []string) time.Duration {
 			coefficient := cfg.TimeoutCoefficient
 			if coefficient <= 0 {
-				coefficient = 5
+				coefficient = engine.DefaultTimeoutCoefficient
 			}
 			var sum time.Duration
 			unknown := false
@@ -691,9 +690,7 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 		// merge base, so only test files can fail against it; anything
 		// else means the copy itself is broken.
 		errs := map[string][]string{}
-		for _, m := range compileErrorLine.FindAllStringSubmatch(string(out), -1) {
-			errs[m[1]] = append(errs[m[1]], m[2])
-		}
+		maps.Copy(errs, gotest.CompileErrors(out))
 		// A package the branch added has only its tests left in the old
 		// state, and the go command names the package, not the test file
 		// importing it.
@@ -831,8 +828,6 @@ func (fp *failPlan) newTests(pk *failPkg, files []string) ([]string, error) {
 	return out, nil
 }
 
-var compileErrorLine = regexp.MustCompile(`(?m)^(\S[^:\n]*\.go):\d+:\d+: (.*)$`)
-
 var identifier = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 
 // usesOnly reports whether every error message names one of decls, so the
@@ -880,21 +875,7 @@ func topLevelNames(file string, names map[string]struct{}) error {
 // buildTests builds the tests of the package in dir to bin, and returns
 // the go command's output.
 func (fp *failPlan) buildTests(ctx context.Context, dir, bin, tags string) ([]byte, error) {
-	_ = os.Remove(bin)
-	// -e reports every error rather than the first ten, so one round finds
-	// every test file that needs the branch's code.
-	args := []string{"test", "-c", "-o", bin, "-vet=off", "-gcflags=-e"}
-	if tags != "" {
-		args = append(args, "-tags", tags)
-	}
-	cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), fp.goEnv...)
-	out, err := cmd.CombinedOutput()
-	if err != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return out, err
+	return gotest.CompileTests(ctx, dir, bin, tags, fp.goEnv)
 }
 
 var (

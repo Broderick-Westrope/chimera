@@ -81,6 +81,42 @@ func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string, env []str
 	return true, nil
 }
 
+// CompileTests builds the tests of the package in dir to out, which may be
+// os.DevNull, in its own process group, and returns the go command's
+// output. It reports every compile error rather than the first ten, so one
+// build names every file that doesn't compile. It returns the context's
+// error when the context ended.
+func CompileTests(ctx context.Context, dir, out, tags string, env []string) ([]byte, error) {
+	if out != os.DevNull {
+		_ = os.Remove(out)
+	}
+	args := []string{"test", "-c", "-o", out, "-vet=off", "-gcflags=-e"}
+	if tags != "" {
+		args = append(args, "-tags", tags)
+	}
+	cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
+	cmd.Dir = dir
+	cmd.Env = cleanEnv(dir, env)
+	inGroup(cmd)
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return output, ctx.Err()
+	}
+	return output, err
+}
+
+var compileError = regexp.MustCompile(`(?m)^(\S[^:\n]*\.go):\d+:\d+: (.*)$`)
+
+// CompileErrors maps each Go file a failed build's output names an error
+// in, as the go command wrote its path, to the messages of its errors.
+func CompileErrors(output []byte) map[string][]string {
+	errs := map[string][]string{}
+	for _, m := range compileError.FindAllSubmatch(output, -1) {
+		errs[string(m[1])] = append(errs[string(m[1])], string(m[2]))
+	}
+	return errs
+}
+
 // ListTests returns the tests, examples and fuzz targets a test binary
 // runs, without benchmarks.
 func ListTests(ctx context.Context, bin, dir string) ([]string, error) {

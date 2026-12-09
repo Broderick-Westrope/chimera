@@ -277,13 +277,17 @@ type engine struct {
 	statsMu sync.Mutex
 }
 
+// DefaultTimeoutCoefficient is how many times its tests' traced duration a
+// run may take when Config.TimeoutCoefficient is unset.
+const DefaultTimeoutCoefficient = 5
+
 // Run performs a mutation test.
 func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if cfg.Workers <= 0 {
 		cfg.Workers = runtime.NumCPU()
 	}
 	if cfg.TimeoutCoefficient <= 0 {
-		cfg.TimeoutCoefficient = 5
+		cfg.TimeoutCoefficient = DefaultTimeoutCoefficient
 	}
 	if len(cfg.Patterns) == 0 {
 		cfg.Patterns = []string{"./..."}

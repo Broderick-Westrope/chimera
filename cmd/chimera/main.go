@@ -157,7 +157,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.BoolVar(&o.failToPass, "fail-to-pass", false, "with --diff, also fail unless some test fails on the merge base's non-test code and passes on the branch's")
 	fs.StringVar(&o.mutant, "mutant", "", "re-judge only the mutant with this stable `id` (or a unique prefix)")
 	fs.IntVar(&o.workers, "workers", 0, "test processes to run at once (default: number of CPUs)")
-	fs.Float64Var(&o.coefficient, "timeout-coefficient", 5, "a stage times out after this many times its tests' traced duration, plus 2s")
+	fs.Float64Var(&o.coefficient, "timeout-coefficient", engine.DefaultTimeoutCoefficient, "a stage times out after this many times its tests' traced duration, plus 2s")
 	fs.StringVar(&o.tags, "tags", "", "build `tags` to pass to the go command")
 	fs.StringVar(&o.operators, "operators", "", "comma-separated operators to enable (default: gremlins' eleven)")
 	fs.BoolVar(&o.extended, "extended", false, "also enable the Go operators: "+operatorList(mutation.GoOperators()))
