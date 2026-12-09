@@ -140,6 +140,35 @@ func TestFailingBaseTestIsDropped(t *testing.T) {
 	}
 }
 
+// TestUncompilableBaseTestFileIsNotCompared renames a function and its
+// test, so the base's test file no longer compiles against the branch, and
+// weakens another test file in the same package.
+func TestUncompilableBaseTestFileIsNotCompared(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	repo := newRepo(t)
+	replace(t, repo, "api/api.go", "func Old(", "func New(")
+	replace(t, repo, "api/old_test.go", "Old(5)", "New(5)")
+	replace(t, repo, "api/keep_test.go", "if got := Keep(2); got != 6 {\n\t\tt.Errorf(\"Keep(2) = %d, want 6\", got)\n\t}", "_ = Keep(2)")
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	if want := []string{"api/old_test.go"}; !slices.Equal(rep.Ratchet.FilesNotCompared, want) {
+		t.Errorf("files not compared = %v, want %v", rep.Ratchet.FilesNotCompared, want)
+	}
+	if want := []string{"example.com/ratchet/api"}; !slices.Equal(rep.Ratchet.Packages, want) {
+		t.Errorf("packages compared = %v, want %v", rep.Ratchet.Packages, want)
+	}
+	if m := mutant(t, rep, "api/api.go:Keep:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
+		t.Errorf("Keep's mutant is %s, want WEAKENED", m.Status)
+	}
+	var text strings.Builder
+	report.Text(&text, rep)
+	if want := "Base test files that don't compile against the branch, so weren't compared:\n  api/old_test.go\n"; !strings.Contains(text.String(), want) {
+		t.Errorf("the report doesn't list the file:\n%s", text.String())
+	}
+}
+
 func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	repo := newRepo(t)
 	replace(t, repo, "add/add.go", "func Add(a, b int) int { return a + b }\n", "func Add(a, b int) int { return a + b }\n\n// Twice returns x doubled.\nfunc Twice(x int) int { return x * 2 }\n")

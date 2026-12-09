@@ -101,9 +101,16 @@ type Report struct {
 type Ratchet struct {
 	// Packages are the import paths whose base tests were compared.
 	Packages []string
+	// PackagesNotCompared are packages whose base tests don't compile
+	// against the branch's code even without the files the build named.
+	PackagesNotCompared []string
 	// TestsDropped are base tests that fail against the branch's code, as
 	// "<import path> <test>".
 	TestsDropped []string
+	// FilesNotCompared are base test files, relative to the module, that
+	// don't compile against the branch's code, so the branch's versions
+	// ran in their place.
+	FilesNotCompared []string
 	// BaseTime is how long copying the module and running the base's
 	// tests took.
 	BaseTime time.Duration

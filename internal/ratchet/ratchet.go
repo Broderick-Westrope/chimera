@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -46,25 +47,44 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	}
 	summary := &engine.Ratchet{}
 	killed := map[string]*mutation.Mutant{}
+	var root string
 	if len(plan.pkgs) > 0 {
-		root, err := plan.copyBase(cacheDir)
+		root, err = plan.copyBase(cacheDir)
 		if err != nil {
 			return nil, err
 		}
+		compiled, err := plan.compileBase(ctx, root, cfg.Tags)
+		if err != nil {
+			return nil, err
+		}
+		for _, rel := range slices.Sorted(maps.Keys(plan.returned)) {
+			moduleRel, err := filepath.Rel(plan.moduleDir, filepath.Join(plan.branch.Root, filepath.FromSlash(rel)))
+			if err != nil {
+				return nil, err
+			}
+			summary.FilesNotCompared = append(summary.FilesNotCompared, filepath.ToSlash(moduleRel))
+			fmt.Fprintf(log, "chimera: warning: ratchet: the base's %s doesn't compile against the branch's code, so its tests weren't compared\n", rel)
+		}
+		for _, p := range plan.pkgs {
+			if compiled[p.dir] {
+				summary.Packages = append(summary.Packages, p.importPath)
+			} else {
+				summary.PackagesNotCompared = append(summary.PackagesNotCompared, p.importPath)
+				fmt.Fprintf(log, "chimera: warning: ratchet: the base's tests of %s don't compile against the branch's code, so none were compared\n", p.importPath)
+			}
+		}
+	}
+	if len(summary.Packages) > 0 {
 		baseCfg := cfg
 		baseCfg.Dir = filepath.Join(root, plan.moduleRel)
 		baseCfg.Diff = ""
 		baseCfg.Include = nil
-		baseCfg.Patterns = nil
-		for _, p := range plan.pkgs {
-			baseCfg.Patterns = append(baseCfg.Patterns, p.importPath)
-			summary.Packages = append(summary.Packages, p.importPath)
-		}
+		baseCfg.Patterns = summary.Packages
 		baseCfg.SkipFailingTests = true
 		baseCfg.NoCache = true
 		baseCfg.Verify = 0
 		baseCfg.Overhead = false
-		fmt.Fprintf(log, "chimera: ratchet: running the base's tests of %d packages in %s\n", len(plan.pkgs), root)
+		fmt.Fprintf(log, "chimera: ratchet: running the base's tests of %d packages in %s\n", len(summary.Packages), baseCfg.Dir)
 		base, err := engine.Run(ctx, baseCfg)
 		if err != nil {
 			return nil, fmt.Errorf("run the base's tests: %w", err)
@@ -122,6 +142,9 @@ type plan struct {
 	pkgs      []pkg
 	// restore are the changes the base copy undoes.
 	restore []diff.Change
+	// returned are restored paths that got their branch versions back
+	// because the base's didn't compile.
+	returned map[string]bool
 }
 
 type pkg struct {
@@ -262,6 +285,92 @@ func (p *plan) copyBase(cacheDir string) (string, error) {
 		}
 	}
 	return root, nil
+}
+
+// maxRestoreRounds bounds how often a package's build is retried after
+// giving files their branch versions back.
+const maxRestoreRounds = 5
+
+var compileError = regexp.MustCompile(`(?m)^(\S[^:\n]*\.go):\d+:\d+: `)
+
+// compileBase builds each package's tests in the copy, and gives restored
+// files the build names their branch versions back until it compiles. It
+// returns the package directories that compile; summary lists the rest.
+func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]bool, error) {
+	restored := map[string]bool{}
+	for _, c := range p.restore {
+		restored[c.Path] = true
+	}
+	p.returned = map[string]bool{}
+	compiled := map[string]bool{}
+	for _, pk := range p.pkgs {
+		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
+		for range maxRestoreRounds {
+			// -e reports every error rather than the first ten, so one
+			// round finds every file that doesn't compile.
+			args := []string{"test", "-c", "-o", os.DevNull, "-vet=off", "-gcflags=-e"}
+			if tags != "" {
+				args = append(args, "-tags", tags)
+			}
+			cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				compiled[pk.dir] = true
+				break
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var named []string
+			for _, m := range compileError.FindAllStringSubmatch(string(out), -1) {
+				rel, err := filepath.Rel(root, filepath.Join(dir, m[1]))
+				rel = filepath.ToSlash(rel)
+				if err == nil && restored[rel] && !p.returned[rel] && !slices.Contains(named, rel) {
+					named = append(named, rel)
+				}
+			}
+			if len(named) == 0 {
+				break
+			}
+			for _, rel := range named {
+				if err := p.giveBack(root, rel); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return compiled, nil
+}
+
+// giveBack puts the branch's version of a restored file in the copy, or
+// deletes it when the branch has none.
+func (p *plan) giveBack(root, rel string) error {
+	p.returned[rel] = true
+	dst := filepath.Join(root, filepath.FromSlash(rel))
+	src := filepath.Join(p.branch.Root, filepath.FromSlash(rel))
+	info, err := os.Lstat(src)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s from the base copy: %w", rel, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", rel, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(src)
+		if err != nil {
+			return fmt.Errorf("read the symlink %s: %w", rel, err)
+		}
+		return writeFile(dst, []byte(target), os.ModeSymlink)
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", rel, err)
+	}
+	return writeFile(dst, data, info.Mode().Perm())
 }
 
 // syncTree makes dst hold exactly the files of src listed, leaving files

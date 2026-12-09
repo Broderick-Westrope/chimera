@@ -65,12 +65,24 @@ func Text(w io.Writer, r *engine.Report) {
 	if len(attention) > 0 {
 		fmt.Fprintln(w)
 	}
-	if r.Ratchet != nil && len(r.Ratchet.TestsDropped) > 0 {
-		fmt.Fprintln(w, "Base tests that fail against the branch, so weren't compared:")
-		for _, t := range r.Ratchet.TestsDropped {
-			fmt.Fprintf(w, "  %s\n", t)
+	if r.Ratchet != nil {
+		for _, list := range []struct {
+			title string
+			items []string
+		}{
+			{"Base tests that fail against the branch, so weren't compared:", r.Ratchet.TestsDropped},
+			{"Base test files that don't compile against the branch, so weren't compared:", r.Ratchet.FilesNotCompared},
+			{"Packages whose base tests don't compile against the branch, so weren't compared:", r.Ratchet.PackagesNotCompared},
+		} {
+			if len(list.items) == 0 {
+				continue
+			}
+			fmt.Fprintln(w, list.title)
+			for _, item := range list.items {
+				fmt.Fprintf(w, "  %s\n", item)
+			}
+			fmt.Fprintln(w)
 		}
-		fmt.Fprintln(w)
 	}
 
 	for _, d := range r.Disagreements {
