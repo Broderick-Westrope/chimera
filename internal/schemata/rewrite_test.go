@@ -20,7 +20,7 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 	prog, sites := loadFixture(t)
 	overlays := map[string]map[string]string{"judge": {}, "trace": {}}
 	tmp := t.TempDir()
-	forms := map[string]bool{}
+	forms := map[string]struct{}{}
 	for i, pkg := range prog.Packages {
 		res, err := schemata.Rewrite(prog, pkg, sites, nil, maxID(sites))
 		if err != nil {
@@ -38,7 +38,7 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 		for _, s := range sites {
 			for _, m := range s.Mutants {
 				if s.File.Pkg == pkg && m.Form != "" {
-					forms[m.Operator.String()+"/"+m.Form] = true
+					forms[m.Operator.String()+"/"+m.Form] = struct{}{}
 				}
 			}
 		}
@@ -56,7 +56,7 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 		}
 	}
 	for _, form := range []string{"NIL_ERROR/nil-error", "ZERO_BODY/zero-body", "REMOVE_DEFER/remove-defer"} {
-		if !forms[form] {
+		if _, ok := forms[form]; !ok {
 			t.Errorf("no mutant uses the form %s", form)
 		}
 	}

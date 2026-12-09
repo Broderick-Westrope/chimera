@@ -277,7 +277,7 @@ const zeroBodyGuard = " if true { return };"
 
 // zeroBodyMethods are methods whose results tests rarely check, since only
 // formatting calls them.
-var zeroBodyMethods = map[string]bool{"String": true, "Error": true, "GoString": true, "Format": true}
+var zeroBodyMethods = map[string]struct{}{"String": {}, "Error": {}, "GoString": {}, "Format": {}}
 
 // visitFunc makes the ZERO_BODY mutant of a function declaration: a bare
 // return at the top of the body, with unnamed results named _ so the
@@ -289,7 +289,7 @@ func (f *finder) visitFunc(d *ast.FuncDecl) {
 	if d.Recv == nil && (d.Name.Name == "init" || d.Name.Name == "main") {
 		return
 	}
-	if d.Recv != nil && zeroBodyMethods[d.Name.Name] {
+	if _, ok := zeroBodyMethods[d.Name.Name]; ok && d.Recv != nil {
 		return
 	}
 	if f.trivialBody(d.Body.List) {
@@ -392,15 +392,15 @@ const (
 )
 
 // cleanupMethods are methods whose deferred calls tests rarely observe.
-var cleanupMethods = map[string]bool{"Close": true, "End": true, "Stop": true}
+var cleanupMethods = map[string]struct{}{"Close": {}, "End": {}, "Stop": {}}
 
 // logMethods are the method names taken for logging calls, wherever the
 // logger comes from.
-var logMethods = map[string]bool{
-	"Print": true, "Printf": true, "Println": true,
-	"Debug": true, "Debugf": true, "Info": true, "Infof": true,
-	"Warn": true, "Warnf": true, "Error": true, "Errorf": true,
-	"Log": true, "Logf": true,
+var logMethods = map[string]struct{}{
+	"Print": {}, "Printf": {}, "Println": {},
+	"Debug": {}, "Debugf": {}, "Info": {}, "Infof": {},
+	"Warn": {}, "Warnf": {}, "Error": {}, "Errorf": {},
+	"Log": {}, "Logf": {},
 }
 
 // visitDefer makes the REMOVE_DEFER mutant of a defer statement, unless
@@ -449,7 +449,9 @@ func (f *finder) unobservedCleanup(call *ast.CallExpr) bool {
 	if fn.Signature().Recv() == nil {
 		return false
 	}
-	return cleanupMethods[fn.Name()] || logMethods[fn.Name()]
+	_, cleanup := cleanupMethods[fn.Name()]
+	_, logs := logMethods[fn.Name()]
+	return cleanup || logs
 }
 
 // enclosingResults are the results of the innermost function holding the

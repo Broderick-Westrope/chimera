@@ -230,9 +230,11 @@ func (m *Mutant) MutatedRange(lo, hi int) (string, bool) {
 // final newline.
 func (m *Mutant) lines() (int, int) {
 	src := m.Site.File.Src
-	first, last := m.Site.File.Pkg.Fset.Position(m.Site.OpPos).Offset, -1
+	first := m.Site.File.Pkg.Fset.Position(m.Site.OpPos).Offset
+	last := -1
 	if len(m.Edits) > 0 {
-		first, last = m.Edits[0].Start, m.Edits[len(m.Edits)-1].End
+		first = m.Edits[0].Start
+		last = m.Edits[len(m.Edits)-1].End
 	}
 	last = max(first, last)
 	if first < 0 || last > len(src) {

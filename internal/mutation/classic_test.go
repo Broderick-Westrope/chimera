@@ -55,7 +55,8 @@ func typeCheck(prog *mutation.Program, file *mutation.File, src []byte) error {
 		text := src
 		if path != file.Path {
 			var err error
-			if text, err = os.ReadFile(path); err != nil {
+			text, err = os.ReadFile(path)
+			if err != nil {
 				return err
 			}
 		}

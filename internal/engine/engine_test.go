@@ -51,14 +51,14 @@ func TestFixtureEnginesAgree(t *testing.T) {
 	if rep.Verified == 0 {
 		t.Fatal("nothing was verified")
 	}
-	forms := map[string]bool{}
+	forms := map[string]struct{}{}
 	for _, m := range rep.Mutants {
 		if m.Engine == mutation.EngineSchemata {
-			forms[m.Operator.String()+"/"+m.Form] = true
+			forms[m.Operator.String()+"/"+m.Form] = struct{}{}
 		}
 	}
 	for _, form := range []string{"NIL_ERROR/nil-error", "ZERO_BODY/zero-body", "REMOVE_DEFER/remove-defer"} {
-		if !forms[form] {
+		if _, ok := forms[form]; !ok {
 			t.Errorf("no schemata mutant uses the form %s", form)
 		}
 	}
