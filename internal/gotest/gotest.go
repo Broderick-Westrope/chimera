@@ -84,7 +84,7 @@ func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string) (bool, er
 // ListTests returns the tests, examples and fuzz targets a test binary
 // runs, without benchmarks.
 func ListTests(ctx context.Context, bin, dir string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, bin, "-test.list", ".")
+	cmd := exec.CommandContext(ctx, bin, "-test.list=.")
 	cmd.Dir = dir
 	cmd.Env = cleanEnv(dir, nil)
 	inGroup(cmd)
@@ -256,7 +256,9 @@ func (b *limitedBuffer) String() string {
 }
 
 // RunPattern is a -test.run pattern matching exactly the named top-level
-// tests.
+// tests. Pass it as one argument, -test.run=PATTERN, the way go test does:
+// as two, the pattern lands in os.Args where a CLI under test would read it
+// as a positional argument.
 func RunPattern(tests []string) string {
 	quoted := make([]string, len(tests))
 	for i, t := range tests {

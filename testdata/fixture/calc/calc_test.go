@@ -206,3 +206,14 @@ func TestLabelled(t *testing.T) {
 		t.Fatal("Labelled")
 	}
 }
+
+// TestNoStrayArgs fails when the test binary gets a flag's value as a
+// separate argument, which code reading os.Args (a CLI under test) would
+// take as a positional argument. go test always passes -test.run=PATTERN.
+func TestNoStrayArgs(t *testing.T) {
+	for _, arg := range os.Args[1:] {
+		if !strings.HasPrefix(arg, "-") {
+			t.Fatalf("stray argument %q in %q", arg, os.Args)
+		}
+	}
+}

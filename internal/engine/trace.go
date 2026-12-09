@@ -97,7 +97,7 @@ func (e *engine) traceTest(ctx context.Context, pr *pkgRun, test string, n int) 
 	defer os.Remove(file)
 	env := append([]string{schemata.EnvTrace + "=" + file}, e.procEnv...)
 	res := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, env,
-		pr.bin, "-test.run", gotest.RunPattern([]string{test}), "-test.count=1", "-test.paniconexit0",
+		pr.bin, "-test.run="+gotest.RunPattern([]string{test}), "-test.count=1", "-test.paniconexit0",
 		"-test.timeout="+(traceTimeout+time.Minute).String())
 	if res.NoTests {
 		res.Passed = false

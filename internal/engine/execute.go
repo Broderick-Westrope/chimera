@@ -295,7 +295,7 @@ func (e *engine) runStage(ctx context.Context, pr *pkgRun, id int, tests []strin
 		env = append(env, schemata.EnvMutant+"="+strconv.Itoa(id))
 	}
 	res := gotest.Exec(ctx, pr.pkg.Dir, timeout, env, pr.bin,
-		"-test.run", gotest.RunPattern(tests), "-test.count=1", "-test.failfast", "-test.paniconexit0",
+		"-test.run="+gotest.RunPattern(tests), "-test.count=1", "-test.failfast", "-test.paniconexit0",
 		"-test.timeout="+(timeout+30*time.Second).String())
 	_, err := os.Stat(reachedFile)
 	return stageRun{res: res, reached: err == nil}
