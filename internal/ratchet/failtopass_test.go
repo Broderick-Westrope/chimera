@@ -807,7 +807,7 @@ func TestRatchetAndFailToPassShareTheCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if m := mutant(t, rep, "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
-		t.Errorf("Add's mutant is %s, want WEAKENED", m.Status)
+		t.Errorf("Add's mutant is %s (%s), want WEAKENED", m.Status, m.Reason)
 	}
 	if got := regressionTests(rep.FailToPass, "example.com/f2p/clamp"); !slices.Equal(got, []string{"TestLarge"}) {
 		t.Errorf("regression tests = %v, want [TestLarge]", got)
@@ -817,7 +817,7 @@ func TestRatchetAndFailToPassShareTheCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if m := mutant(t, again, "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
-		t.Errorf("after the fail-to-pass check, Add's mutant is %s, want WEAKENED", m.Status)
+		t.Errorf("after the fail-to-pass check, Add's mutant is %s (%s), want WEAKENED", m.Status, m.Reason)
 	}
 }
 
