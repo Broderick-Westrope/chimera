@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
@@ -94,14 +95,14 @@ func TestFixtureEnginesAgree(t *testing.T) {
 // TestFixtureGaps checks what the trace says let each surviving mutant
 // live.
 func TestFixtureGaps(t *testing.T) {
-	var log strings.Builder
+	var log lockedBuilder
 	dir, err := filepath.Abs("../../testdata/fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
 	rep, err := engine.Run(context.Background(), engine.Config{
 		Dir:      dir,
-		Patterns: []string{"./gaps", "./setup", "./setupmain"},
+		Patterns: []string{"./gaps", "./setup", "./setupmain", "./calc"},
 		NoCache:  true,
 		Log:      &log,
 	})
@@ -154,6 +155,10 @@ func TestFixtureGaps(t *testing.T) {
 		"gaps/gaps.go:Below:CONDITIONALS_NEGATION#1":       {mutation.Lived, mutation.GapInput, "no test runs this with `x < y` true or false: add one, or the code behaves the same there", nil},
 		"gaps/gaps.go:BelowOr:CONDITIONALS_NEGATION#1":     {mutation.Lived, mutation.GapUnknown, "where `x < y` let || skip `ok`, or an operand was NaN, the trace can't tell whether flipping it decides the result: add a case with `x < y` true and `ok` false", nil},
 		"gaps/gaps.go:Nest:INVERT_LOGICAL#2":               {mutation.Lived, mutation.GapAssertion, "TestNest changed this value and passed: assert on what it affects, add a case with `c` true, or the code is redundant", []string{"TestNest"}},
+		"gaps/gaps.go:Edge:CONDITIONALS_BOUNDARY#1":        {mutation.Lived, mutation.GapAssertion, "TestEdge changed this value and passed: assert on what it affects, add a case with `ok` true, or the code is redundant", []string{"TestEdge"}},
+		"gaps/gaps.go:Or2:INVERT_LOGICAL#1":                {mutation.Lived, mutation.GapAssertion, "TestOr2 changed this value and passed: assert on what it affects, or the code is redundant", []string{"TestOr2"}},
+		"gaps/gaps.go:Shout:REMOVE_SELF_ASSIGNMENTS#1":     {mutation.Lived, mutation.GapAssertion, "TestShout changed this value and passed: assert on what it affects, or the code is redundant", []string{"TestShout"}},
+		"gaps/gaps.go:Back:INVERT_BITWISE#1":               {mutation.Lived, mutation.GapInput, "no test runs this where `x << n` and `x >> n` give different values: add one, or the code behaves the same there", nil},
 		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#3":       {mutation.Lived, mutation.GapInput, "no test runs this with `c > 0` false: add one, or the code behaves the same there", []string{"TestChain"}},
 	}
 	byID := map[string]*mutation.Mutant{}
@@ -175,6 +180,54 @@ func TestFixtureGaps(t *testing.T) {
 		if m.Status != w.status || m.Gap != w.gap || m.Hint != w.hint || !slices.Equal(m.InfectedBy, w.infectedBy) {
 			t.Errorf("%s:\ngot  %s %q %q %v\nwant %s %q %q %v", id, m.Status, m.Gap, m.Hint, m.InfectedBy, w.status, w.gap, w.hint, w.infectedBy)
 		}
+	}
+}
+
+// lockedBuilder is a strings.Builder the run's goroutines can share as its
+// log.
+type lockedBuilder struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuilder) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuilder) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// TestUncatchableKillIsLogged checks the run counts a kill the trace said
+// nothing could make: here only tests run together change the state the
+// mutant needs.
+func TestUncatchableKillIsLogged(t *testing.T) {
+	var log lockedBuilder
+	dir, err := filepath.Abs("../../testdata/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := engine.Run(context.Background(), engine.Config{
+		Dir:      dir,
+		Patterns: []string{"./shared"},
+		NoCache:  true,
+		Log:      &log,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "shared/shared.go:Busy:CONDITIONALS_BOUNDARY#1"
+	for _, m := range rep.Mutants {
+		if m.StableID == id && m.Status != mutation.Killed {
+			t.Fatalf("%s: got %s, want KILLED", id, m.Status)
+		}
+	}
+	if want := "chimera: 1 killed mutants had no traced execution that could kill them: " + id + "\n"; !strings.Contains(log.String(), want) {
+		t.Errorf("missing %q in:\n%s", want, log.String())
 	}
 }
 

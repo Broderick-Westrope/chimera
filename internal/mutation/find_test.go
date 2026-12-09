@@ -1,8 +1,10 @@
 package mutation_test
 
 import (
+	"go/ast"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -145,5 +147,89 @@ func F() (uint8, int, uint8, uint8) {
 		if m.Status != want {
 			t.Errorf("%s: got %s, want %s (%s)", id, m.Status, want, m.Reason)
 		}
+	}
+}
+
+func TestLogicalPosition(t *testing.T) {
+	type pos struct {
+		logical  mutation.LogicalPos
+		parent   string
+		inverted bool
+	}
+	tests := map[string]struct {
+		expr string
+		want map[string]pos
+	}{
+		"a && b": {
+			expr: "a > 0 && b > 0",
+			want: map[string]pos{
+				"a > 0 && b > 0": {mutation.LogicalNone, "", false},
+				"a > 0":          {mutation.LogicalLeft, "a > 0 && b > 0", false},
+				"b > 0":          {mutation.LogicalRight, "a > 0 && b > 0", false},
+			},
+		},
+		"a && b && c": {
+			expr: "a > 0 && b > 0 && c > 0",
+			want: map[string]pos{
+				"a > 0 && b > 0 && c > 0": {mutation.LogicalNone, "", false},
+				"a > 0 && b > 0":          {mutation.LogicalLeft, "a > 0 && b > 0 && c > 0", false},
+				"a > 0":                   {mutation.LogicalNested, "a > 0 && b > 0", false},
+				"b > 0":                   {mutation.LogicalNested, "a > 0 && b > 0", false},
+				"c > 0":                   {mutation.LogicalRight, "a > 0 && b > 0 && c > 0", false},
+			},
+		},
+		"a && (b || c)": {
+			expr: "a > 0 && (b > 0 || c > 0)",
+			want: map[string]pos{
+				"a > 0 && (b > 0 || c > 0)": {mutation.LogicalNone, "", false},
+				"a > 0":                     {mutation.LogicalLeft, "a > 0 && (b > 0 || c > 0)", false},
+				"b > 0 || c > 0":            {mutation.LogicalRight, "a > 0 && (b > 0 || c > 0)", false},
+				"b > 0":                     {mutation.LogicalNested, "b > 0 || c > 0", false},
+				"c > 0":                     {mutation.LogicalNested, "b > 0 || c > 0", false},
+			},
+		},
+		"!(a < b) && c": {
+			expr: "!(a < b) && c > 0",
+			want: map[string]pos{
+				"!(a < b) && c > 0": {mutation.LogicalNone, "", false},
+				"a < b":             {mutation.LogicalLeft, "!(a < b) && c > 0", true},
+				"c > 0":             {mutation.LogicalRight, "!(a < b) && c > 0", false},
+			},
+		},
+		"(a < b) || c": {
+			expr: "(a < b) || c > 0",
+			want: map[string]pos{
+				"(a < b) || c > 0": {mutation.LogicalNone, "", false},
+				"a < b":            {mutation.LogicalLeft, "(a < b) || c > 0", false},
+				"c > 0":            {mutation.LogicalRight, "(a < b) || c > 0", false},
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			src := "package p\n\nfunc F(a, b, c int) bool { return " + tc.expr + " }\n"
+			prog, err := mutation.Load(mutation.LoadConfig{Dir: writeModule(t, src), Patterns: []string{"./..."}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := func(f *mutation.File, n ast.Node) string {
+				if n == nil {
+					return ""
+				}
+				fset := f.Pkg.Fset
+				return string(f.Src[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
+			}
+			got := map[string]pos{}
+			for _, s := range mutation.Find(prog, mutation.FindConfig{}) {
+				var parent ast.Node
+				if s.LogicalParent != nil {
+					parent = s.LogicalParent
+				}
+				got[text(s.File, s.Node)] = pos{s.Logical, text(s.File, parent), s.LogicalInverted}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got  %v\nwant %v", got, tc.want)
+			}
+		})
 	}
 }

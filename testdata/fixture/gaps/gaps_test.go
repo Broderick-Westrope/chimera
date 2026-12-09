@@ -114,3 +114,20 @@ func TestBelowOr(t *testing.T) {
 func TestNest(t *testing.T) {
 	_ = Nest(true, false, false)
 }
+
+func TestEdge(t *testing.T) {
+	_ = Edge(1, false)
+}
+
+func TestOr2(t *testing.T) {
+	_ = Or2(false, true)
+}
+
+func TestShout(t *testing.T) {
+	_ = Shout("a")
+}
+
+func TestBack(t *testing.T) {
+	defer func() { _ = recover() }()
+	_ = Back(1, -1)
+}

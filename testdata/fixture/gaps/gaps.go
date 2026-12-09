@@ -104,3 +104,21 @@ func BelowOr(x, y float64, ok bool) bool { return x < y || ok }
 // Nest's inner && is an operand of the outer one, so its change only
 // matters where c is true.
 func Nest(a, b, c bool) bool { return a && b && c }
+
+// Edge's boundary on the left of && changes the result only where ok is
+// true, which no test has.
+func Edge(x int, ok bool) bool { return x >= 1 && ok }
+
+// Or2's test changes the result of || to && and ignores it.
+func Or2(a, b bool) bool { return a || b }
+
+// Shout appends in an if's init, where only a simple statement fits.
+func Shout(s string) string {
+	if s += "!"; s == "" {
+		return "?"
+	}
+	return s
+}
+
+// Back is only tested with a negative shift, which panics either way.
+func Back(x, n int) int { return x << n }
