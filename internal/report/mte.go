@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
-	"os"
 	"slices"
 	"unicode/utf16"
 
@@ -164,19 +163,19 @@ func mteAt(src []byte, offset int) mtePosition {
 }
 
 // MTE writes the run in the mutation-testing-elements schema, which the
-// Stryker Dashboard accepts as an upload.
+// Stryker Dashboard accepts as an upload, to path, or to stdout for -.
 func MTE(path string, r *engine.Report) error {
 	data, err := json.MarshalIndent(buildMTE(r), "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode the mutation-testing-elements report: %w", err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := writeOut(path, append(data, '\n')); err != nil {
 		return fmt.Errorf("write the mutation-testing-elements report: %w", err)
 	}
 	return nil
 }
 
-// HTML writes a standalone page that renders the run with Stryker's
+// HTML writes, to path or to stdout for -, a standalone page that renders the run with Stryker's
 // mutation-testing-elements viewer. The report is embedded, since browsers
 // refuse to fetch a file:// JSON; the viewer's script loads from unpkg.
 func HTML(path string, r *engine.Report) error {
@@ -200,7 +199,7 @@ document.querySelector('mutation-test-report-app').report = %s;
 </body>
 </html>
 `, html.EscapeString("Mutation report: "+r.ModuleDir), data)
-	if err := os.WriteFile(path, []byte(page), 0o644); err != nil {
+	if err := writeOut(path, []byte(page)); err != nil {
 		return fmt.Errorf("write the HTML report: %w", err)
 	}
 	return nil

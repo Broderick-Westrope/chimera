@@ -15,7 +15,7 @@ chimera run --mutant 'internal/agent/chief.go:coordinator.isChief:INVERT_LOGICAL
 chimera run --diff origin/main --verify 200 --json report.json ./...
 ```
 
-`--html report.html` writes a page that shows every mutant on its source line, in [Stryker's mutation-testing-elements](https://github.com/stryker-mutator/mutation-testing-elements) viewer (the viewer's script loads from unpkg). `--mte report.json` writes the same data in that schema, which the Stryker Dashboard accepts as an upload.
+`--html report.html` writes a page that shows every mutant on its source line, in [Stryker's mutation-testing-elements](https://github.com/stryker-mutator/mutation-testing-elements) viewer (the viewer's script loads from unpkg). `--mte report.json` writes the same data in that schema, which the Stryker Dashboard accepts as an upload. Either takes `-` for stdout, like `--json`, and the text report then goes to stderr.
 
 It exits 1 when any mutant is LIVED, NOT COVERED or FLAKY, so it can gate CI. `chimera run -h` lists every flag.
 

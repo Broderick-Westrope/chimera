@@ -156,3 +156,41 @@ func TestMTEColumnsAreUTF16(t *testing.T) {
 		t.Errorf("the page has %d </script> tags, want the 2 it opens", n)
 	}
 }
+
+func TestDashWritesToStdout(t *testing.T) {
+	tests := map[string]struct {
+		write func(string, *engine.Report) error
+		want  string
+	}{
+		"json": {write: report.JSON, want: "{"},
+		"mte":  {write: report.MTE, want: "{"},
+		"html": {write: report.HTML, want: "<!DOCTYPE html>"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			out, err := os.Create("stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout := os.Stdout
+			os.Stdout = out
+			err = tc.write("-", &engine.Report{Reached: map[string][]string{}})
+			os.Stdout = stdout
+			out.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat("-"); err == nil {
+				t.Error("wrote a file named -")
+			}
+			got, err := os.ReadFile("stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(string(got), tc.want) {
+				t.Errorf("stdout = %q, want it to start with %q", got, tc.want)
+			}
+		})
+	}
+}

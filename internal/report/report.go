@@ -257,12 +257,17 @@ func JSON(path string, r *engine.Report) error {
 	if err != nil {
 		return fmt.Errorf("encode report: %w", err)
 	}
-	if path == "-" {
-		_, err = os.Stdout.Write(append(data, '\n'))
-		return err
-	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := writeOut(path, append(data, '\n')); err != nil {
 		return fmt.Errorf("write report: %w", err)
 	}
 	return nil
+}
+
+// writeOut writes data to the file at path, or to stdout when path is -.
+func writeOut(path string, data []byte) error {
+	if path == "-" {
+		_, err := os.Stdout.Write(data)
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
 }

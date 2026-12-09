@@ -72,7 +72,7 @@ func run(args []string) int {
 		return 2
 	}
 	text := os.Stdout
-	if opts.json == "-" {
+	if opts.json == "-" || opts.html == "-" || opts.mte == "-" {
 		text = os.Stderr
 	}
 	report.Text(text, rep)
@@ -136,8 +136,8 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.Int64Var(&o.verifySeed, "verify-seed", 1, "seed for --verify's sample")
 	fs.BoolVar(&o.overhead, "overhead", false, "time each package's whole suite with and without the rewrite")
 	fs.StringVar(&o.json, "json", "", "write every mutant as JSON to this `file` (- for stdout)")
-	fs.StringVar(&o.html, "html", "", "write an HTML report, viewed with Stryker's mutation-testing-elements, to this `file`")
-	fs.StringVar(&o.mte, "mte", "", "write the mutation-testing-elements JSON (for the Stryker Dashboard) to this `file`")
+	fs.StringVar(&o.html, "html", "", "write an HTML report, viewed with Stryker's mutation-testing-elements, to this `file` (- for stdout)")
+	fs.StringVar(&o.mte, "mte", "", "write the mutation-testing-elements JSON (for the Stryker Dashboard) to this `file` (- for stdout)")
 	fs.BoolVar(&o.noFail, "no-fail", false, "exit 0 after a complete run even if mutants survive (engine disagreements still fail)")
 	fs.BoolVar(&o.noCache, "no-cache", false, "don't read or write the last-run cache --mutant uses")
 	fs.BoolVar(&o.quiet, "quiet", false, "don't print progress")
@@ -147,6 +147,15 @@ func newFlags(o *options) *flag.FlagSet {
 }
 
 func (o *options) config(patterns []string) (engine.Config, error) {
+	stdout := 0
+	for _, path := range []string{o.json, o.html, o.mte} {
+		if path == "-" {
+			stdout++
+		}
+	}
+	if stdout > 1 {
+		return engine.Config{}, errors.New("only one of --json, --html and --mte can write to stdout")
+	}
 	cfg := engine.Config{
 		Dir:                o.dir,
 		Patterns:           patterns,
