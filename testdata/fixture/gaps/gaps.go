@@ -91,3 +91,12 @@ func count(n *int) bool {
 	*n++
 	return true
 }
+
+// Drift is only tested with a NaN, which compares unequal to everything.
+func Drift(a, b float64) float64 { return a + b }
+
+// Below is only tested with a NaN, where x < y and x >= y are both false.
+func Below(x, y float64) bool { return x < y }
+
+// BelowOr's comparison on the left of || is only tested with a NaN.
+func BelowOr(x, y float64, ok bool) bool { return x < y || ok }

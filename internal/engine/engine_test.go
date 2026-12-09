@@ -148,6 +148,9 @@ func TestFixtureGaps(t *testing.T) {
 		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#2":       {mutation.Lived, mutation.GapUnknown, "", nil},
 		"gaps/gaps.go:Inverse:CONDITIONALS_NEGATION#1":     {mutation.Lived, mutation.GapInput, "no test runs this with `a == b` true and `ok` true: add one, or the code behaves the same there", nil},
 		"gaps/gaps.go:Note:INVERT_LOGICAL#1":               {mutation.Lived, mutation.GapUnknown, "no test runs this with `ok` true and `count(n)` false: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Drift:ARITHMETIC_BASE#1":             {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Below:CONDITIONALS_NEGATION#1":       {mutation.Lived, mutation.GapInput, "no test runs this with `x < y` true or false: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:BelowOr:CONDITIONALS_NEGATION#1":     {mutation.Lived, mutation.GapUnknown, "", nil},
 		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#3":       {mutation.Lived, mutation.GapInput, "no test runs this with `c > 0` false: add one, or the code behaves the same there", nil},
 	}
 	byID := map[string]*mutation.Mutant{}

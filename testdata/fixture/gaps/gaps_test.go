@@ -1,6 +1,9 @@
 package gaps
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestOver(t *testing.T) {
 	if !Over(5, 1) || Over(0, 1) {
@@ -92,4 +95,18 @@ func TestNote(t *testing.T) {
 	if !Note(true, &n) {
 		t.Fatal("Note")
 	}
+}
+
+func TestDrift(t *testing.T) {
+	_ = Drift(math.NaN(), 1)
+}
+
+func TestBelow(t *testing.T) {
+	if Below(math.NaN(), 1) {
+		t.Fatal("Below")
+	}
+}
+
+func TestBelowOr(t *testing.T) {
+	_ = BelowOr(math.NaN(), 1, false)
 }

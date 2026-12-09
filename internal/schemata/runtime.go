@@ -230,19 +230,22 @@ func _chimeraIsInt[T _chimeraNumber]() bool {
 	return T(1)/T(2) == 0
 }
 
-// _chimeraRecNum records whether a mutant changed a number. Two NaNs count
-// as the same, and two zeros of a float or complex type as undecidable,
-// since -0 and +0 compare equal but differ under division.
+// _chimeraRecNum records whether a mutant changed a number. A NaN in
+// either result, which compares unequal even to itself, and two zeros of a
+// float or complex type, since -0 and +0 compare equal but differ under
+// division, are undecidable.
 //
 //go:noinline
 func _chimeraRecNum[T _chimeraNumber](id int, orig, mutated T) {
 	if _chimeraHas(_chimeraKindInfected, id) {
 		return
 	}
+	if orig != orig || mutated != mutated {
+		_chimeraFact(_chimeraKindUndecidable, id)
+		return
+	}
 	if orig != mutated {
-		if orig == orig || mutated == mutated {
-			_chimeraFact(_chimeraKindInfected, id)
-		}
+		_chimeraFact(_chimeraKindInfected, id)
 		return
 	}
 	var zero T
@@ -285,12 +288,19 @@ func _chimeraRecOutcome(id int, v bool) {
 }
 
 // _chimeraRecCmp records an ordered comparison: whether its boundary
-// mutant changed the result, and which way the negation's condition went.
+// mutant changed the result, and which way the negation's condition went
+// when negating it changed the result. With a NaN operand both are false,
+// so the negation decided nothing, and an && or || it is the left operand
+// of can't tell: that is undecidable.
 //
 //go:noinline
-func _chimeraRecCmp(boundary, negation int, orig, boundaryMutated bool) {
+func _chimeraRecCmp(boundary, negation int, orig, boundaryMutated, negated bool) {
 	if orig != boundaryMutated {
 		_chimeraFact(_chimeraKindInfected, boundary)
+	}
+	if orig == negated {
+		_chimeraFact(_chimeraKindUndecidable, negation)
+		return
 	}
 	_chimeraRecOutcome(negation, orig)
 }
@@ -520,7 +530,7 @@ func _chimeraLss[T _chimeraOrdered](boundary, negation int, a, b T) bool {
 	case 2:
 		return a >= b
 	case -1:
-		_chimeraRecCmp(boundary, negation, a < b, a <= b)
+		_chimeraRecCmp(boundary, negation, a < b, a <= b, a >= b)
 	}
 	return a < b
 }
@@ -532,7 +542,7 @@ func _chimeraLeq[T _chimeraOrdered](boundary, negation int, a, b T) bool {
 	case 2:
 		return a > b
 	case -1:
-		_chimeraRecCmp(boundary, negation, a <= b, a < b)
+		_chimeraRecCmp(boundary, negation, a <= b, a < b, a > b)
 	}
 	return a <= b
 }
@@ -544,7 +554,7 @@ func _chimeraGtr[T _chimeraOrdered](boundary, negation int, a, b T) bool {
 	case 2:
 		return a <= b
 	case -1:
-		_chimeraRecCmp(boundary, negation, a > b, a >= b)
+		_chimeraRecCmp(boundary, negation, a > b, a >= b, a <= b)
 	}
 	return a > b
 }
@@ -556,7 +566,7 @@ func _chimeraGeq[T _chimeraOrdered](boundary, negation int, a, b T) bool {
 	case 2:
 		return a < b
 	case -1:
-		_chimeraRecCmp(boundary, negation, a >= b, a > b)
+		_chimeraRecCmp(boundary, negation, a >= b, a > b, a < b)
 	}
 	return a >= b
 }
