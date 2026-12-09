@@ -48,6 +48,7 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 		log = io.Discard
 	}
 	start := time.Now()
+	prune(cacheDir, log)
 	plan, err := newPlan(cfg)
 	if err != nil {
 		return nil, err
@@ -374,11 +375,43 @@ func lock(ctx context.Context, dir string, log io.Writer) (func(), error) {
 	}
 }
 
+// prune removes base copies whose module directory no longer exists, or
+// that don't say which module they copy. A copy another run holds the lock
+// on is left alone, and so is the rest of its directory (the last-run
+// cache).
+func prune(cacheDir string, log io.Writer) {
+	dirs, _ := filepath.Glob(filepath.Join(cacheDir, "chimera", "*"))
+	for _, dir := range dirs {
+		if _, err := os.Stat(filepath.Join(dir, "base")); err != nil {
+			continue
+		}
+		if module, err := os.ReadFile(filepath.Join(dir, "module")); err == nil {
+			if _, err := os.Stat(string(module)); !errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		unlock, err := lock(ctx, dir, io.Discard)
+		if err != nil {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, "base")); err != nil {
+			fmt.Fprintf(log, "chimera: warning: ratchet: could not remove the stale copy %s: %v\n", dir, err)
+		}
+		_ = os.Remove(filepath.Join(dir, "module"))
+		unlock()
+	}
+}
+
 // copyBase syncs a copy of the toplevel, at a path that stays the same
 // across runs so the build cache stays warm, and gives the changed test
 // files and testdata their base state. It returns the copy's root.
 func (p *plan) copyBase(cacheDir string) (string, error) {
 	root := filepath.Join(p.copyDir(cacheDir), "base")
+	if err := writeFile(filepath.Join(p.copyDir(cacheDir), "module"), []byte(p.moduleDir), 0o644); err != nil {
+		return "", err
+	}
 	files, err := p.branch.Files()
 	if err != nil {
 		return "", err

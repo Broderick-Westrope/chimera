@@ -523,6 +523,50 @@ func TestNestedModuleIsCompared(t *testing.T) {
 	}
 }
 
+// TestCopiesOfGoneModulesArePruned checks a run removes base copies whose
+// module directory no longer exists, and keeps the rest.
+func TestCopiesOfGoneModulesArePruned(t *testing.T) {
+	repo := newRepo(t)
+	cacheDir := t.TempDir()
+	gone := filepath.Join(cacheDir, "chimera", "gone")
+	kept := filepath.Join(cacheDir, "chimera", "kept")
+	write(t, gone, "base/go.mod", "module x\n")
+	write(t, gone, "module", filepath.Join(t.TempDir(), "deleted"))
+	write(t, gone, "last.json", "{}")
+	write(t, kept, "base/go.mod", "module x\n")
+	write(t, kept, "module", t.TempDir())
+	run(t, repo, cacheDir)
+	if _, err := os.Stat(filepath.Join(gone, "base")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the copy of a deleted module is still there (%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(gone, "last.json")); err != nil {
+		t.Errorf("pruning removed the last-run cache: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(kept, "base", "go.mod")); err != nil {
+		t.Errorf("the copy of a module that exists was removed: %v", err)
+	}
+}
+
+// TestCopyRecordsItsModule checks a copy names the module it copies, which
+// pruning reads.
+func TestCopyRecordsItsModule(t *testing.T) {
+	repo := newRepo(t)
+	replace(t, repo, "add/add_test.go", "got != 5", "got > 5")
+	moduleDir, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ratchet.PrepareCopy(engine.Config{Dir: repo, Diff: "main"}, t.TempDir(), func(root string) {
+		got, err := os.ReadFile(filepath.Join(filepath.Dir(root), "module"))
+		if err != nil || string(got) != moduleDir {
+			t.Errorf("module record = %q (%v), want %q", got, err, moduleDir)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	repo := newRepo(t)
 	replace(t, repo, "add/add.go", "func Add(a, b int) int { return a + b }\n", "func Add(a, b int) int { return a + b }\n\n// Twice returns x doubled.\nfunc Twice(x int) int { return x * 2 }\n")
