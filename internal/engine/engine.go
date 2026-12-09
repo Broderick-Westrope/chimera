@@ -105,9 +105,9 @@ type Report struct {
 	// LeftOut maps a package's import path to the tests SkipFailingTests
 	// left out of it.
 	LeftOut map[string][]string
-	// SuiteTime maps a package's import path to its tests' traced durations
-	// added up.
-	SuiteTime map[string]time.Duration
+	// TestTime maps a package's import path to each of its tests' traced
+	// duration.
+	TestTime map[string]map[string]time.Duration
 	// Ratchet is set by a run that compared the branch's tests with the
 	// base's.
 	Ratchet *Ratchet
@@ -293,7 +293,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		log = io.Discard
 	}
 	start := time.Now()
-	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}, Tests: map[string][]string{}, LeftOut: map[string][]string{}, SuiteTime: map[string]time.Duration{}}}
+	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}, Tests: map[string][]string{}, LeftOut: map[string][]string{}, TestTime: map[string]map[string]time.Duration{}}}
 	if os.Getenv("GOMAXPROCS") == "" {
 		// Every worker runs a test process, and each would otherwise
 		// start a thread per CPU; past about twice the CPUs in total the

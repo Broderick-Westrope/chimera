@@ -81,7 +81,7 @@ func run(args []string) int {
 	// so the report is still written, with the error in its warnings.
 	checkFailed := false
 	if opts.failToPass {
-		rep.FailToPass, err = ratchet.FailToPass(ctx, cfg, copyRoot(), rep)
+		rep.FailToPass, err = ratchet.FailToPass(ctx, cfg, ratchet.FailToPassOptions{CacheDir: copyRoot()}, rep)
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, "chimera: interrupted")
 			return 130

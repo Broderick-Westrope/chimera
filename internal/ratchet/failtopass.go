@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,19 +27,50 @@ import (
 	"github.com/Broderick-Westrope/chimera/internal/gotest"
 )
 
+// FailToPassOptions tunes a fail-to-pass check. Zero durations take the
+// defaults.
+type FailToPassOptions struct {
+	// CacheDir holds the module's copy, shared with the ratchet.
+	CacheDir string
+	// RunAllowance is added to every test run's timeout, so a suite traced
+	// at a few milliseconds isn't cut off by a slow start. It defaults to
+	// 30s.
+	RunAllowance time.Duration
+	// Timeout bounds the whole check. It defaults to 30 minutes.
+	Timeout time.Duration
+}
+
 // FailToPass checks that the branch's tests fail on the code from before
-// the change. In the module's copy under cacheDir it gives every non-test
-// file the branch changed its merge base version, runs the tests of the
-// packages in cfg.Patterns whose code or tests changed, and runs those that
-// fail again on the branch's code. rep is the branch's run, whose traced
-// durations set the old run's timeouts.
-func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *engine.Report) (*engine.FailToPass, error) {
+// the change. In the module's copy it gives every non-test build input the
+// branch changed its merge base version, runs the tests of the packages in
+// cfg.Patterns whose code or tests changed, and runs those that fail twice
+// there again on the branch's code. rep is the branch's run, whose traced
+// durations set each run's timeout.
+func FailToPass(ctx context.Context, cfg engine.Config, opts FailToPassOptions, rep *engine.Report) (*engine.FailToPass, error) {
 	if cfg.Diff == "" {
 		return nil, errors.New("the fail-to-pass check needs --diff to know the base")
 	}
 	if cfg.Mutant != "" {
 		return nil, errors.New("the fail-to-pass check can't be combined with --mutant")
 	}
+	if opts.RunAllowance <= 0 {
+		opts.RunAllowance = 30 * time.Second
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 30 * time.Minute
+	}
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	out, err := failToPass(ctx, cfg, opts, rep)
+	if err != nil && errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
+		return nil, fmt.Errorf("fail-to-pass: ran past its deadline of %s: %w", opts.Timeout, err)
+	}
+	return out, err
+}
+
+func failToPass(ctx context.Context, cfg engine.Config, opts FailToPassOptions, rep *engine.Report) (*engine.FailToPass, error) {
+	cacheDir := opts.CacheDir
 	log := cfg.Log
 	if log == nil {
 		log = io.Discard
@@ -62,7 +94,7 @@ func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *en
 	}
 	out := &engine.FailToPass{Changed: fp.changed, NotChecked: fp.notChecked, Unmapped: fp.unmapped}
 	if len(fp.changed) > 0 {
-		if err := fp.check(ctx, cfg, cacheDir, tmp, rep, log); err != nil {
+		if err := fp.check(ctx, cfg, opts, tmp, rep, log); err != nil {
 			return nil, err
 		}
 		out.BaseModules = fp.baseModules
@@ -424,7 +456,8 @@ func keptFromBranch(modRel string) bool {
 
 // check runs the plan's packages' tests on the old code and those that
 // fail there on the branch's, holding the copy's lock throughout.
-func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp string, rep *engine.Report, log io.Writer) error {
+func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPassOptions, tmp string, rep *engine.Report, log io.Writer) error {
+	cacheDir := opts.CacheDir
 	unlock, err := lock(ctx, fp.copyDir(cacheDir), log)
 	if err != nil {
 		return err
@@ -434,14 +467,21 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 	if err != nil {
 		return err
 	}
-	suiteTime := maps.Clone(rep.SuiteTime)
+	testTime := map[string]map[string]time.Duration{}
+	suiteTime := map[string]time.Duration{}
+	for importPath, times := range rep.TestTime {
+		testTime[importPath] = times
+		for _, d := range times {
+			suiteTime[importPath] += d
+		}
+	}
 	for i, pk := range fp.pkgs {
 		if !pk.hasTests {
 			pk.result.NoTests = true
 			continue
 		}
 		pk.bin = filepath.Join(tmp, fmt.Sprintf("pkg%d.test", i))
-		if _, ok := suiteTime[pk.importPath]; ok {
+		if _, ok := testTime[pk.importPath]; ok {
 			continue
 		}
 		// The engine traces only packages with mutants, so the rest are
@@ -458,10 +498,18 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		if _, err := os.Stat(pk.bin); err != nil {
 			continue
 		}
-		res := gotest.Exec(ctx, dir, maxTiming, fp.goEnv, pk.bin, "-test.count=1", "-test.timeout="+maxTiming.String())
+		res := gotest.Exec(ctx, dir, maxTiming, fp.goEnv, pk.bin, "-test.count=1", "-test.v", "-test.timeout="+maxTiming.String())
 		if res.Err != nil {
 			return fmt.Errorf("fail-to-pass: time the tests of %s: %w", pk.importPath, res.Err)
 		}
+		times := map[string]time.Duration{}
+		for _, m := range topResult.FindAllStringSubmatch(res.Output, -1) {
+			seconds, err := strconv.ParseFloat(m[2], 64)
+			if err == nil {
+				times[m[1]] = time.Duration(seconds * float64(time.Second))
+			}
+		}
+		testTime[pk.importPath] = times
 		suiteTime[pk.importPath] = res.Wall
 	}
 	if err := fp.restoreBase(root); err != nil {
@@ -474,12 +522,27 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 	if err := fp.checkOld(root); err != nil {
 		return err
 	}
-	budget := func(pk *failPkg) time.Duration {
-		coefficient := cfg.TimeoutCoefficient
-		if coefficient <= 0 {
-			coefficient = 5
+	// A run's timeout comes from the traced durations of the tests it runs;
+	// a test with none, when the timing run's output was cut short, counts
+	// the whole suite.
+	budget := func(pk *failPkg) func([]string) time.Duration {
+		return func(tests []string) time.Duration {
+			coefficient := cfg.TimeoutCoefficient
+			if coefficient <= 0 {
+				coefficient = 5
+			}
+			var sum time.Duration
+			unknown := false
+			for _, test := range tests {
+				d, ok := testTime[pk.importPath][test]
+				sum += d
+				unknown = unknown || !ok
+			}
+			if unknown {
+				sum += suiteTime[pk.importPath]
+			}
+			return time.Duration(coefficient*float64(sum)) + opts.RunAllowance
 		}
-		return time.Duration(coefficient*float64(suiteTime[pk.importPath])) + runAllowance
 	}
 	for _, pk := range fp.pkgs {
 		if pk.bin == "" {
@@ -554,10 +617,6 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 // maxTiming bounds the run that times a package's tests on the branch's
 // code, as the engine's trace bounds each test.
 const maxTiming = 10 * time.Minute
-
-// runAllowance is added to every run's timeout, so a suite traced at a few
-// milliseconds isn't cut off by a slow start.
-var runAllowance = 30 * time.Second
 
 // errBaseModules is a build of the old code that needs a dependency the
 // branch's go.mod doesn't provide.
@@ -868,6 +927,7 @@ func testFiles(dir string, keep func(*ast.File) bool) ([]string, error) {
 
 var (
 	topFail      = regexp.MustCompile(`(?m)^--- FAIL: (\S+) \(`)
+	topResult    = regexp.MustCompile(`(?m)^--- (?:PASS|FAIL|SKIP): (\S+) \(([\d.]+)s\)`)
 	runningTests = regexp.MustCompile(`(?m)^\t+([^\s/]+)\S* \(`)
 )
 
@@ -875,9 +935,10 @@ var (
 // failed, and of those the ones that timed out. A run that ends early
 // leaves the tests after the failing one unknown, so they run again; one
 // that fails without naming a test counts every test it ran as failed.
-func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []string, budget time.Duration) (failed, timedOut []string, err error) {
+func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []string, budgetFor func([]string) time.Duration) (failed, timedOut []string, err error) {
 	remaining := slices.Clone(tests)
 	for len(remaining) > 0 {
+		budget := budgetFor(remaining)
 		res := gotest.Exec(ctx, dir, budget+10*time.Second, fp.goEnv, bin,
 			"-test.run="+gotest.RunPattern(remaining), "-test.count=1", "-test.paniconexit0",
 			"-test.timeout="+budget.String())

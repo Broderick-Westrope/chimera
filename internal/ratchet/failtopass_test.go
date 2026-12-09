@@ -297,7 +297,6 @@ func TestOldDeadlockTimesOutAndCounts(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits for a deadlock to time out")
 	}
-	defer ratchet.SetRunAllowance(2 * time.Second)()
 	counter := "package counter\n\nimport \"sync\"\n\n// Counter counts.\ntype Counter struct {\n\tmu sync.Mutex\n\tn  int\n}\n\n// Inc adds one.\nfunc (c *Counter) Inc() {\n\tc.mu.Lock()\n\tc.n++\n}\n"
 	repo := newModule(t, map[string]string{"counter/counter.go": counter})
 	replace(t, repo, "counter/counter.go", "c.mu.Lock()\n", "c.mu.Lock()\n\tdefer c.mu.Unlock()\n")
@@ -309,16 +308,42 @@ func TestOldDeadlockTimesOutAndCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep)
+	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, ratchet.FailToPassOptions{CacheDir: t.TempDir(), RunAllowance: 2 * time.Second}, rep)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 60*time.Second {
-		t.Errorf("the check took %s, want the deadlock cut off twice by the budget", took)
+	if took := time.Since(start); took > 20*time.Second {
+		t.Errorf("the check took %s, want the deadlock cut off twice by a budget of about 2s", took)
 	}
 	p := pkgResult(t, rep.FailToPass, "example.com/f2p/counter")
 	if !slices.Equal(p.TimedOut, []string{"TestIncTwice"}) || !slices.Equal(p.RegressionTests, []string{"TestIncTwice"}) {
 		t.Errorf("counter = %+v, want TestIncTwice timed out on the old code and a regression test", p)
+	}
+}
+
+// TestCheckStopsAtItsDeadline gives old code that deadlocks a run budget
+// longer than the check's own deadline.
+func TestCheckStopsAtItsDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for the deadline")
+	}
+	counter := "package counter\n\nimport \"sync\"\n\n// Counter counts.\ntype Counter struct {\n\tmu sync.Mutex\n\tn  int\n}\n\n// Inc adds one.\nfunc (c *Counter) Inc() {\n\tc.mu.Lock()\n\tc.n++\n}\n"
+	repo := newModule(t, map[string]string{"counter/counter.go": counter})
+	replace(t, repo, "counter/counter.go", "c.mu.Lock()\n", "c.mu.Lock()\n\tdefer c.mu.Unlock()\n")
+	write(t, repo, "counter/counter_test.go", "package counter\n\nimport \"testing\"\n\nfunc TestIncTwice(t *testing.T) {\n\tvar c Counter\n\tc.Inc()\n\tc.Inc()\n}\n")
+	commit(t, repo)
+	cfg := engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}
+	rep, err := engine.Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = ratchet.FailToPass(context.Background(), cfg, ratchet.FailToPassOptions{CacheDir: t.TempDir(), RunAllowance: time.Minute, Timeout: 5 * time.Second}, rep)
+	if err == nil || !strings.Contains(err.Error(), "deadline") {
+		t.Errorf("error = %v, want the check's deadline", err)
+	}
+	if took := time.Since(start); took > 20*time.Second {
+		t.Errorf("the check took %s, want it stopped at its 5s deadline", took)
 	}
 }
 
@@ -529,16 +554,15 @@ func TestSlowSuitesDontTimeOut(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs slow tests in a module copy")
 	}
-	defer ratchet.SetRunAllowance(time.Second)()
 	slowTest := "package %s\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlow(t *testing.T) { time.Sleep(1500 * time.Millisecond) }\n"
 	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest, "clamp/slow_test.go": fmt.Sprintf(slowTest, "clamp")})
 	replace(t, repo, "clamp/clamp.go", "return 11", "return x - x + 10")
 	write(t, repo, "clamp/large_test.go", largeTest)
 	write(t, repo, "slow/slow_test.go", fmt.Sprintf(slowTest, "slow"))
 	commit(t, repo)
-	rep := failToPass(t, repo)
-	if _, ok := rep.SuiteTime["example.com/f2p/clamp"]; !ok {
-		t.Fatalf("the engine didn't trace clamp: %v", rep.SuiteTime)
+	rep := failToPassWith(t, repo, ratchet.FailToPassOptions{RunAllowance: time.Second})
+	if _, ok := rep.TestTime["example.com/f2p/clamp"]; !ok {
+		t.Fatalf("the engine didn't trace clamp: %v", rep.TestTime)
 	}
 	for _, importPath := range []string{"example.com/f2p/clamp", "example.com/f2p/slow"} {
 		if p := pkgResult(t, rep.FailToPass, importPath); len(p.TimedOut) > 0 || len(p.FailingForOtherReasons) > 0 {
@@ -648,7 +672,7 @@ func TestFailToPassWaitsForTheCopysLock(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err = ratchet.FailToPass(ctx, engine.Config{Dir: repo, Diff: "main"}, cacheDir, &engine.Report{})
+	_, err = ratchet.FailToPass(ctx, engine.Config{Dir: repo, Diff: "main"}, ratchet.FailToPassOptions{CacheDir: cacheDir}, &engine.Report{})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v, want the check to wait for the lock until its context ends", err)
 	}
@@ -684,7 +708,7 @@ func TestInterruptedCheckSaysSo(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	_, err = ratchet.FailToPass(ctx, cfg, cacheDir, rep)
+	_, err = ratchet.FailToPass(ctx, cfg, ratchet.FailToPassOptions{CacheDir: cacheDir}, rep)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("error = %v, want the interrupt", err)
 	}
@@ -713,7 +737,7 @@ func TestRatchetAndFailToPassShareTheCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, cacheDir, rep)
+	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, ratchet.FailToPassOptions{CacheDir: cacheDir}, rep)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -757,7 +781,7 @@ func TestFailToPassCacheProgLeavesAnEmptyUserCacheEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep)
+	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, ratchet.FailToPassOptions{CacheDir: t.TempDir()}, rep)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,12 +819,22 @@ func newModule(t *testing.T, files map[string]string) string {
 
 func failToPass(t *testing.T, repo string, patterns ...string) *engine.Report {
 	t.Helper()
+	return failToPassWith(t, repo, ratchet.FailToPassOptions{}, patterns...)
+}
+
+// failToPassWith runs the engine and then the check with opts, in a fresh
+// cache directory unless opts names one.
+func failToPassWith(t *testing.T, repo string, opts ratchet.FailToPassOptions, patterns ...string) *engine.Report {
+	t.Helper()
 	cfg := engine.Config{Dir: repo, Patterns: patterns, Diff: "main", NoCache: true, Workers: 2}
 	rep, err := engine.Run(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep)
+	if opts.CacheDir == "" {
+		opts.CacheDir = t.TempDir()
+	}
+	f, err := ratchet.FailToPass(context.Background(), cfg, opts, rep)
 	if err != nil {
 		t.Fatal(err)
 	}
