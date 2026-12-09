@@ -15,7 +15,7 @@
 
 **Constraints:**
 - Statuses don't change. A run on the same commit gives every mutant the same status as Chimera `main`, allowing for the churn `main` itself shows between two runs. `KilledBy` and per-stage timings may shift, because traced durations set judging budgets and test order (`execute.go` `budget`, `order`) and the trace gets a little slower.
-- Judging runs take no new branches. When tracing, the guard returns a value no form tests for, and the helper hands its operands to a separate `//go:noinline` recorder, so a judging run (`CHIMERA_TRACE` unset) executes the same instructions as today and the helpers stay small for the planned inlining work.
+- An inactive guard still costs one compare. When tracing, the guard returns a value no form tests for, and the helper tests for it only inside its existing nonzero branch (`if h := hit(id); h != 0 { if h == 1 { return mutated }; record(...) }`, and the same inside the `switch` helpers), handing its operands to a separate `//go:noinline` recorder. A judging run (`CHIMERA_TRACE` unset) never enters that branch for an inactive mutant, and the helpers stay small for the planned inlining work.
 - Recording must never panic or have side effects. Operands are already evaluated, so the recorder only compares results it computes from them; where the mutated result would panic (an integer divided by zero, as when `a * b` becomes `a / b` with `b == 0`), the mutant counts as infected without computing it.
 - The JSON report stays readable by existing consumers: new fields only, `schema_version` unchanged.
 
@@ -28,8 +28,9 @@ flowchart TD
     L[LIVED mutant] --> E{judged by the<br/>schemata engine?}
     E -->|no| U[unknown]
     E -->|yes| C{CONDITIONALS_NEGATION?}
-    C -->|yes| O{did reaching tests<br/>see both outcomes?}
-    O -->|only one| IN1["input<br/>hint: add a case where it is true"]
+    C -->|yes| O{effective outcomes<br/>seen by reaching tests?}
+    O -->|one, none undecidable| IN1["input<br/>hint: add a case where it is true"]
+    O -->|one, some undecidable| U
     O -->|both| AS
     C -->|no| I{any reaching test<br/>infected it?}
     I -->|yes| AS["assertion<br/>hint: these tests changed it and passed"]
@@ -37,7 +38,7 @@ flowchart TD
     I -->|no| IN2["input<br/>hint: add a case where a equals b"]
 ```
 
-1. **What the trace records.** Per mutant per test: reached (as today), infected, and undecidable (an execution where the recorder couldn't tell without code the original skipped). Per condition site per test: saw true, saw false, and for `&&` and `||` the left and right values when evaluated. Each fact is written to the trace file the first time that process sees it, alongside the reach lines, so it survives `os.Exit` and panics as reach does. Once a fact's bit is set, the recorder checks it with an atomic load and returns, so a hot loop pays the comparison once.
+1. **What the trace records.** Per mutant per test: reached (as today), infected, and undecidable (an execution where the recorder couldn't tell without code the original skipped). Per negation mutant per test: saw true and saw false, counting only effective outcomes (step 3). All facts are keyed by the mutant they describe, and each is written to the trace file the first time that process sees it, alongside the reach lines, so it survives `os.Exit` and panics as reach does. Once a mutant's settling facts are set (infected, or both outcomes for negation), the recorder checks them with an atomic load and returns, so a hot loop pays the comparison once; an undecidable bit doesn't settle anything, so later executions are still checked. Package setup gets its own trace process, `-test.run=^$`, which runs `init` and `TestMain` and no tests, so facts recorded there are known to come from setup.
 2. **How infection is decided.** The recorder computes both results and records infected when they differ, comparing with `!=` except that two NaNs count as equal. When both results are zero at a float or complex site, `-0` and `+0` compare equal but still differ (`1/x`, `math.Signbit`), so the recorder records undecidable. The table describes what that comparison amounts to for the hint text; the class always comes from the comparison itself.
 
    | Operator | Infected when | Gap `input` hint |
@@ -50,12 +51,22 @@ flowchart TD
    | `INVERT_LOOPCTRL`, `INCREMENT_DECREMENT` on integers | always once reached, assuming `break` and `continue` differ (they don't on a loop's final iteration) | none: always `assertion` |
    | Statement forms whose operands the guard doesn't see (`x op= y` written as an `if`, float `x++`) | undecidable | none: always `unknown` |
 
-   `INVERT_LOGICAL`'s form changes from `_chimeraNot(id, _chimeraNot(id, A) && _chimeraNot(id, B))` to an outer helper and distinct left and right helpers. All three behave exactly as `_chimeraNot` when the mutant is on; the outer one records only reach, since `b` and `!b` always differ, and the left and right ones record the operand values the infection rule needs.
+   `INVERT_LOGICAL`'s form changes from `_chimeraNot(id, _chimeraNot(id, A) && _chimeraNot(id, B))` to an outer helper and distinct left and right helpers. All three behave exactly as `_chimeraNot` when the mutant is on; the outer one records only reach, since `b` and `!b` always differ, and the left and right ones record the operand values the infection rule needs. Both also take the ID of the negation mutant in the left operand, if there is one, so they can record that mutant's effective or undecidable outcome (step 3), and the negation helper in that position records reach only.
 3. **How the gap is chosen.** Only LIVED mutants get a gap, by the diagram over the tests that reached them.
-   - **Negation** is classed by outcome. A survivor whose condition only ever went one way gets `input`, since a case taking the other way runs the other branch and, with an assertion on that branch, kills it. One that went both ways and still lived gets `assertion`.
+   - **Negation** is classed by effective outcome: an execution counts as "saw true" or "saw false" only when flipping the comparison would change what it decides. A survivor that only ever went one way gets `input`, since a case taking the other way changes the decision and, with an assertion on what follows, kills it; the existing tests also ran the flipped decision and passed, so tightening one of them is an equally valid fix. One that went both ways and still lived gets `assertion`. One that went only one way and also had undecidable executions gets `unknown`. Whether an outcome is effective depends on where the comparison sits:
+
+     | Position | Effective when | Recorded by |
+     |---|---|---|
+     | Anywhere outside `&&` and `\|\|` (an `if`, `for` or `switch` condition, an assignment, a return, an argument) | always | the negation helper |
+     | Right operand of `&&` or `\|\|` | always, since it is evaluated only when it decides the result | the negation helper |
+     | Left operand of `&&` | the left was true and the right was true; the left being false is undecidable, since the original never evaluated the right | the logical left helper (undecidable) and right helper (effective), from the negation mutant's ID |
+     | Left operand of `\|\|` | the left was false and the right was false; the left being true is undecidable | the same, mirrored |
+     | Deeper inside nested `&&` and `\|\|`, or a direct operand whose logical site isn't in the schemata (operator disabled, NOT VIABLE, off the `--diff` lines) | never decided | nothing: the gap is `unknown` |
+
+     The hint names the sibling when there is one, e.g. "no test runs this with `err != nil` false and `tc.endState == Completed` true".
    - **Logical operators** are classed by infection from the recorded left and right values. A survivor gets `assertion` when some test infected it, `input` when every execution was decidable and none infected it, and otherwise `unknown`, whose hint still names the combination no decidable execution reached.
    - **Everything else** gets `assertion` when some reaching test infected it, `input` when no execution infected it and none was undecidable, and `unknown` otherwise.
-   - An equivalent mutant can land in either gap, so both hints end the same way. An `input` hint reads "no test runs this with `len(questionIDs)` equal to `0`: add one, or the code behaves the same there". An `assertion` hint reads "TestA and TestB changed this value and passed: assert on what it affects, or the code is redundant", naming at most five tests. When every reaching test infected the mutant, the change happened in setup they share (such as `TestMain`), and the hint says that instead of listing tests.
+   - An equivalent mutant can land in either gap, so both hints end the same way. An `input` hint reads "no test runs this with `len(questionIDs)` equal to `0`: add one, or the code behaves the same there". An `assertion` hint reads "TestA and TestB changed this value and passed: assert on what it affects, or the code is redundant", naming at most five tests. When the setup process infected the mutant, the hint says it changed during package setup (`init` or `TestMain`) instead of listing tests, since every test process runs that setup.
 4. **Report and cache.** The text report adds the hint line under each LIVED mutant and a table of gap counts per operator in the summary. The JSON mutant gains `gap` (`input`, `assertion`, `unknown`), `infected_by` (test names) and `hint`; the summary gains the per-operator counts. The run log prints how many KILLED mutants the trace saw no infecting or undecidable execution of, the number that decides whether a later change may skip judging those. The last-run cache stores the new facts per test next to `reached`, so `--mutant` gaps a mutant from the cached trace plus whatever it re-traces.
 
 **Decisions:**
@@ -85,6 +96,7 @@ flowchart TD
 ### Rejected review findings
 
 - **Rewrite `x op= y` statements as `x = helper(x, y)` when `x` is a plain operand, so they become decidable.** That changes a form `--verify` already trusts, for about 2% of Anvil's mutants (9 of 435). The per-operator counts will show whether `unknown` from these matters.
+- **Float and complex recorder variants that compare `1/r` to settle signed zeros exactly.** Anvil has few float sites, so the extra forms aren't worth it until the per-operator counts show float `unknown`s.
 
 **Risks and Tradeoffs:**
 - **Tracing gets slower.** Every reached helper calls the recorder until its bits are set. If the trace phase grows more than 20% (median of three runs) on `internal/agent`, the recorder's first-hit checks are the place to look.
@@ -93,10 +105,10 @@ flowchart TD
 - **Logical forms change.** The new outer, left and right helpers replace a form `--verify` already trusts; the fixture agreement tests and a `--verify` run on Anvil guard it.
 
 **Success Criteria:**
-- [ ] Fixture tests cover each gap for each operator with a decidable rule: a test that reaches a boundary site without `a == b` gives `input`, one that infects without asserting gives `assertion` and names itself in `infected_by`, a negation reached only with its condition false gives `input`, and a site whose only `&&` execution short-circuits gives `unknown`.
+- [ ] Fixture tests cover each gap for each operator with a decidable rule: a test that reaches a boundary site without `a == b` gives `input`, one that infects without asserting gives `assertion` and names itself in `infected_by`, a bare negation reached only with its condition false gives `input`, a site whose only `&&` execution short-circuits gives `unknown`, a negation on the left of `X && Y` where `Y` is always false gives `unknown` with `Y` named in the hint, and a mutant infected only in `TestMain` gets the setup hint.
 - [ ] A fixture where `a * b` becomes `a / b` with `b == 0` traces without panicking and records the mutant as infected, and a float `-x` with `x == 0` records undecidable.
 - [ ] On Anvil `feat/chief-and-leads` at `c2a02150`, `chimera run --diff origin/main ./internal/agent` gives every mutant the same status as two runs of Chimera `main` on the same commit (where those two agree), `--verify 200` reports zero disagreements, and the trace phase's median over three runs is at most 1.2 times `main`'s.
-- [ ] A labelled replay: take at least 30 survivors from #218's and #220's PR commits (`refs/pull/<n>/head` history), label each from the commit that cleared it as a new input, a tightened assertion or removed code, run Chimera at the commit before, and record the confusion matrix in `notes.md`. It passes when at least 70% of new-input fixes get `input`, at least 70% of assertion and removed-code fixes get `assertion` or `input` with the "or the code behaves the same" case confirmed by hand, and no more than 25% of the set is `unknown`.
+- [ ] A labelled replay of at least 30 survivors from #218's and #220's PR commits (GitHub keeps them: 33 and 23). The labelling rule is fixed before any gap is read: a fix that adds a test function or table case is `input`, one that edits an assertion in an existing test is `assertion`, and one that removes or rewrites the code is `removed`. Each commit's cleared survivors come from running Chimera at the commit before and the commit itself and diffing statuses, matched by file, line and original text rather than stable ID (IDs renumber when a commit edits the declaration). Each survivor is labelled from its fix diff first, then its gap is read at the commit before, and the confusion matrix goes in `notes.md`. It passes when at least 70% of `input` fixes get `input`, at least 70% of `assertion` fixes get `assertion` (or `input` for a one-sided negation, where both fixes are valid), and no more than 25% of the scored survivors are `unknown`. `removed` fixes are reported but not scored.
 - [ ] `--mutant <stable ID>` on an Anvil survivor prints its gap and hint, reusing the cached trace facts.
 
 **Context Files:**
