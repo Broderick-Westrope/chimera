@@ -35,6 +35,11 @@ const (
 	factUndecidable
 	factTrue
 	factFalse
+	// factDecidedTrue and factDecidedFalse are a negation mutant's
+	// condition, on the left of && or ||, going that way when the right
+	// operand let it decide the result.
+	factDecidedTrue
+	factDecidedFalse
 )
 
 // String spells the facts with the runtime's letters, for the cache.

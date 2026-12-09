@@ -13,9 +13,11 @@ const RuntimeFileName = "zz_chimera_runtime.go"
 const Prefix = "_chimera"
 
 // FactKinds are the trace facts besides reach: the mutant changed the value
-// at its site (infected), the recorder couldn't tell (undecidable), and the
-// effective outcome of a negation mutant's condition (true, false).
-const FactKinds = "iutf"
+// at its site (infected), the recorder couldn't tell (undecidable), which
+// way a negation mutant's condition went (true, false), and, for one on the
+// left of && or ||, which way it went when the right operand let that
+// decide the result (True, False).
+const FactKinds = "iutfTF"
 
 // Environment variables the runtime reads.
 const (
@@ -67,9 +69,8 @@ var _chimeraReached = _chimeraOpen("CHIMERA_REACHED")
 
 var _chimeraSeen [WORDS]uint32
 
-// _chimeraFacts holds one bitmap per fact kind: infected, undecidable,
-// saw true, saw false.
-var _chimeraFacts [4][WORDS]uint32
+// _chimeraFacts holds one bitmap per letter of "iutfTF".
+var _chimeraFacts [6][WORDS]uint32
 
 var _chimeraReachedOnce uint32
 
@@ -122,7 +123,7 @@ func _chimeraFact(kind, id int) {
 	if _chimeraatomic.OrUint32(&_chimeraFacts[kind][id/32], bit)&bit != 0 {
 		return
 	}
-	line := append(make([]byte, 0, 14), "iutf"[kind], ' ')
+	line := append(make([]byte, 0, 14), "iutfTF"[kind], ' ')
 	line = _chimerastrconv.AppendInt(line, int64(id), 10)
 	_, _ = _chimeraTrace.Write(append(line, '\n'))
 }
@@ -253,6 +254,85 @@ func _chimeraRecCmp(boundary, negation int, orig, boundaryMutated bool) {
 		_chimeraFact(0, boundary)
 	}
 	_chimeraRecOutcome(negation, orig)
+}
+
+// _chimeraLogic, _chimeraAndL, _chimeraAndR, _chimeraOrL and _chimeraOrR
+// rewrite A && B as _chimeraLogic(id, _chimeraAndL(id, n, A) &&
+// _chimeraAndR(id, n, B)), and || alike. With the mutant on, each negates
+// its operand, so the whole is !(!A && !B), which is A || B and evaluates B
+// only when A is false, as || does. While tracing, the operand helpers
+// record whether the mutant changed the result and, for the negation
+// mutant n in A (0 when there is none), whether its flip could change it.
+func _chimeraLogic[T ~bool](id int, b T) T {
+	if _chimeraHit1(id) == 1 {
+		return !b
+	}
+	return b
+}
+
+func _chimeraAndL[T ~bool](id, n int, a T) T {
+	if h := _chimeraHit1(id); h != 0 {
+		if h == 1 {
+			return !a
+		}
+		if !a {
+			_chimeraLogicFacts(1, id, 1, n)
+		}
+	}
+	return a
+}
+
+func _chimeraAndR[T ~bool](id, n int, b T) T {
+	if h := _chimeraHit1(id); h != 0 {
+		if h == 1 {
+			return !b
+		}
+		if b {
+			_chimeraLogicFacts(-1, 0, 4, n)
+		} else {
+			_chimeraLogicFacts(0, id, -1, 0)
+		}
+	}
+	return b
+}
+
+func _chimeraOrL[T ~bool](id, n int, a T) T {
+	if h := _chimeraHit1(id); h != 0 {
+		if h == 1 {
+			return !a
+		}
+		if a {
+			_chimeraLogicFacts(1, id, 1, n)
+		}
+	}
+	return a
+}
+
+func _chimeraOrR[T ~bool](id, n int, b T) T {
+	if h := _chimeraHit1(id); h != 0 {
+		if h == 1 {
+			return !b
+		}
+		if b {
+			_chimeraLogicFacts(0, id, -1, 0)
+		} else {
+			_chimeraLogicFacts(-1, 0, 5, n)
+		}
+	}
+	return b
+}
+
+// _chimeraLogicFacts records one fact for a logical mutant and one for the
+// negation mutant on its left; a negative kind records nothing.
+//
+//go:noinline
+func _chimeraLogicFacts(kind, id, negKind, n int) {
+	if kind >= 0 {
+		_chimeraFact(kind, id)
+	}
+	if negKind >= 0 {
+		_chimeraFact(negKind, n)
+	}
 }
 
 type _chimeraInteger interface {

@@ -374,9 +374,17 @@ func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span
 			to = token.LAND
 		}
 		id := ids(site, to)[0]
-		fmt.Fprintf(&e.out, "%sNot(%d, %sNot(%d, ", Prefix, id, Prefix, id)
+		side := "And"
+		if n.Op == token.LOR {
+			side = "Or"
+		}
+		neg := 0
+		if site.Logical == mutation.LogicalNone {
+			neg = leftNegation(n, children)
+		}
+		fmt.Fprintf(&e.out, "%sLogic(%d, %s%sL(%d, %d, ", Prefix, id, Prefix, side, id, neg)
 		e.node(n.X, children)
-		fmt.Fprintf(&e.out, ") %s %sNot(%d, ", n.Op, Prefix, id)
+		fmt.Fprintf(&e.out, ") %s %s%sR(%d, %d, ", n.Op, Prefix, side, id, neg)
 		e.node(n.Y, children)
 		e.out.WriteString("))")
 		return "logical", true
@@ -493,6 +501,22 @@ func (e *emitter) assign(site *mutation.Site, n *ast.AssignStmt, children []span
 	stmt(n.Tok)
 	e.out.WriteString(" }")
 	return "stmt-if", true
+}
+
+// leftNegation is the ID of the negation mutant of the comparison that is
+// the left operand of n, through parentheses and !, or 0 when there is none
+// in the rewrite.
+func leftNegation(n *ast.BinaryExpr, children []span) int {
+	for _, c := range children {
+		if c.site.LogicalParent == n && c.site.Logical == mutation.LogicalLeft {
+			for _, m := range c.site.Mutants {
+				if m.Operator == mutation.ConditionalsNegation && m.Status != mutation.NotViable {
+					return m.ID
+				}
+			}
+		}
+	}
+	return 0
 }
 
 // boolConversion returns the opening of a conversion to the comparison's

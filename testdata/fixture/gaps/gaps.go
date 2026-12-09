@@ -29,3 +29,15 @@ func Flip(x float64) float64 { return -x }
 
 // Times's mutant divides by b, which the tests make zero.
 func Times(a, b int) int { return a * b }
+
+// Guard's comparison only decides when ok is true, which no test has.
+func Guard(p *int, ok bool) bool { return p != nil && ok }
+
+// Pair's only test short-circuits, so whether || would differ is unknown.
+func Pair(a, b bool) bool { return a && b }
+
+// Chain's first two comparisons sit inside a nested &&.
+func Chain(a, b, c int) bool { return a > 0 && b > 0 && c > 0 }
+
+// Inverse's comparison sits under a ! on the left of &&.
+func Inverse(a, b int, ok bool) bool { return !(a == b) && ok }

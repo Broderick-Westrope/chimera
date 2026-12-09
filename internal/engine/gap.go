@@ -14,6 +14,16 @@ import (
 // the trace saw of it.
 func (e *engine) classifyGaps() {
 	for _, pr := range e.runs {
+		// logical holds the && and || the schemata rewrote, whose helpers
+		// record what the comparison on their left decided.
+		logical := map[ast.Node]bool{}
+		for _, s := range pr.sites {
+			for _, m := range s.Mutants {
+				if m.Form == "logical" && m.Engine == mutation.EngineSchemata {
+					logical[s.Node] = true
+				}
+			}
+		}
 		for _, s := range pr.sites {
 			for _, m := range s.Mutants {
 				if m.Status != mutation.Lived {
@@ -23,7 +33,7 @@ func (e *engine) classifyGaps() {
 					m.Gap = mutation.GapUnknown
 					continue
 				}
-				classify(m, pr.reach[m.ID], pr.facts[m.ID])
+				classify(m, pr.reach[m.ID], pr.facts[m.ID], logical)
 			}
 		}
 	}
@@ -31,7 +41,7 @@ func (e *engine) classifyGaps() {
 
 // classify sets m's gap, hint and infecting tests from the tests that
 // reached it and what each one's trace saw.
-func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts) {
+func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, logical map[ast.Node]bool) {
 	seen := func(f testFacts) bool {
 		for _, t := range reached {
 			if facts[t]&f != 0 {
@@ -54,29 +64,26 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts) 
 
 	switch {
 	case m.Operator == mutation.ConditionalsNegation:
-		sawTrue, sawFalse := seen(factTrue), seen(factFalse)
-		cond := source(m.Site.File, m.Site.Node)
-		if sawTrue && sawFalse {
-			m.Gap = mutation.GapAssertion
-			m.InfectedBy = append([]string{}, reached...)
-			slices.Sort(m.InfectedBy)
-			m.Hint = fmt.Sprintf("%s ran this with `%s` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", tests(m.InfectedBy), cond)
-			return
-		}
-		if seen(factUndecidable) {
-			return
-		}
-		missing := "true or false"
-		if sawTrue {
-			missing = "false"
-		} else if sawFalse {
-			missing = "true"
-		}
-		m.Gap = mutation.GapInput
-		m.Hint = fmt.Sprintf("no test runs this with `%s` %s: add one, or the code behaves the same there", cond, missing)
+		classifyNegation(m, reached, seen, logical)
 		return
 
 	case m.Operator == mutation.InvertLogical:
+		n := m.Site.Node.(*ast.BinaryExpr)
+		a, b := "true", "false"
+		if n.Op == token.LOR {
+			a, b = b, a
+		}
+		hint := fmt.Sprintf("no test runs this with `%s` %s and `%s` %s: add one, or the code behaves the same there", source(m.Site.File, n.X), a, source(m.Site.File, n.Y), b)
+		if infected := with(factInfected); len(infected) > 0 {
+			m.Gap = mutation.GapAssertion
+			m.InfectedBy = infected
+			m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, or the code is redundant", tests(infected))
+			return
+		}
+		m.Hint = hint
+		if !seen(factUndecidable) {
+			m.Gap = mutation.GapInput
+		}
 		return
 
 	case m.Form == "branch", m.Form == "stmt-if" && m.Site.Kind == mutation.KindIncDec:
@@ -101,6 +108,11 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts) 
 		m.Gap = mutation.GapAssertion
 		m.InfectedBy = infected
 		m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, or the code is redundant", tests(infected))
+		if m.Operator == mutation.ConditionalsBoundary && m.Site.Logical == mutation.LogicalLeft {
+			// The comparison's change only matters when the right operand
+			// lets the left decide, which the trace can't see for it.
+			m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, add a case with %s, or the code is redundant", tests(infected), decidingSibling(m.Site))
+		}
 		return
 	}
 	if seen(factUndecidable) {
@@ -108,6 +120,65 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts) 
 	}
 	m.Gap = mutation.GapInput
 	m.Hint = "no test runs this " + inputCondition(m) + ": add one, or the code behaves the same there"
+}
+
+// classifyNegation gives a negation mutant its gap from which ways its
+// condition went where flipping it could change the decision.
+func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts) bool, logical map[ast.Node]bool) {
+	site := m.Site
+	cond := source(site.File, site.Node)
+	sawTrue, sawFalse, undecidable := seen(factTrue), seen(factFalse), false
+	sibling := ""
+	switch site.Logical {
+	case mutation.LogicalNested:
+		return
+	case mutation.LogicalLeft:
+		if !logical[site.LogicalParent] {
+			return
+		}
+		sawTrue, sawFalse, undecidable = seen(factDecidedTrue), seen(factDecidedFalse), seen(factUndecidable)
+		if site.LogicalInverted {
+			sawTrue, sawFalse = sawFalse, sawTrue
+		}
+		sibling = decidingSibling(site)
+	}
+	if sawTrue && sawFalse {
+		m.Gap = mutation.GapAssertion
+		m.InfectedBy = append([]string{}, reached...)
+		slices.Sort(m.InfectedBy)
+		m.Hint = fmt.Sprintf("%s ran this with `%s` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", tests(m.InfectedBy), cond)
+		return
+	}
+	if undecidable {
+		return
+	}
+	m.Gap = mutation.GapInput
+	missing := "true or false"
+	switch {
+	case sawTrue:
+		missing = "false"
+	case sawFalse:
+		missing = "true"
+	case sibling != "":
+		m.Hint = fmt.Sprintf("no test runs this with %s: add one, or the code behaves the same there", sibling)
+		return
+	}
+	if sibling != "" {
+		m.Hint = fmt.Sprintf("no test runs this with `%s` %s and %s: add one, or the code behaves the same there", cond, missing, sibling)
+		return
+	}
+	m.Hint = fmt.Sprintf("no test runs this with `%s` %s: add one, or the code behaves the same there", cond, missing)
+}
+
+// decidingSibling is the right operand of the && or || a site is the left
+// operand of, with the value that lets the left decide the result.
+func decidingSibling(s *mutation.Site) string {
+	p := s.LogicalParent
+	want := "true"
+	if p.Op == token.LOR {
+		want = "false"
+	}
+	return fmt.Sprintf("`%s` %s", source(s.File, p.Y), want)
 }
 
 // inputCondition says, in source terms, what input would make the mutant

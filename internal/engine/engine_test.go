@@ -114,13 +114,20 @@ func TestFixtureGaps(t *testing.T) {
 		infectedBy []string
 	}
 	cases := map[string]want{
-		"gaps/gaps.go:Over:CONDITIONALS_BOUNDARY#1": {mutation.Lived, mutation.GapInput, "no test runs this with `x` equal to `limit`: add one, or the code behaves the same there", nil},
-		"gaps/gaps.go:Over:CONDITIONALS_NEGATION#1": {mutation.Killed, "", "", nil},
-		"gaps/gaps.go:Scale:ARITHMETIC_BASE#1":      {mutation.Lived, mutation.GapAssertion, "TestScale changed this value and passed: assert on what it affects, or the code is redundant", []string{"TestScale"}},
-		"gaps/gaps.go:Name:CONDITIONALS_NEGATION#1": {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` true: add one, or the code behaves the same there", nil},
-		"gaps/gaps.go:Sign:CONDITIONALS_NEGATION#1": {mutation.Lived, mutation.GapAssertion, "TestSign ran this with `x == 0` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", []string{"TestSign"}},
-		"gaps/gaps.go:Flip:INVERT_NEGATIVES#1":      {mutation.Lived, mutation.GapUnknown, "", nil},
-		"gaps/gaps.go:Times:ARITHMETIC_BASE#1":      {mutation.Killed, "", "", nil},
+		"gaps/gaps.go:Over:CONDITIONALS_BOUNDARY#1":    {mutation.Lived, mutation.GapInput, "no test runs this with `x` equal to `limit`: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Over:CONDITIONALS_NEGATION#1":    {mutation.Killed, "", "", nil},
+		"gaps/gaps.go:Scale:ARITHMETIC_BASE#1":         {mutation.Lived, mutation.GapAssertion, "TestScale changed this value and passed: assert on what it affects, or the code is redundant", []string{"TestScale"}},
+		"gaps/gaps.go:Name:CONDITIONALS_NEGATION#1":    {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` true: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Sign:CONDITIONALS_NEGATION#1":    {mutation.Lived, mutation.GapAssertion, "TestSign ran this with `x == 0` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", []string{"TestSign"}},
+		"gaps/gaps.go:Flip:INVERT_NEGATIVES#1":         {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Times:ARITHMETIC_BASE#1":         {mutation.Killed, "", "", nil},
+		"gaps/gaps.go:Guard:CONDITIONALS_NEGATION#1":   {mutation.Lived, mutation.GapInput, "no test runs this with `ok` true: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Guard:INVERT_LOGICAL#1":          {mutation.Killed, "", "", nil},
+		"gaps/gaps.go:Pair:INVERT_LOGICAL#1":           {mutation.Lived, mutation.GapUnknown, "no test runs this with `a` true and `b` false: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#1":   {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#2":   {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Inverse:CONDITIONALS_NEGATION#1": {mutation.Lived, mutation.GapInput, "no test runs this with `a == b` true and `ok` true: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#3":   {mutation.Lived, mutation.GapInput, "no test runs this with `c > 0` false: add one, or the code behaves the same there", nil},
 	}
 	byID := map[string]*mutation.Mutant{}
 	for _, m := range rep.Mutants {

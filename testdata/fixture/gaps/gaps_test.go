@@ -33,3 +33,22 @@ func TestTimes(t *testing.T) {
 		t.Fatal("Times")
 	}
 }
+
+func TestGuard(t *testing.T) {
+	x := 1
+	if Guard(&x, false) {
+		t.Fatal("Guard")
+	}
+}
+
+func TestPair(t *testing.T) {
+	_ = Pair(false, true)
+}
+
+func TestChain(t *testing.T) {
+	_ = Chain(1, 1, 1)
+}
+
+func TestInverse(t *testing.T) {
+	_ = Inverse(1, 2, true)
+}
