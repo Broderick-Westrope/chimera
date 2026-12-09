@@ -179,6 +179,21 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		m.Hint = "no test runs this with " + missing + addOne
 		return
 
+	case m.Operator == mutation.NilError:
+		if infected := with(factInfected); len(infected) > 0 {
+			m.Gap = mutation.GapPropagation
+			m.InfectedBy = infected
+			m.Hint = names(infected) + " got nil in place of a non-nil error here" + unseen(len(infected))
+			return
+		}
+		failing := "is non-nil"
+		if _, ok := site.Node.(*ast.CallExpr); ok {
+			failing = "fails"
+		}
+		m.Gap = mutation.GapInput
+		m.Hint = fmt.Sprintf("no test returns a non-nil error here: add a case where `%s` %s", source(site.File, site.Node), failing) + behavesSame
+		return
+
 	case alwaysInfects(m):
 		m.Gap = mutation.GapPropagation
 		m.InfectedBy = slices.Sorted(slices.Values(reached))

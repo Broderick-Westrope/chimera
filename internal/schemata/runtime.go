@@ -583,6 +583,21 @@ func _chimeraNot[T ~bool](id int, b T) T {
 	return b
 }
 
+// _chimeraNilErr returns nil in place of err when its mutant is on. It
+// isn't generic, so a typed nil pointer passed in has already become a
+// non-nil error, and the mutant still returns a nil one.
+func _chimeraNilErr(id int, err error) error {
+	if h := _chimeraHit1(id); h != 0 {
+		if h == 1 {
+			return nil
+		}
+		if err != nil {
+			_chimeraFact(_chimeraKindInfected, id)
+		}
+	}
+	return err
+}
+
 func _chimeraNeg[T _chimeraNumber](id int, x T) T {
 	if h := _chimeraHit1(id); h != 0 {
 		if h == 1 {
@@ -954,6 +969,13 @@ func _chimeraNot[T ~bool](id int, b T) T {
 		return !b
 	}
 	return b
+}
+
+func _chimeraNilErr(id int, err error) error {
+	if _chimeraHit1(id) == 1 {
+		return nil
+	}
+	return err
 }
 
 func _chimeraNeg[T _chimeraNumber](id int, x T) T {

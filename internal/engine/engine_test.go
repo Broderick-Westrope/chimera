@@ -13,8 +13,9 @@ import (
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
 )
 
-// TestFixtureEnginesAgree runs the whole pipeline on the fixture module and
-// re-judges every mutant with the classic engine.
+// TestFixtureEnginesAgree runs the whole pipeline on the fixture module,
+// with every operator on, and re-judges every mutant with the classic
+// engine.
 func TestFixtureEnginesAgree(t *testing.T) {
 	if testing.Short() {
 		t.Skip("rebuilds the fixture once per mutant")
@@ -24,10 +25,11 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep, err := engine.Run(context.Background(), engine.Config{
-		Dir:      dir,
-		Patterns: []string{"./..."},
-		Verify:   1000,
-		NoCache:  true,
+		Dir:       dir,
+		Patterns:  []string{"./..."},
+		Operators: allOperators(),
+		Verify:    1000,
+		NoCache:   true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -41,13 +43,24 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		if m.Status == mutation.Flaky {
 			t.Errorf("%s is FLAKY: %s", m.StableID, m.Reason)
 		}
-		expectedClassic := m.Site.Func == "Ratio" || (m.Site.Func == "Forever" && m.Operator == mutation.InvertLoopCtrl)
+		expectedClassic := (m.Site.Func == "Ratio" && m.Operator == mutation.ArithmeticBase) || (m.Site.Func == "Forever" && m.Operator == mutation.InvertLoopCtrl)
 		if (m.Engine == mutation.EngineClassic) != expectedClassic {
 			t.Errorf("%s: engine %s (%s)", m.StableID, m.Engine, m.Reason)
 		}
 	}
 	if rep.Verified == 0 {
 		t.Fatal("nothing was verified")
+	}
+	forms := map[string]bool{}
+	for _, m := range rep.Mutants {
+		if m.Engine == mutation.EngineSchemata {
+			forms[m.Operator.String()+"/"+m.Form] = true
+		}
+	}
+	for _, form := range []string{"NIL_ERROR/nil-error"} {
+		if !forms[form] {
+			t.Errorf("no schemata mutant uses the form %s", form)
+		}
 	}
 
 	want := map[string]mutation.Status{
@@ -79,6 +92,13 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		"calc/calc.go:Forever:INVERT_LOOPCTRL#1":        mutation.NotViable,
 		"calc/calc.go:Fused:ARITHMETIC_BASE#1":          mutation.Killed,
 		"calc/calc.go:Labelled:INVERT_LOOPCTRL#1":       mutation.Killed,
+
+		"gooperators/nilerr.go:Parse:NIL_ERROR#1":    mutation.Killed,
+		"gooperators/nilerr.go:Atoi:NIL_ERROR#1":     mutation.Lived,
+		"gooperators/nilerr.go:Fetch:NIL_ERROR#1":    mutation.Killed,
+		"gooperators/nilerr.go:Lookup:NIL_ERROR#1":   mutation.Killed,
+		"gooperators/nilerr.go:Positive:NIL_ERROR#1": mutation.Lived,
+		"gooperators/check.go:Check:NIL_ERROR#1":     mutation.Lived,
 	}
 	for id, status := range want {
 		m := byID[id]
@@ -365,5 +385,71 @@ func TestJudgeTestsRestrictsJudging(t *testing.T) {
 	}
 	if want := "chimera: example.com/m/p: judging with 1 of its 2 tests, which reach 2 of its 3 mutants\n"; !strings.Contains(log.String(), want) {
 		t.Errorf("missing %q in:\n%s", want, log.String())
+	}
+}
+
+func allOperators() map[mutation.Operator]bool {
+	enabled := map[mutation.Operator]bool{}
+	for _, op := range mutation.AllOperators() {
+		enabled[op] = true
+	}
+	return enabled
+}
+
+// TestFixtureGoOperators checks the Go operators' verdicts and what the
+// trace says let each survivor live.
+func TestFixtureGoOperators(t *testing.T) {
+	var log lockedBuilder
+	dir, err := filepath.Abs("../../testdata/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := engine.Run(context.Background(), engine.Config{
+		Dir:       dir,
+		Patterns:  []string{"./gooperators"},
+		Operators: allOperators(),
+		NoCache:   true,
+		Log:       &log,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Warnings) > 0 {
+		t.Errorf("warnings: %v", rep.Warnings)
+	}
+	if !strings.Contains(log.String(), "chimera: 0 killed mutants had no traced execution that could kill them\n") {
+		t.Errorf("the trace missed a kill:\n%s", log.String())
+	}
+	type want struct {
+		status     mutation.Status
+		gap        mutation.Gap
+		hint       string
+		infectedBy []string
+	}
+	cases := map[string]want{
+		"gooperators/nilerr.go:Parse:NIL_ERROR#1":    {mutation.Killed, "", "", nil},
+		"gooperators/nilerr.go:Atoi:NIL_ERROR#1":     {mutation.Lived, mutation.GapInput, "no test returns a non-nil error here: add a case where `err` is non-nil, or the code behaves the same there", nil},
+		"gooperators/nilerr.go:Run:NIL_ERROR#1":      {mutation.Killed, "", "", nil},
+		"gooperators/nilerr.go:Fetch:NIL_ERROR#1":    {mutation.Killed, "", "", nil},
+		"gooperators/nilerr.go:Lookup:NIL_ERROR#1":   {mutation.Killed, "", "", nil},
+		"gooperators/nilerr.go:Positive:NIL_ERROR#1": {mutation.Lived, mutation.GapInput, "no test returns a non-nil error here: add a case where `Check(n)` fails, or the code behaves the same there", nil},
+		"gooperators/check.go:Check:NIL_ERROR#1":     {mutation.Lived, mutation.GapPropagation, "TestCheck got nil in place of a non-nil error here, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)", []string{"TestCheck"}},
+	}
+	byID := map[string]*mutation.Mutant{}
+	for _, m := range rep.Mutants {
+		byID[m.StableID] = m
+	}
+	for id, w := range cases {
+		m := byID[id]
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Engine != mutation.EngineSchemata {
+			t.Errorf("%s: engine %s (%s)", id, m.Engine, m.Reason)
+		}
+		if m.Status != w.status || m.Gap != w.gap || m.Hint != w.hint || !slices.Equal(m.InfectedBy, w.infectedBy) {
+			t.Errorf("%s:\ngot  %s %q %q %v\nwant %s %q %q %v", id, m.Status, m.Gap, m.Hint, m.InfectedBy, w.status, w.gap, w.hint, w.infectedBy)
+		}
 	}
 }

@@ -271,6 +271,14 @@ func ids(s *mutation.Site, tos ...token.Token) []int {
 	return out
 }
 
+// onlyID is the ID of a site's one mutant, 0 when it is not viable.
+func onlyID(s *mutation.Site) int {
+	if m := s.Mutants[0]; m.Status != mutation.NotViable {
+		return m.ID
+	}
+	return 0
+}
+
 // replaces reports whether the mutant swaps its site's token for to.
 func replaces(m *mutation.Mutant, to token.Token) bool {
 	return len(m.Edits) == 1 && m.Edits[0].Text == to.String()
@@ -317,6 +325,13 @@ var assignHelpers = map[token.Token]struct {
 // reason in place of the form.
 func (e *emitter) emitSite(s span, children []span) (string, bool) {
 	site := s.site
+	switch site.Kind {
+	case mutation.KindNilError:
+		fmt.Fprintf(&e.out, "%sNilErr(%d, ", Prefix, onlyID(site))
+		e.node(site.Node, children)
+		e.out.WriteString(")")
+		return "nil-error", true
+	}
 	switch n := site.Node.(type) {
 	case *ast.BinaryExpr:
 		return e.binary(site, n, children)

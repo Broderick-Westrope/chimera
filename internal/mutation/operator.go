@@ -6,9 +6,9 @@ import (
 	"strings"
 )
 
-// Operator is a family of token replacements. The names and replacements
-// match gremlins', so a verdict from one tool can be compared with the
-// other's.
+// Operator is a family of mutants. The token replacements' names and
+// replacements match gremlins', so a verdict from one tool can be compared
+// with the other's.
 type Operator int
 
 const (
@@ -23,6 +23,8 @@ const (
 	InvertLoopCtrl
 	InvertNegatives
 	RemoveSelfAssignments
+	// NilError returns nil in place of an error.
+	NilError
 )
 
 var operatorNames = map[Operator]string{
@@ -37,6 +39,7 @@ var operatorNames = map[Operator]string{
 	InvertLoopCtrl:           "INVERT_LOOPCTRL",
 	InvertNegatives:          "INVERT_NEGATIVES",
 	RemoveSelfAssignments:    "REMOVE_SELF_ASSIGNMENTS",
+	NilError:                 "NIL_ERROR",
 }
 
 func (o Operator) String() string {
@@ -44,6 +47,18 @@ func (o Operator) String() string {
 		return name
 	}
 	return fmt.Sprintf("Operator(%d)", int(o))
+}
+
+// AllOperators lists every operator in a fixed order: the defaults, then
+// the Go operators.
+func AllOperators() []Operator {
+	return append(DefaultOperators(), GoOperators()...)
+}
+
+// GoOperators are the operators aimed at mistakes in Go that token swaps
+// can't express. They're off unless asked for.
+func GoOperators() []Operator {
+	return []Operator{NilError}
 }
 
 // DefaultOperators are the operators a run uses unless told otherwise:

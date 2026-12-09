@@ -2,6 +2,7 @@ package schemata_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"os"
@@ -17,42 +18,57 @@ import (
 
 func TestFixtureRewriteCompiles(t *testing.T) {
 	prog, sites := loadFixture(t)
-	dir := prog.ModuleDir
-	res, err := schemata.Rewrite(prog, prog.Packages[0], sites, nil, maxID(sites))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Only these sites may fall back: a float constant can't be evaluated
-	// at run time exactly, and a continue turned into break in Forever
-	// makes it miss a return.
-	for s, reason := range res.Fallback {
-		if s.Func == "Ratio" || (s.Func == "Forever" && s.Kind == mutation.KindBranch) {
-			continue
+	overlays := map[string]map[string]string{"judge": {}, "trace": {}}
+	tmp := t.TempDir()
+	forms := map[string]bool{}
+	for i, pkg := range prog.Packages {
+		res, err := schemata.Rewrite(prog, pkg, sites, nil, maxID(sites))
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Errorf("fell back at %s: %s", s.Position(), reason)
-	}
-	overlays := map[string]map[string][]byte{"judge": res.Overlay, "trace": res.TraceOverlay}
-	for name, files := range overlays {
-		t.Run(name, func(t *testing.T) {
-			overlay := map[string]map[string]string{"Replace": {}}
-			tmp := t.TempDir()
+		// Only these sites may fall back: a float constant can't be
+		// evaluated at run time exactly, and a continue turned into break
+		// in Forever makes it miss a return.
+		for s, reason := range res.Fallback {
+			if (s.Func == "Ratio" && s.Kind == mutation.KindBinary) || (s.Func == "Forever" && s.Kind == mutation.KindBranch) {
+				continue
+			}
+			t.Errorf("fell back at %s: %s", s.Position(), reason)
+		}
+		for _, s := range sites {
+			for _, m := range s.Mutants {
+				if s.File.Pkg == pkg && m.Form != "" {
+					forms[m.Operator.String()+"/"+m.Form] = true
+				}
+			}
+		}
+		for name, files := range map[string]map[string][]byte{"judge": res.Overlay, "trace": res.TraceOverlay} {
 			for path, src := range files {
-				p := filepath.Join(tmp, filepath.Base(path))
+				p := filepath.Join(tmp, fmt.Sprintf("%s-%d-%s", name, i, filepath.Base(path)))
 				if err := os.WriteFile(p, src, 0o644); err != nil {
 					t.Fatal(err)
 				}
-				overlay["Replace"][path] = p
+				overlays[name][path] = p
 				if orig, err := os.ReadFile(path); err == nil {
 					checkLines(t, path, orig, src)
 				}
 			}
-			data, _ := json.Marshal(overlay)
-			ov := filepath.Join(tmp, "overlay.json")
+		}
+	}
+	for _, form := range []string{"NIL_ERROR/nil-error"} {
+		if !forms[form] {
+			t.Errorf("no mutant uses the form %s", form)
+		}
+	}
+	for name, files := range overlays {
+		t.Run(name, func(t *testing.T) {
+			data, _ := json.Marshal(map[string]map[string]string{"Replace": files})
+			ov := filepath.Join(tmp, name+"-overlay.json")
 			if err := os.WriteFile(ov, data, 0o644); err != nil {
 				t.Fatal(err)
 			}
 			cmd := exec.Command("go", "test", "-count=1", "-overlay", ov, "./...")
-			cmd.Dir = dir
+			cmd.Dir = prog.ModuleDir
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("go test with the overlay: %v\n%s", err, out)
@@ -66,26 +82,28 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 // were before tracing recorded facts.
 func TestJudgeRuntimeHasNoRecorders(t *testing.T) {
 	prog, sites := loadFixture(t)
-	res, err := schemata.Rewrite(prog, prog.Packages[0], sites, nil, maxID(sites))
-	if err != nil {
-		t.Fatal(err)
-	}
-	runtimePath := filepath.Join(prog.Packages[0].Dir, schemata.RuntimeFileName)
-	judge, trace := string(res.Overlay[runtimePath]), string(res.TraceOverlay[runtimePath])
-	if judge == "" || trace == "" {
-		t.Fatal("no runtime in the overlays")
-	}
-	for _, recorder := range []string{"_chimeraRec", "_chimeraFact"} {
-		if strings.Contains(judge, recorder) {
-			t.Errorf("the judge runtime calls %s", recorder)
+	for _, pkg := range prog.Packages {
+		res, err := schemata.Rewrite(prog, pkg, sites, nil, maxID(sites))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !strings.Contains(trace, recorder) {
-			t.Errorf("the trace runtime doesn't call %s", recorder)
+		runtimePath := filepath.Join(pkg.Dir, schemata.RuntimeFileName)
+		judge, trace := string(res.Overlay[runtimePath]), string(res.TraceOverlay[runtimePath])
+		if judge == "" || trace == "" {
+			t.Fatalf("%s: no runtime in the overlays", pkg.Path)
 		}
-	}
-	for path, src := range res.Overlay {
-		if path != runtimePath && string(res.TraceOverlay[path]) != string(src) {
-			t.Errorf("%s differs between the judge and trace overlays", path)
+		for _, recorder := range []string{"_chimeraRec", "_chimeraFact"} {
+			if strings.Contains(judge, recorder) {
+				t.Errorf("%s: the judge runtime calls %s", pkg.Path, recorder)
+			}
+			if !strings.Contains(trace, recorder) {
+				t.Errorf("%s: the trace runtime doesn't call %s", pkg.Path, recorder)
+			}
+		}
+		for path, src := range res.Overlay {
+			if path != runtimePath && string(res.TraceOverlay[path]) != string(src) {
+				t.Errorf("%s differs between the judge and trace overlays", path)
+			}
 		}
 	}
 }
@@ -100,7 +118,11 @@ func loadFixture(t *testing.T) (*mutation.Program, []*mutation.Site) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return prog, mutation.Find(prog, mutation.FindConfig{})
+	enabled := map[mutation.Operator]bool{}
+	for _, op := range mutation.AllOperators() {
+		enabled[op] = true
+	}
+	return prog, mutation.Find(prog, mutation.FindConfig{Operators: enabled})
 }
 
 func maxID(sites []*mutation.Site) int {

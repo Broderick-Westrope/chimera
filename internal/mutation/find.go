@@ -137,6 +137,10 @@ func replacementsFor(tok token.Token, unary bool, n ast.Node) []replacement {
 }
 
 func (f *finder) visit(n ast.Node) {
+	if r, ok := n.(*ast.ReturnStmt); ok {
+		f.visitReturn(r)
+		return
+	}
 	tok, unary, ok := operatorOf(n)
 	if !ok {
 		return
@@ -177,8 +181,7 @@ func (f *finder) visit(n ast.Node) {
 	}
 
 	site.ClassicOnly = f.classicOnly(n)
-	pos := site.Position()
-	inLines := f.cfg.Lines == nil || f.cfg.Lines(f.file.Path, pos.Line)
+	inLines := f.inLines(site.Position().Line)
 	for i, r := range reps {
 		_, included := f.cfg.IncludeIDs[stableIDs[i]]
 		if !f.enabled(r.op) || (!inLines && !included) {
@@ -196,6 +199,83 @@ func (f *finder) visit(n ast.Node) {
 	if len(site.Mutants) > 0 {
 		f.sites = append(f.sites, site)
 	}
+}
+
+// nilErrorPrefix and nilErrorSuffix wrap an error expression in the
+// classic form of NIL_ERROR, which still evaluates the expression, so
+// every variable and import it uses stays used.
+const (
+	nilErrorPrefix = "func(error) error { return nil }("
+	nilErrorSuffix = ")"
+)
+
+// visitReturn makes a NIL_ERROR mutant of each expression the return gives
+// as an error result of its innermost function, other than nil.
+func (f *finder) visitReturn(n *ast.ReturnStmt) {
+	if !f.enabled(NilError) {
+		return
+	}
+	results := f.enclosingResults()
+	// A bare return names no expression, and return f() of a tuple can't
+	// be split.
+	if results == nil || len(n.Results) != results.Len() {
+		return
+	}
+	universeError := types.Universe.Lookup("error")
+	for i, x := range n.Results {
+		if !types.Identical(results.At(i).Type(), universeError.Type()) || f.info.Types[x].IsNil() {
+			continue
+		}
+		site := &Site{File: f.file, Kind: KindNilError, Node: x, OpPos: x.Pos(), Func: f.decl}
+		stableID := f.nextStableID(NilError)
+		inLines := f.inLines(site.Position().Line)
+		_, included := f.cfg.IncludeIDs[stableID]
+		if !inLines && !included {
+			continue
+		}
+		fset := f.file.Pkg.Fset
+		start := fset.Position(x.Pos()).Offset
+		end := fset.Position(x.End()).Offset
+		m := &Mutant{StableID: stableID, Site: site, Operator: NilError, IncludedOnly: !inLines, Edits: []Edit{
+			{Start: start, End: start, Text: nilErrorPrefix},
+			{Start: end, End: end, Text: nilErrorSuffix},
+		}}
+		if scope := f.file.Pkg.Types.Scope().Innermost(x.Pos()); scope != nil {
+			if _, obj := scope.LookupParent("error", x.Pos()); obj != universeError {
+				m.Status = NotViable
+				m.Reason = "error is redeclared here, so the classic form can't name the type"
+			}
+		}
+		site.Mutants = []*Mutant{m}
+		f.sites = append(f.sites, site)
+	}
+}
+
+// enclosingResults are the results of the innermost function holding the
+// node being visited, a function literal included.
+func (f *finder) enclosingResults() *types.Tuple {
+	for i := len(f.stack) - 1; i >= 0; i-- {
+		var t types.Type
+		switch fn := f.stack[i].(type) {
+		case *ast.FuncLit:
+			t = f.info.TypeOf(fn)
+		case *ast.FuncDecl:
+			if obj := f.info.Defs[fn.Name]; obj != nil {
+				t = obj.Type()
+			}
+		default:
+			continue
+		}
+		if sig, ok := t.(*types.Signature); ok {
+			return sig.Results()
+		}
+		return nil
+	}
+	return nil
+}
+
+func (f *finder) inLines(line int) bool {
+	return f.cfg.Lines == nil || f.cfg.Lines(f.file.Path, line)
 }
 
 // logicalPosition says where n, the node being visited, sits among && and

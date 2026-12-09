@@ -42,6 +42,8 @@ const (
 	KindIncDec
 	KindAssign
 	KindBranch
+	// KindNilError is an error expression in a return statement.
+	KindNilError
 )
 
 // Site is one operator in the source that has at least one mutant.
