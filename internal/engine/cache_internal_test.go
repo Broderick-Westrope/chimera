@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/schemata"
 )
 
 func TestReachFor(t *testing.T) {
@@ -73,4 +74,12 @@ func TestReachFor(t *testing.T) {
 			t.Fatal("reused reach with no facts to classify it by")
 		}
 	})
+}
+
+func TestFactLetters(t *testing.T) {
+	for i := range schemata.FactKinds {
+		if got, want := testFacts(1<<i).String(), string(schemata.FactKinds[i]); got != want {
+			t.Errorf("fact %d is %q, the runtime writes %q", i, got, want)
+		}
+	}
 }

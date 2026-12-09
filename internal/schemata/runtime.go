@@ -12,12 +12,16 @@ const RuntimeFileName = "zz_chimera_runtime.go"
 // Prefix starts every identifier the rewrite adds to a package.
 const Prefix = "_chimera"
 
-// FactKinds are the trace facts besides reach: the mutant changed the value
-// at its site (infected), the recorder couldn't tell (undecidable), which
-// way a negation mutant's condition went (true, false), and, for one on the
-// left of && or ||, which way it went when the right operand let that
-// decide the result (True, False).
+// FactKinds are the trace facts besides reach, by the letter the trace file
+// writes each with: the mutant changed the value at its site (infected), the
+// recorder couldn't tell (undecidable), which way a negation mutant's
+// condition went (true, false), and, for one on the left of && or ||, which
+// way it went when the right operand let that decide the result (True,
+// False).
 const FactKinds = "iutfTF"
+
+// factNames name the kinds in FactKinds, in order, in the runtime.
+var factNames = [len(FactKinds)]string{"Infected", "Undecidable", "True", "False", "DecidedTrue", "DecidedFalse"}
 
 // Environment variables the runtime reads.
 const (
@@ -35,9 +39,15 @@ func runtimeSource(pkgName string, maxID int, trace bool) []byte {
 	if trace {
 		helpers = traceHelpers
 	}
+	var kinds strings.Builder
+	for i, name := range factNames {
+		fmt.Fprintf(&kinds, "\t%sKind%s = %d\n", Prefix, name, i)
+	}
 	return []byte(strings.NewReplacer(
 		"PKGNAME", pkgName,
 		"WORDS", fmt.Sprint(maxID/32+1),
+		"FACTKINDS", FactKinds,
+		"KINDCONSTANTS\n", kinds.String(),
 	).Replace(runtimeCommon + helpers))
 }
 
@@ -184,8 +194,15 @@ type _chimeraOrdered interface {
 
 // traceHelpers record, inside the branch an inactive guard already skips,
 // what the trace needs to explain a survivor.
-const traceHelpers = `// _chimeraFacts holds one bitmap per letter of "iutfTF".
-var _chimeraFacts [6][WORDS]uint32
+const traceHelpers = `const _chimeraKinds = "FACTKINDS"
+
+// The index of each kind in _chimeraKinds.
+const (
+KINDCONSTANTS
+)
+
+// _chimeraFacts holds one bitmap per kind.
+var _chimeraFacts [len(_chimeraKinds)][WORDS]uint32
 
 func _chimeraHas(kind, id int) bool {
 	if id <= 0 || id/32 >= len(_chimeraSeen) {
@@ -203,7 +220,7 @@ func _chimeraFact(kind, id int) {
 	if _chimeraatomic.LoadUint32(word)&bit != 0 || _chimeraatomic.OrUint32(word, bit)&bit != 0 {
 		return
 	}
-	line := append(make([]byte, 0, 14), "iutfTF"[kind], ' ')
+	line := append(make([]byte, 0, 14), _chimeraKinds[kind], ' ')
 	line = _chimerastrconv.AppendInt(line, int64(id), 10)
 	_, _ = _chimeraTrace.Write(append(line, '\n'))
 }
@@ -219,28 +236,28 @@ func _chimeraIsInt[T _chimeraNumber]() bool {
 //
 //go:noinline
 func _chimeraRecNum[T _chimeraNumber](id int, orig, mutated T) {
-	if _chimeraHas(0, id) {
+	if _chimeraHas(_chimeraKindInfected, id) {
 		return
 	}
 	if orig != mutated {
 		if orig == orig || mutated == mutated {
-			_chimeraFact(0, id)
+			_chimeraFact(_chimeraKindInfected, id)
 		}
 		return
 	}
 	var zero T
 	if orig == zero && !_chimeraIsInt[T]() {
-		_chimeraFact(1, id)
+		_chimeraFact(_chimeraKindUndecidable, id)
 	}
 }
 
 //go:noinline
 func _chimeraRecAny[T comparable](id int, orig, mutated T) {
-	if _chimeraHas(0, id) {
+	if _chimeraHas(_chimeraKindInfected, id) {
 		return
 	}
 	if orig != mutated {
-		_chimeraFact(0, id)
+		_chimeraFact(_chimeraKindInfected, id)
 	}
 }
 
@@ -250,7 +267,7 @@ func _chimeraRecAny[T comparable](id int, orig, mutated T) {
 func _chimeraRecDiv[T _chimeraNumber](id int, orig, a, b T) {
 	var zero T
 	if b == zero && _chimeraIsInt[T]() {
-		_chimeraFact(0, id)
+		_chimeraFact(_chimeraKindInfected, id)
 		return
 	}
 	_chimeraRecNum(id, orig, a/b)
@@ -261,9 +278,9 @@ func _chimeraRecDiv[T _chimeraNumber](id int, orig, a, b T) {
 //go:noinline
 func _chimeraRecOutcome(id int, v bool) {
 	if v {
-		_chimeraFact(2, id)
+		_chimeraFact(_chimeraKindTrue, id)
 	} else {
-		_chimeraFact(3, id)
+		_chimeraFact(_chimeraKindFalse, id)
 	}
 }
 
@@ -273,7 +290,7 @@ func _chimeraRecOutcome(id int, v bool) {
 //go:noinline
 func _chimeraRecCmp(boundary, negation int, orig, boundaryMutated bool) {
 	if orig != boundaryMutated {
-		_chimeraFact(0, boundary)
+		_chimeraFact(_chimeraKindInfected, boundary)
 	}
 	_chimeraRecOutcome(negation, orig)
 }
@@ -298,7 +315,8 @@ func _chimeraAndL[T ~bool](id, n int, a T) T {
 			return !a
 		}
 		if !a {
-			_chimeraLogicFacts(1, id, 1, n)
+			_chimeraFact(_chimeraKindUndecidable, id)
+			_chimeraFact(_chimeraKindUndecidable, n)
 		}
 	}
 	return a
@@ -310,9 +328,9 @@ func _chimeraAndR[T ~bool](id, n int, b T) T {
 			return !b
 		}
 		if b {
-			_chimeraLogicFacts(-1, 0, 4, n)
+			_chimeraFact(_chimeraKindDecidedTrue, n)
 		} else {
-			_chimeraLogicFacts(0, id, -1, 0)
+			_chimeraFact(_chimeraKindInfected, id)
 		}
 	}
 	return b
@@ -324,7 +342,8 @@ func _chimeraOrL[T ~bool](id, n int, a T) T {
 			return !a
 		}
 		if a {
-			_chimeraLogicFacts(1, id, 1, n)
+			_chimeraFact(_chimeraKindUndecidable, id)
+			_chimeraFact(_chimeraKindUndecidable, n)
 		}
 	}
 	return a
@@ -336,25 +355,12 @@ func _chimeraOrR[T ~bool](id, n int, b T) T {
 			return !b
 		}
 		if b {
-			_chimeraLogicFacts(0, id, -1, 0)
+			_chimeraFact(_chimeraKindInfected, id)
 		} else {
-			_chimeraLogicFacts(-1, 0, 5, n)
+			_chimeraFact(_chimeraKindDecidedFalse, n)
 		}
 	}
 	return b
-}
-
-// _chimeraLogicFacts records one fact for a logical mutant and one for the
-// negation mutant on its left; a negative kind records nothing.
-//
-//go:noinline
-func _chimeraLogicFacts(kind, id, negKind, n int) {
-	if kind >= 0 {
-		_chimeraFact(kind, id)
-	}
-	if negKind >= 0 {
-		_chimeraFact(negKind, n)
-	}
 }
 
 func _chimeraAdd[T _chimeraNumber](id int, a, b T) T {

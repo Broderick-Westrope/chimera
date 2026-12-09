@@ -75,7 +75,7 @@ func TestJudgeRuntimeHasNoRecorders(t *testing.T) {
 	if judge == "" || trace == "" {
 		t.Fatal("no runtime in the overlays")
 	}
-	for _, recorder := range []string{"_chimeraRec", "_chimeraFact", "_chimeraLogicFacts"} {
+	for _, recorder := range []string{"_chimeraRec", "_chimeraFact"} {
 		if strings.Contains(judge, recorder) {
 			t.Errorf("the judge runtime calls %s", recorder)
 		}
