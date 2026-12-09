@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -231,5 +232,26 @@ func TestLogicalPosition(t *testing.T) {
 				t.Errorf("got  %v\nwant %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIncludeAdmitsMutantsOutsideTheLines(t *testing.T) {
+	src := "package p\n\nfunc Add(a, b int) int { return a + b }\n\nfunc Less(a, b int) bool { return a < b }\n"
+	prog, err := mutation.Load(mutation.LoadConfig{Dir: writeModule(t, src), Patterns: []string{"./..."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	sites := mutation.Find(prog, mutation.FindConfig{
+		Lines:   func(string, int) bool { return false },
+		Include: map[string]bool{"p/p.go:Less:CONDITIONALS_NEGATION#1": true},
+	})
+	for _, s := range sites {
+		for _, m := range s.Mutants {
+			got = append(got, m.StableID)
+		}
+	}
+	if want := []string{"p/p.go:Less:CONDITIONALS_NEGATION#1"}; !slices.Equal(got, want) {
+		t.Errorf("mutants = %v, want %v", got, want)
 	}
 }
