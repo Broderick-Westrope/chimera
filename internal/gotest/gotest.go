@@ -67,6 +67,7 @@ func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string) (bool, er
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = pkgDir
 	cmd.Env = cleanEnv(nil)
+	inGroup(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -86,6 +87,7 @@ func ListTests(ctx context.Context, bin, dir string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, bin, "-test.list", ".")
 	cmd.Dir = dir
 	cmd.Env = cleanEnv(nil)
+	inGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("list tests of %s: %w", bin, err)
@@ -137,6 +139,10 @@ func Exec(ctx context.Context, dir string, timeout time.Duration, env []string, 
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// A test can leave a child holding the output pipe open; without a
+	// delay Wait would block until that child exits, and a passing run
+	// would look like a timeout.
+	cmd.WaitDelay = waitDelay
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
@@ -177,7 +183,7 @@ func Exec(ctx context.Context, dir string, timeout time.Duration, env []string, 
 	res.BuildFailed = strings.Contains(res.Output, "[build failed]") || strings.Contains(res.Output, "[setup failed]")
 	var exitErr *exec.ExitError
 	switch {
-	case waitErr == nil:
+	case waitErr == nil, errors.Is(waitErr, exec.ErrWaitDelay) && cmd.ProcessState.Success():
 		res.Passed = true
 	case errors.As(waitErr, &exitErr):
 		res.Passed = false
@@ -185,6 +191,22 @@ func Exec(ctx context.Context, dir string, timeout time.Duration, env []string, 
 		res.Err = waitErr
 	}
 	return res
+}
+
+// waitDelay is how long Exec waits for a finished process's output pipes
+// to close before closing them itself.
+const waitDelay = 2 * time.Second
+
+// inGroup starts cmd in its own process group and makes cancelling its
+// context kill the whole group, so the go command's compiler and linker
+// children stop too.
+func inGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		killGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = waitDelay
 }
 
 func killGroup(cmd *exec.Cmd) {
