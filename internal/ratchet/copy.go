@@ -51,8 +51,8 @@ func (p *plan) copyBase(cacheDir string) (string, error) {
 	return root, nil
 }
 
-// maxRestoreRounds bounds how often a package's build is retried after
-// giving files their branch versions back.
+// maxRestoreRounds bounds how often files are given their branch versions
+// back, each time followed by another build.
 const maxRestoreRounds = 5
 
 var compileError = regexp.MustCompile(`(?m)^(\S[^:\n]*\.go):\d+:\d+: `)
@@ -69,7 +69,7 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 	compiled := map[string]bool{}
 	for _, pk := range p.pkgs {
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
-		for range maxRestoreRounds {
+		for round := range maxRestoreRounds + 1 {
 			// -e reports every error rather than the first ten, so one
 			// round finds every file that doesn't compile.
 			args := []string{"test", "-c", "-o", os.DevNull, "-vet=off", "-gcflags=-e"}
@@ -107,7 +107,7 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 					named = append(named, rel)
 				}
 			}
-			if len(named) == 0 {
+			if len(named) == 0 || round == maxRestoreRounds {
 				break
 			}
 			// A given-back file may need helpers the branch moved into

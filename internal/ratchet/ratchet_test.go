@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -508,6 +509,39 @@ func TestGivenBackFileGetsTheBranchsHelpers(t *testing.T) {
 	}
 	if m := mutant(t, rep, "shapes/shapes.go:Perim:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
 		t.Errorf("Perim's mutant is %s, want WEAKENED", m.Status)
+	}
+}
+
+// TestFiveGiveBacksAreRebuilt makes each base test file need a helper the
+// next one declares, ending in one the branch removed, so each round of the
+// restore loop gives back one more file and the package only compiles on the
+// build after the fifth.
+func TestFiveGiveBacksAreRebuilt(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	repo := newRepo(t)
+	write(t, repo, "chain/chain.go", "package chain\n\n// Old returns one.\nfunc Old() int { return 1 }\n\n// V returns two.\nfunc V() int { return 2 }\n")
+	for i := 1; i <= 5; i++ {
+		next := fmt.Sprintf("h%d()", i+1)
+		if i == 5 {
+			next = "Old()"
+		}
+		write(t, repo, fmt.Sprintf("chain/c%d_test.go", i), fmt.Sprintf("package chain\n\nimport \"testing\"\n\nfunc h%d() int { return %s }\n\nfunc TestC%d(t *testing.T) {\n\tif h%d() != 1 || V() != 2 {\n\t\tt.Fatal(V())\n\t}\n}\n", i, next, i, i))
+	}
+	commit(t, repo)
+	git(t, repo, "branch", "-f", "main")
+	replace(t, repo, "chain/chain.go", "// Old returns one.\nfunc Old() int { return 1 }\n\n", "")
+	for i := 1; i <= 5; i++ {
+		write(t, repo, fmt.Sprintf("chain/c%d_test.go", i), fmt.Sprintf("package chain\n\nimport \"testing\"\n\nfunc TestC%d(t *testing.T) {\n\tif V() != 2 {\n\t\tt.Fatal(V())\n\t}\n}\n", i))
+	}
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	if want := []string{"example.com/ratchet/chain"}; !slices.Equal(rep.Ratchet.Packages, want) {
+		t.Errorf("packages compared = %v, want %v (not compared: %v)", rep.Ratchet.Packages, want, rep.Ratchet.PackagesNotCompared)
+	}
+	if len(rep.Ratchet.FilesNotCompared) != 5 {
+		t.Errorf("files not compared = %v, want all five", rep.Ratchet.FilesNotCompared)
 	}
 }
 
