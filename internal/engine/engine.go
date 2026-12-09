@@ -89,6 +89,9 @@ type Report struct {
 	Warnings       []string
 	// Reached maps a mutant's stable ID to the tests that reached it.
 	Reached map[string][]string
+	// Tests maps a package's import path to the tests its binary lists,
+	// without those LeftOut has.
+	Tests map[string][]string
 	// LeftOut maps a package's import path to the tests SkipFailingTests
 	// left out of it.
 	LeftOut map[string][]string
@@ -205,7 +208,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		log = io.Discard
 	}
 	start := time.Now()
-	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}, LeftOut: map[string][]string{}}}
+	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}, Tests: map[string][]string{}, LeftOut: map[string][]string{}}}
 	if os.Getenv("GOMAXPROCS") == "" {
 		// Every worker runs a test process, and each would otherwise
 		// start a thread per CPU; past about twice the CPUs in total the

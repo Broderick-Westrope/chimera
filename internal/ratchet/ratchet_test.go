@@ -169,6 +169,72 @@ func TestUncompilableBaseTestFileIsNotCompared(t *testing.T) {
 	}
 }
 
+// TestChecksCatchACopyThatDiffers checks that the ratchet refuses a base
+// copy that isn't what it meant to build, which would otherwise pass with
+// nothing WEAKENED.
+func TestChecksCatchACopyThatDiffers(t *testing.T) {
+	tests := map[string]struct {
+		corrupt func(t *testing.T, root string)
+		wantErr string
+	}{
+		"as intended": {
+			corrupt: func(*testing.T, string) {},
+		},
+		"restored file differs from the base": {
+			corrupt: func(t *testing.T, root string) {
+				replace(t, root, "add/add_test.go", "got != 5", "got != 6")
+			},
+			wantErr: "add/add_test.go",
+		},
+		"non-test code differs": {
+			corrupt: func(t *testing.T, root string) {
+				replace(t, root, "add/add.go", "a + b", "b + a")
+			},
+			wantErr: "add/add.go",
+		},
+		"extra non-test file": {
+			corrupt: func(t *testing.T, root string) {
+				if err := os.WriteFile(filepath.Join(root, "add", "extra.go"), []byte("package add\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "add/extra.go",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			repo := newRepo(t)
+			replace(t, repo, "add/add_test.go", "got != 5", "got < 0")
+			commit(t, repo)
+			err := ratchet.PrepareCopy(engine.Config{Dir: repo, Diff: "main"}, t.TempDir(), func(root string) {
+				tc.corrupt(t, root)
+			})
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("error = %v, want one naming %s", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestChecksCatchAMissingBaseTest checks that the ratchet refuses a base
+// run whose binary didn't list a test the restored base files declare.
+func TestChecksCatchAMissingBaseTest(t *testing.T) {
+	repo := newRepo(t)
+	replace(t, repo, "add/add_test.go", "got != 5", "got < 0")
+	commit(t, repo)
+	listed := map[string][]string{"example.com/ratchet/add": {"TestAdd"}}
+	if err := ratchet.CheckTests(engine.Config{Dir: repo, Diff: "main"}, t.TempDir(), listed); err != nil {
+		t.Fatalf("unexpected error with TestAdd listed: %v", err)
+	}
+	listed["example.com/ratchet/add"] = nil
+	if err := ratchet.CheckTests(engine.Config{Dir: repo, Diff: "main"}, t.TempDir(), listed); err == nil || !strings.Contains(err.Error(), "TestAdd") {
+		t.Fatalf("error = %v, want one naming TestAdd", err)
+	}
+}
+
 func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	repo := newRepo(t)
 	replace(t, repo, "add/add.go", "func Add(a, b int) int { return a + b }\n", "func Add(a, b int) int { return a + b }\n\n// Twice returns x doubled.\nfunc Twice(x int) int { return x * 2 }\n")

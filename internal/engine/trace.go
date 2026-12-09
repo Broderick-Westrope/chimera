@@ -126,6 +126,9 @@ func (e *engine) trace(ctx context.Context) error {
 		if err := e.triageFailures(ctx, pr); err != nil {
 			return err
 		}
+		if pr.hasTests {
+			e.report.Tests[pr.pkg.Path] = pr.tests
+		}
 	}
 	return nil
 }
