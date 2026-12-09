@@ -396,11 +396,29 @@ func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) 
 		// Only a starved machine is worth a longer budget; a spinning or
 		// hung process would run past that one too.
 		if res.Spinning || res.Hung || multiplier > 1 {
-			return stageOutcome{kind: stageTimedOut, reason: fmt.Sprintf("ran past %s", res.Wall.Round(time.Millisecond))}, true
+			return stageOutcome{kind: stageTimedOut, reason: timeoutReason(res, fmt.Sprintf("starved, then timed out again with %gx the budget", multiplier))}, true
 		}
 		return stageOutcome{kind: stageStarved}, true
 	}
 	return stageOutcome{}, false
+}
+
+// timeoutReason says how long a timed-out run took, how much of that was
+// CPU, and which rule ended it: spinning, hung, or otherwise, which names
+// the rule for a run that was neither.
+func timeoutReason(res gotest.Result, otherwise string) string {
+	rule := otherwise
+	switch {
+	case res.Spinning:
+		rule = "spinning, so it used most of its time on the CPU"
+	case res.Hung:
+		rule = "hung, so it used almost no CPU, as a deadlock does"
+	}
+	share := 0
+	if res.Wall > 0 {
+		share = int(100 * res.CPU / res.Wall)
+	}
+	return fmt.Sprintf("ran past %s with %s of CPU (%d%%): %s", res.Wall.Round(time.Millisecond), res.CPU.Round(time.Millisecond), share, rule)
 }
 
 // baseline reports whether the tests pass together with no mutant on,
