@@ -426,22 +426,20 @@ const maxTiming = 10 * time.Minute
 var runAllowance = 30 * time.Second
 
 // buildOld builds a package's tests on the old code, leaving out the test
-// files the build names, since they need the branch's code, until the rest
-// build. A package none of whose test files build without the branch's code
-// is tested by compilation.
+// files the build names until the rest build. A file whose only errors use
+// what an earlier round left out is left out transitively. The package is
+// tested by compilation when a file that needs the branch's code declares a
+// test the base's package didn't.
 func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags string) error {
 	dir := filepath.Join(root, filepath.FromSlash(pk.dir))
+	leftOutDecls := map[string]struct{}{}
+	var direct []string
+	built := false
 	for round := range maxRestoreRounds + 1 {
 		out, err := fp.buildTests(ctx, dir, pk.bin, tags)
 		if err == nil {
-			if _, err := os.Stat(pk.bin); err != nil {
-				pk.bin = ""
-				pk.result.TestedByCompilation = len(pk.dropped) > 0
-			}
-			if !pk.result.TestedByCompilation {
-				pk.result.CompileErrors = ""
-			}
-			return nil
+			built = true
+			break
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -452,7 +450,10 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 		// Every changed package has its old code, which compiled at the
 		// merge base, so only test files can fail against it; anything
 		// else means the copy itself is broken.
-		matches := compileError.FindAllStringSubmatch(string(out), -1)
+		errs := map[string][]string{}
+		for _, m := range compileErrorLine.FindAllStringSubmatch(string(out), -1) {
+			errs[m[1]] = append(errs[m[1]], m[2])
+		}
 		// A package the branch added has only its tests left in the old
 		// state, and the go command names the package, not the test file
 		// importing it.
@@ -464,7 +465,7 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 				return err
 			}
 			for _, name := range importers {
-				matches = append(matches, []string{"", name})
+				errs[name] = append(errs[name], m[0])
 			}
 		}
 		// When it's this package that the branch added, its internal test
@@ -475,40 +476,153 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 				return err
 			}
 			for _, name := range internal {
-				matches = append(matches, []string{"", name})
+				errs[name] = append(errs[name], "no Go files")
 			}
 		}
-		if len(matches) == 0 && len(pk.dropped) > 0 && noOwnGoFiles.Match(out) {
+		if len(errs) == 0 && len(pk.dropped) > 0 && noOwnGoFiles.Match(out) {
 			break
 		}
-		if len(matches) == 0 {
+		if len(errs) == 0 {
 			return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
 		}
 		var named []string
-		for _, m := range matches {
-			rel, err := filepath.Rel(root, filepath.Join(dir, m[1]))
+		for _, file := range slices.Sorted(maps.Keys(errs)) {
+			rel, err := filepath.Rel(root, filepath.Join(dir, file))
 			rel = filepath.ToSlash(rel)
 			if err != nil || path.Dir(rel) != pk.dir || !strings.HasSuffix(rel, "_test.go") {
-				return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed in %s, which isn't one of its test files, so the copy is broken:\n%s", pk.importPath, m[1], out)
+				return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed in %s, which isn't one of its test files, so the copy is broken:\n%s", pk.importPath, file, out)
 			}
-			if !slices.Contains(named, rel) && !slices.Contains(pk.dropped, rel) {
-				named = append(named, rel)
+			if slices.Contains(pk.dropped, rel) {
+				continue
+			}
+			named = append(named, rel)
+			modRel, _ := fp.inModule(rel)
+			if round > 0 && usesOnly(errs[file], leftOutDecls) {
+				pk.result.FilesLeftOutTransitively = append(pk.result.FilesLeftOutTransitively, modRel)
+			} else {
+				pk.result.FilesLeftOut = append(pk.result.FilesLeftOut, modRel)
+				direct = append(direct, rel)
 			}
 		}
 		if len(named) == 0 || round == maxRestoreRounds {
 			break
 		}
 		for _, rel := range named {
-			if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			abs := filepath.Join(root, filepath.FromSlash(rel))
+			if err := topLevelNames(abs, leftOutDecls); err != nil {
+				return err
+			}
+			if err := os.Remove(abs); err != nil {
 				return fmt.Errorf("leave %s out of the copy: %w", rel, err)
 			}
 			pk.dropped = append(pk.dropped, rel)
-			modRel, _ := fp.inModule(rel)
-			pk.result.FilesLeftOut = append(pk.result.FilesLeftOut, modRel)
 		}
 	}
-	pk.bin = ""
-	pk.result.TestedByCompilation = true
+	if built {
+		if _, err := os.Stat(pk.bin); err != nil {
+			pk.bin = ""
+		}
+	} else {
+		pk.bin = ""
+	}
+	newTests, err := fp.newTests(pk, direct)
+	if err != nil {
+		return err
+	}
+	pk.result.NewTestsNotBuilt = newTests
+	pk.result.TestedByCompilation = len(newTests) > 0
+	if !pk.result.TestedByCompilation {
+		pk.result.CompileErrors = ""
+	}
+	return nil
+}
+
+// newTests are the tests, fuzz targets and examples the branch's versions
+// of files declare that the merge base's test files in the package don't.
+func (fp *failPlan) newTests(pk *failPkg, files []string) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	old := map[string]struct{}{}
+	names, err := fp.branch.BaseNames(pk.dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if !strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := fp.branch.BaseFile(path.Join(pk.dir, name))
+		if err != nil {
+			return nil, err
+		}
+		declared, err := testNames(name, f.Data, true)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range declared {
+			old[n] = struct{}{}
+		}
+	}
+	var out []string
+	for _, rel := range files {
+		declared, err := testNames(filepath.Join(fp.branch.Root, filepath.FromSlash(rel)), nil, true)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range declared {
+			if _, ok := old[n]; !ok && !slices.Contains(out, n) {
+				out = append(out, n)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+var compileErrorLine = regexp.MustCompile(`(?m)^(\S[^:\n]*\.go):\d+:\d+: (.*)$`)
+
+var identifier = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+
+// usesOnly reports whether every error message names one of decls, so the
+// file failed because of what was left out rather than the old code.
+func usesOnly(messages []string, decls map[string]struct{}) bool {
+	for _, msg := range messages {
+		uses := slices.ContainsFunc(identifier.FindAllString(msg, -1), func(id string) bool {
+			_, ok := decls[id]
+			return ok
+		})
+		if !uses {
+			return false
+		}
+	}
+	return true
+}
+
+// topLevelNames adds the names a Go file declares at the top level,
+// methods included, to names.
+func topLevelNames(file string, names map[string]struct{}) error {
+	f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", file, err)
+	}
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			names[d.Name.Name] = struct{}{}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch sp := spec.(type) {
+				case *ast.ValueSpec:
+					for _, n := range sp.Names {
+						names[n.Name] = struct{}{}
+					}
+				case *ast.TypeSpec:
+					names[sp.Name.Name] = struct{}{}
+				}
+			}
+		}
+	}
 	return nil
 }
 

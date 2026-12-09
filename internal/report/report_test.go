@@ -161,13 +161,14 @@ func failToPassReport() *engine.Report {
 		NotChecked: []string{"clamp/clamp_linux.go"},
 		Packages: []engine.FailToPassPackage{
 			{
-				ImportPath:             "example.com/m/clamp",
-				RegressionTests:        []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestF"},
-				FilesLeftOut:           []string{"clamp/export_test.go"},
-				FailingForOtherReasons: []string{"TestGit"},
-				TimedOut:               []string{"TestHang"},
+				ImportPath:               "example.com/m/clamp",
+				RegressionTests:          []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestF"},
+				FilesLeftOut:             []string{"clamp/export_test.go"},
+				FilesLeftOutTransitively: []string{"clamp/limit_test.go"},
+				FailingForOtherReasons:   []string{"TestGit"},
+				TimedOut:                 []string{"TestHang"},
 			},
-			{ImportPath: "example.com/m/limit", TestedByCompilation: true, CompileErrors: "./limit_test.go:5:9: undefined: New\n"},
+			{ImportPath: "example.com/m/limit", TestedByCompilation: true, NewTestsNotBuilt: []string{"TestNew"}, CompileErrors: "./limit_test.go:5:9: undefined: New\n"},
 			{ImportPath: "example.com/m/empty", NoTests: true},
 		},
 	}}
@@ -182,8 +183,9 @@ func TestTextFailToPass(t *testing.T) {
 			"  regression tests: TestA, TestB, TestC, TestD, TestE and 1 more\n" +
 			"  timed out on the old code: TestHang\n" +
 			"  failing for other reasons, on the old code and the branch's: TestGit\n" +
-			"  test files left out, since they need the branch's code: clamp/export_test.go\n",
-		"Fail-to-pass example.com/m/limit:\n  tested by compilation: no test file builds without the branch's code\n    ./limit_test.go:5:9: undefined: New\n",
+			"  test files left out, since they need the branch's code: clamp/export_test.go\n" +
+			"  test files left out, since they use one left out: clamp/limit_test.go\n",
+		"Fail-to-pass example.com/m/limit:\n  tested by compilation: TestNew, new on the branch, doesn't build without the branch's code\n    ./limit_test.go:5:9: undefined: New\n",
 		"Fail-to-pass example.com/m/empty:\n  no tests\n",
 		"Fail-to-pass: changed files not checked on this platform: clamp/clamp_linux.go\n",
 		"Fail-to-pass: 6 regression tests in 1 of 3 packages, 1 tested by compilation",
@@ -238,7 +240,9 @@ func TestJSONFailToPass(t *testing.T) {
 		RegressionTests        []string `json:"regression_tests"`
 		TestedByCompilation    bool     `json:"tested_by_compilation"`
 		CompileErrors          string   `json:"compile_errors"`
+		NewTestsNotBuilt       []string `json:"new_tests_not_built"`
 		FilesLeftOut           []string `json:"files_left_out"`
+		FilesTransitively      []string `json:"files_left_out_transitively"`
 		FailingForOtherReasons []string `json:"failing_for_other_reasons"`
 		TimedOut               []string `json:"timed_out"`
 		NoTests                bool     `json:"no_tests"`
@@ -258,11 +262,11 @@ func TestJSONFailToPass(t *testing.T) {
 	if f.Untested || !slices.Equal(f.Changed, []string{"clamp/clamp.go", "clamp/limit.go"}) || !slices.Equal(f.NotChecked, []string{"clamp/clamp_linux.go"}) || len(f.Packages) != 3 {
 		t.Fatalf("fail_to_pass = %+v", f)
 	}
-	want := pkg{Package: "example.com/m/clamp", RegressionTests: []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestF"}, FilesLeftOut: []string{"clamp/export_test.go"}, FailingForOtherReasons: []string{"TestGit"}, TimedOut: []string{"TestHang"}}
+	want := pkg{Package: "example.com/m/clamp", RegressionTests: []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestF"}, NewTestsNotBuilt: []string{}, FilesLeftOut: []string{"clamp/export_test.go"}, FilesTransitively: []string{"clamp/limit_test.go"}, FailingForOtherReasons: []string{"TestGit"}, TimedOut: []string{"TestHang"}}
 	if !reflect.DeepEqual(f.Packages[0], want) {
 		t.Errorf("package = %+v, want %+v", f.Packages[0], want)
 	}
-	if p := f.Packages[1]; !p.TestedByCompilation || p.CompileErrors == "" || p.RegressionTests == nil {
+	if p := f.Packages[1]; !p.TestedByCompilation || p.CompileErrors == "" || p.RegressionTests == nil || !slices.Equal(p.NewTestsNotBuilt, []string{"TestNew"}) {
 		t.Errorf("tested-by-compilation package = %+v, want its errors and an empty list of regression tests", p)
 	}
 	if !strings.Contains(string(data), `"fail_to_pass": {`) {

@@ -277,7 +277,17 @@ func testKind(name string) string {
 // declaredTests are the tests and fuzz targets a test file declares.
 // Examples are left out, since only those with output comments run.
 func declaredTests(file string) ([]string, error) {
-	f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+	return testNames(file, nil, false)
+}
+
+// testNames are the tests and fuzz targets a test file declares, and with
+// examples its examples too. src is the file's content, or nil to read it.
+func testNames(file string, src []byte, examples bool) ([]string, error) {
+	var content any
+	if src != nil {
+		content = src
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), file, content, parser.SkipObjectResolution)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", file, err)
 	}
@@ -287,8 +297,8 @@ func declaredTests(file string) ([]string, error) {
 		if !ok || fn.Recv != nil || fn.Name.Name == "TestMain" {
 			continue
 		}
-		switch testKind(fn.Name.Name) {
-		case "Test", "Fuzz":
+		kind := testKind(fn.Name.Name)
+		if kind == "Test" || kind == "Fuzz" || (examples && kind == "Example") {
 			names = append(names, fn.Name.Name)
 		}
 	}

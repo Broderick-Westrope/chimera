@@ -145,8 +145,60 @@ func TestNewFunctionTestedOnlyThroughItIsTestedByCompilation(t *testing.T) {
 	commit(t, repo)
 	f := failToPass(t, repo).FailToPass
 	p := pkgResult(t, f, "example.com/f2p/double")
-	if !p.TestedByCompilation || !strings.Contains(p.CompileErrors, "undefined: Double") || f.Untested {
+	if !p.TestedByCompilation || !strings.Contains(p.CompileErrors, "undefined: Double") || !slices.Equal(p.NewTestsNotBuilt, []string{"TestDouble"}) || f.Untested {
 		t.Errorf("double = %+v (untested %v), want tested by compilation with its error", p, f.Untested)
+	}
+}
+
+// TestOnlyNewTestsCountAsTestedByCompilation drops test files that need the
+// branch's code but declare no new test: an export_test.go, a file that
+// fails only because it uses it, and a test the base already had.
+func TestOnlyNewTestsCountAsTestedByCompilation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a module copy")
+	}
+	tests := map[string]struct {
+		base       map[string]string
+		branch     func(t *testing.T, repo string)
+		leftOut    []string
+		transitive []string
+	}{
+		"export_test.go and a test that uses it": {
+			base: map[string]string{"limit/limit.go": "package limit\n\n// Clamp limits x.\nfunc Clamp(x int) int { return min(x, 11) }\n"},
+			branch: func(t *testing.T, repo string) {
+				write(t, repo, "limit/limit.go", "package limit\n\nconst limit = 10\n\n// Clamp limits x.\nfunc Clamp(x int) int { return min(x, limit) }\n")
+				write(t, repo, "limit/export_test.go", "package limit\n\nvar Limit = limit\n")
+				write(t, repo, "limit/limit_test.go", "package limit_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/f2p/limit\"\n)\n\nfunc TestLimit(t *testing.T) {\n\tif limit.Clamp(20) != limit.Limit {\n\t\tt.Error(\"Clamp(20) != Limit\")\n\t}\n}\n")
+			},
+			leftOut:    []string{"limit/export_test.go"},
+			transitive: []string{"limit/limit_test.go"},
+		},
+		"a test the base already had": {
+			base: map[string]string{
+				"limit/limit.go":      "package limit\n\n// Clamp limits x.\nfunc Clamp(x int) int { return min(x, 11) }\n",
+				"limit/limit_test.go": "package limit\n\nimport \"testing\"\n\nfunc TestLimit(t *testing.T) {\n\tif Clamp(3) != 3 {\n\t\tt.Error(\"Clamp(3) != 3\")\n\t}\n}\n",
+			},
+			branch: func(t *testing.T, repo string) {
+				write(t, repo, "limit/limit.go", "package limit\n\nconst limit = 10\n\n// Clamp limits x.\nfunc Clamp(x int) int { return min(x, limit) }\n")
+				replace(t, repo, "limit/limit_test.go", "Clamp(3) != 3", "Clamp(20) != limit")
+			},
+			leftOut: []string{"limit/limit_test.go"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			repo := newModule(t, tc.base)
+			tc.branch(t, repo)
+			commit(t, repo)
+			f := failToPass(t, repo).FailToPass
+			p := pkgResult(t, f, "example.com/f2p/limit")
+			if p.TestedByCompilation || !f.Untested {
+				t.Errorf("limit = %+v (untested %v), want no package tested by compilation", p, f.Untested)
+			}
+			if !slices.Equal(p.FilesLeftOut, tc.leftOut) || !slices.Equal(p.FilesLeftOutTransitively, tc.transitive) {
+				t.Errorf("left out %v and transitively %v, want %v and %v", p.FilesLeftOut, p.FilesLeftOutTransitively, tc.leftOut, tc.transitive)
+			}
+		})
 	}
 }
 

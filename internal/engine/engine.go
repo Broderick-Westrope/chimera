@@ -158,13 +158,18 @@ type FailToPassPackage struct {
 	ImportPath string
 	// RegressionTests failed on the old code and pass on the branch's.
 	RegressionTests []string
-	// TestedByCompilation is true when none of the package's test files
-	// builds without the branch's code; CompileErrors says why.
+	// TestedByCompilation is true when a test the base's package didn't
+	// declare is in a test file that needs the branch's code to build;
+	// NewTestsNotBuilt names them and CompileErrors says why.
 	TestedByCompilation bool
+	NewTestsNotBuilt    []string
 	CompileErrors       string
 	// FilesLeftOut are test files, relative to the module, that need the
 	// branch's code to build, so the old run went without them.
 	FilesLeftOut []string
+	// FilesLeftOutTransitively are test files that fail to build only
+	// because they use one of FilesLeftOut.
+	FilesLeftOutTransitively []string
 	// FailingForOtherReasons failed on the old code and on the branch's in
 	// the copy.
 	FailingForOtherReasons []string

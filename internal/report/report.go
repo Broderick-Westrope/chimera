@@ -134,13 +134,18 @@ func Text(w io.Writer, r *engine.Report) {
 				{"timed out on the old code", p.TimedOut},
 				{"failing for other reasons, on the old code and the branch's", p.FailingForOtherReasons},
 				{"test files left out, since they need the branch's code", p.FilesLeftOut},
+				{"test files left out, since they use one left out", p.FilesLeftOutTransitively},
 			} {
 				if len(list.items) > 0 {
 					fmt.Fprintf(w, "  %s: %s\n", list.title, summarise(list.items, 5))
 				}
 			}
 			if p.TestedByCompilation {
-				fmt.Fprintln(w, "  tested by compilation: no test file builds without the branch's code")
+				verb := "don't"
+				if len(p.NewTestsNotBuilt) == 1 {
+					verb = "doesn't"
+				}
+				fmt.Fprintf(w, "  tested by compilation: %s, new on the branch, %s build without the branch's code\n", summarise(p.NewTestsNotBuilt, 5), verb)
 				for _, line := range strings.Split(strings.TrimRight(p.CompileErrors, "\n"), "\n") {
 					fmt.Fprintf(w, "    %s\n", line)
 				}
@@ -315,14 +320,16 @@ type jsonFailToPass struct {
 }
 
 type jsonFailToPassPackage struct {
-	Package                string   `json:"package"`
-	RegressionTests        []string `json:"regression_tests"`
-	TestedByCompilation    bool     `json:"tested_by_compilation"`
-	CompileErrors          string   `json:"compile_errors,omitempty"`
-	FilesLeftOut           []string `json:"files_left_out"`
-	FailingForOtherReasons []string `json:"failing_for_other_reasons"`
-	TimedOut               []string `json:"timed_out"`
-	NoTests                bool     `json:"no_tests"`
+	Package                  string   `json:"package"`
+	RegressionTests          []string `json:"regression_tests"`
+	TestedByCompilation      bool     `json:"tested_by_compilation"`
+	NewTestsNotBuilt         []string `json:"new_tests_not_built"`
+	CompileErrors            string   `json:"compile_errors,omitempty"`
+	FilesLeftOut             []string `json:"files_left_out"`
+	FilesLeftOutTransitively []string `json:"files_left_out_transitively"`
+	FailingForOtherReasons   []string `json:"failing_for_other_reasons"`
+	TimedOut                 []string `json:"timed_out"`
+	NoTests                  bool     `json:"no_tests"`
 }
 
 type jsonRatchet struct {
@@ -410,14 +417,16 @@ func JSON(path string, r *engine.Report) error {
 		}
 		for _, p := range f.Packages {
 			out.FailToPass.Packages = append(out.FailToPass.Packages, jsonFailToPassPackage{
-				Package:                p.ImportPath,
-				RegressionTests:        nonNil(p.RegressionTests),
-				TestedByCompilation:    p.TestedByCompilation,
-				CompileErrors:          p.CompileErrors,
-				FilesLeftOut:           nonNil(p.FilesLeftOut),
-				FailingForOtherReasons: nonNil(p.FailingForOtherReasons),
-				TimedOut:               nonNil(p.TimedOut),
-				NoTests:                p.NoTests,
+				Package:                  p.ImportPath,
+				RegressionTests:          nonNil(p.RegressionTests),
+				TestedByCompilation:      p.TestedByCompilation,
+				NewTestsNotBuilt:         nonNil(p.NewTestsNotBuilt),
+				CompileErrors:            p.CompileErrors,
+				FilesLeftOut:             nonNil(p.FilesLeftOut),
+				FilesLeftOutTransitively: nonNil(p.FilesLeftOutTransitively),
+				FailingForOtherReasons:   nonNil(p.FailingForOtherReasons),
+				TimedOut:                 nonNil(p.TimedOut),
+				NoTests:                  p.NoTests,
 			})
 		}
 	}
