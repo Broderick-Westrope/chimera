@@ -38,9 +38,12 @@ func (e *engine) classifyGaps() {
 // what the comparison on their left decided.
 func logicalSites(pr *pkgRun) map[ast.Node]bool {
 	out := map[ast.Node]bool{}
-	for _, s := range pr.sites {
+	for _, s := range pr.rewritten() {
+		if pr.fallback[s] != "" {
+			continue
+		}
 		for _, m := range s.Mutants {
-			if m.Form == "logical" && m.Engine == mutation.EngineSchemata {
+			if m.Form == "logical" && m.Status != mutation.NotViable {
 				out[s.Node] = true
 			}
 		}

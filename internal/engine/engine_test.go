@@ -211,3 +211,30 @@ func TestConstMutantBreakingAnotherFile(t *testing.T) {
 	}
 	t.Fatal("no mutant p/a.go:N:ARITHMETIC_BASE#1")
 }
+
+// TestMutantKeepsLogicalParent checks --mutant on a negation on the left of
+// && still traces the && it needs for its gap, without judging it.
+func TestMutantKeepsLogicalParent(t *testing.T) {
+	dir, err := filepath.Abs("../../testdata/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "gaps/gaps.go:Guard:CONDITIONALS_NEGATION#1"
+	rep, err := engine.Run(context.Background(), engine.Config{
+		Dir:      dir,
+		Patterns: []string{"./gaps"},
+		Mutant:   id,
+		NoCache:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Mutants) != 1 || rep.Mutants[0].StableID != id {
+		t.Fatalf("reported %d mutants, want only %s", len(rep.Mutants), id)
+	}
+	m := rep.Mutants[0]
+	const hint = "no test runs this with `ok` true: add one, or the code behaves the same there"
+	if m.Status != mutation.Lived || m.Gap != mutation.GapInput || m.Hint != hint {
+		t.Errorf("got %s %q %q, want LIVED input %q", m.Status, m.Gap, m.Hint, hint)
+	}
+}
