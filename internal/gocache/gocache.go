@@ -18,8 +18,9 @@ import (
 	"time"
 )
 
-// Environment variables the cache program reads: the user's GOCACHE to read
-// from, and the scratch directory to keep new entries in.
+// Environment variables the cache program reads: the directories to read
+// from, as a filepath.ListSeparator-separated list ending in the user's
+// GOCACHE, and the scratch directory to keep new entries in.
 const (
 	EnvRead = "CHIMERACACHE_READ"
 	EnvDir  = "CHIMERACACHE_DIR"
@@ -27,6 +28,9 @@ const (
 
 // Command is the subcommand of chimera that serves the protocol.
 const Command = "cacheprog"
+
+// hashSize is the length of the go command's action and output IDs.
+const hashSize = 32
 
 type request struct {
 	ID       int64
@@ -48,8 +52,18 @@ type response struct {
 }
 
 // Serve answers the go command's requests from r on w until it asks to
-// close. Gets look in dir and then in base, the user's cache; puts go to dir.
-func Serve(r io.Reader, w io.Writer, base, dir string) error {
+// close. Gets look in dir and then in each of bases; puts go to dir, which
+// must be absolute and is created if needed.
+func Serve(r io.Reader, w io.Writer, bases []string, dir string) error {
+	if dir == "" {
+		return fmt.Errorf("%s is not set", EnvDir)
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("%s=%s is not absolute", EnvDir, dir)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create the scratch directory: %w", err)
+	}
 	out := bufio.NewWriter(w)
 	enc := json.NewEncoder(out)
 	send := func(resp response) error {
@@ -61,6 +75,7 @@ func Serve(r io.Reader, w io.Writer, base, dir string) error {
 	if err := send(response{KnownCommands: []string{"get", "put", "close"}}); err != nil {
 		return err
 	}
+	from := append([]string{dir}, bases...)
 	dec := json.NewDecoder(bufio.NewReader(r))
 	for {
 		var req request
@@ -73,7 +88,7 @@ func Serve(r io.Reader, w io.Writer, base, dir string) error {
 		var resp response
 		switch req.Command {
 		case "get":
-			resp = get(base, dir, req.ActionID)
+			resp = get(from, dir, req.ActionID)
 		case "put":
 			var body []byte
 			if req.BodySize > 0 {
@@ -108,9 +123,6 @@ func fileName(dir string, id []byte, kind string) string {
 }
 
 func readEntry(dir string, action []byte) (entry, bool) {
-	if len(action) == 0 {
-		return entry{}, false
-	}
 	data, err := os.ReadFile(fileName(dir, action, "a"))
 	if err != nil {
 		return entry{}, false
@@ -120,27 +132,33 @@ func readEntry(dir string, action []byte) (entry, bool) {
 		return entry{}, false
 	}
 	output, err := hex.DecodeString(fields[2])
+	if err != nil || len(output) != hashSize {
+		return entry{}, false
+	}
+	size, err := strconv.ParseInt(fields[3], 10, 64)
 	if err != nil {
 		return entry{}, false
 	}
-	size, err1 := strconv.ParseInt(fields[3], 10, 64)
-	nanos, err2 := strconv.ParseInt(fields[4], 10, 64)
-	if err1 != nil || err2 != nil {
+	nanos, err := strconv.ParseInt(fields[4], 10, 64)
+	if err != nil {
 		return entry{}, false
 	}
 	return entry{output: output, size: size, time: time.Unix(0, nanos)}, true
 }
 
-func get(base, dir string, action []byte) response {
-	for _, from := range []string{dir, base} {
-		if from == "" {
+func get(from []string, dir string, action []byte) response {
+	if len(action) != hashSize {
+		return response{Err: fmt.Sprintf("action ID of %d bytes, want %d", len(action), hashSize)}
+	}
+	for _, d := range from {
+		if d == "" {
 			continue
 		}
-		e, ok := readEntry(from, action)
+		e, ok := readEntry(d, action)
 		if !ok {
 			continue
 		}
-		path, ok := output(from, dir, e)
+		path, ok := output(d, dir, e)
 		if !ok {
 			continue
 		}
@@ -151,63 +169,78 @@ func get(base, dir string, action []byte) response {
 }
 
 // output is a path to the entry's body that stays put until the run ends: a
-// hard link into dir when the body is in the user's cache, so the user's go
-// command trimming its cache can't remove it mid-build.
+// hard link or, across file systems, a copy in dir when the body is
+// elsewhere, so the user's go command trimming its cache can't remove it
+// mid-build. The go command writes a body file even when it's empty, so a
+// missing one is a miss.
 func output(from, dir string, e entry) (string, bool) {
 	src := fileName(from, e.output, "d")
 	info, err := os.Stat(src)
-	if err != nil {
-		if e.size != 0 {
-			return "", false
-		}
-		// The go command doesn't always write a file for an empty body.
-		return writeFile(fileName(dir, e.output, "d"), nil)
-	}
-	if info.Size() != e.size {
+	if err != nil || !info.Mode().IsRegular() || info.Size() != e.size {
 		return "", false
 	}
 	if from == dir {
 		return src, true
 	}
 	dst := fileName(dir, e.output, "d")
-	if _, err := os.Stat(dst); err == nil {
+	if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() && info.Size() == e.size {
 		return dst, true
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err == nil {
-		if err := os.Link(src, dst); err == nil || errors.Is(err, os.ErrExist) {
-			return dst, true
-		}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return "", false
 	}
-	return src, true
+	err = os.Link(src, dst)
+	if err == nil || errors.Is(err, os.ErrExist) {
+		return dst, true
+	}
+	data, err := os.ReadFile(src)
+	if err != nil || int64(len(data)) != e.size {
+		return "", false
+	}
+	if err := writeFile(dst, data); err != nil {
+		return "", false
+	}
+	return dst, true
 }
 
 func put(dir string, action, outputID, body []byte) response {
-	path, ok := writeFile(fileName(dir, outputID, "d"), body)
-	if !ok {
-		return response{Err: "write the body of " + hex.EncodeToString(outputID)}
+	if len(action) != hashSize {
+		return response{Err: fmt.Sprintf("action ID of %d bytes, want %d", len(action), hashSize)}
+	}
+	if len(outputID) != hashSize {
+		return response{Err: fmt.Sprintf("output ID of %d bytes, want %d", len(outputID), hashSize)}
+	}
+	path := fileName(dir, outputID, "d")
+	if err := writeFile(path, body); err != nil {
+		return response{Err: fmt.Sprintf("write the body of %x: %v", outputID, err)}
 	}
 	line := fmt.Sprintf("v1 %x %x %20d %20d\n", action, outputID, len(body), time.Now().UnixNano())
-	if _, ok := writeFile(fileName(dir, action, "a"), []byte(line)); !ok {
-		return response{Err: "write the entry of " + hex.EncodeToString(action)}
+	if err := writeFile(fileName(dir, action, "a"), []byte(line)); err != nil {
+		return response{Err: fmt.Sprintf("write the entry of %x: %v", action, err)}
 	}
 	return response{DiskPath: path}
 }
 
 // writeFile writes data to path through a temporary file and a rename, so a
 // concurrent reader never sees half of it.
-func writeFile(path string, data []byte) (string, bool) {
+func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", false
+		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
-		return "", false
+		return err
 	}
-	_, werr := f.Write(data)
-	cerr := f.Close()
-	if werr != nil || cerr != nil || os.Rename(f.Name(), path) != nil {
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
 		os.Remove(f.Name())
-		return "", false
+		return err
 	}
-	return path, true
+	return nil
 }

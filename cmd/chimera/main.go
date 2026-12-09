@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,7 +35,7 @@ func main() {
 
 func run(args []string) int {
 	if len(args) > 0 && args[0] == gocache.Command {
-		if err := gocache.Serve(os.Stdin, os.Stdout, os.Getenv(gocache.EnvRead), os.Getenv(gocache.EnvDir)); err != nil {
+		if err := gocache.Serve(os.Stdin, os.Stdout, filepath.SplitList(os.Getenv(gocache.EnvRead)), os.Getenv(gocache.EnvDir)); err != nil {
 			fmt.Fprintf(os.Stderr, "chimera %s: %v\n", gocache.Command, err)
 			return 1
 		}
