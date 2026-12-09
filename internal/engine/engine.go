@@ -155,6 +155,9 @@ type engine struct {
 	procEnv []string
 	// goEnv is added to every go command's environment.
 	goEnv []string
+	// buildCache is where the go commands keep what they build, nil when
+	// they use the user's cache as it is.
+	buildCache *buildCache
 
 	statsMu sync.Mutex
 }
@@ -191,16 +194,19 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	defer os.RemoveAll(tmp)
 	e.tmp = tmp
 	if cfg.CacheProg != "" {
-		if env, err := cacheEnv(cfg.CacheProg, tmp); err != nil {
+		bc, err := newBuildCache(cfg.CacheProg, filepath.Join(tmp, "gocache"))
+		if err != nil {
 			e.warn("builds will add to your Go build cache: %v", err)
-		} else {
-			e.goEnv = env
-			e.procEnv = append(e.procEnv, env...)
+		}
+		if bc != nil {
+			e.buildCache = bc
+			e.goEnv = bc.env()
+			e.procEnv = append(e.procEnv, e.goEnv...)
 		}
 	}
 
 	phase := e.phase("load")
-	prog, err := mutation.Load(mutation.LoadConfig{Dir: cfg.Dir, Patterns: cfg.Patterns, Tags: cfg.Tags})
+	prog, err := mutation.Load(mutation.LoadConfig{Dir: cfg.Dir, Patterns: cfg.Patterns, Tags: cfg.Tags, Env: e.goEnv})
 	if err != nil {
 		return nil, err
 	}
@@ -243,22 +249,53 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	return e.report, nil
 }
 
-// cacheEnv is the environment that points the go command at the cache
-// program, reading the user's GOCACHE and writing under tmp.
-func cacheEnv(prog, tmp string) ([]string, error) {
-	out, err := exec.Command("go", "env", "GOCACHE").Output()
+// buildCache is where the cache program reads build results and keeps the
+// ones the go command adds.
+type buildCache struct {
+	// prog is the GOCACHEPROG command.
+	prog string
+	// read are the directories gets look in after dir, the user's GOCACHE
+	// last.
+	read []string
+	dir  string
+}
+
+// newBuildCache is a cache that reads the user's GOCACHE and keeps what
+// builds add in dir. It is nil, with no error, when the user's go env
+// already names a cache program or turns the cache off.
+func newBuildCache(prog, dir string) (*buildCache, error) {
+	out, err := exec.Command("go", "env", "GOCACHE", "GOCACHEPROG").Output()
 	if err != nil {
-		return nil, fmt.Errorf("go env GOCACHE: %w", err)
+		return nil, fmt.Errorf("go env GOCACHE GOCACHEPROG: %w", err)
 	}
-	base := strings.TrimSpace(string(out))
-	if base == "" || base == "off" {
-		return nil, fmt.Errorf("GOCACHE is %q", base)
+	lines := strings.Split(string(out), "\n")
+	if len(lines) < 2 {
+		return nil, fmt.Errorf("go env GOCACHE GOCACHEPROG printed %q", out)
 	}
+	base := lines[0]
+	own := lines[1]
+	if own != "" || base == "off" {
+		return nil, nil
+	}
+	if base == "" {
+		return nil, errors.New("GOCACHE is empty")
+	}
+	return &buildCache{prog: prog, read: []string{base}, dir: dir}, nil
+}
+
+// env points the go command at the cache.
+func (c *buildCache) env() []string {
 	return []string{
-		"GOCACHEPROG=" + prog,
-		gocache.EnvRead + "=" + base,
-		gocache.EnvDir + "=" + filepath.Join(tmp, "gocache"),
-	}, nil
+		"GOCACHEPROG=" + c.prog,
+		gocache.EnvRead + "=" + strings.Join(c.read, string(filepath.ListSeparator)),
+		gocache.EnvDir + "=" + c.dir,
+	}
+}
+
+// under is a cache that reads everything c holds and keeps what builds add
+// in dir, so removing dir frees what one go command built.
+func (c *buildCache) under(dir string) *buildCache {
+	return &buildCache{prog: c.prog, read: append([]string{c.dir}, c.read...), dir: dir}
 }
 
 func (e *engine) phase(name string) func() {
