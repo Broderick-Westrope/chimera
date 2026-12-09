@@ -261,6 +261,9 @@ func (e *engine) triageFailures(ctx context.Context, pr *pkgRun) error {
 		if !orig.Passed {
 			if e.cfg.SkipFailingTests {
 				e.warn("%s: %s fails without any mutant, so it was left out", pr.pkg.Path, test)
+				e.statsMu.Lock()
+				e.report.LeftOut[pr.pkg.Path] = append(e.report.LeftOut[pr.pkg.Path], test)
+				e.statsMu.Unlock()
 				pr.tests = slices.DeleteFunc(pr.tests, func(t string) bool { return t == test })
 				continue
 			}

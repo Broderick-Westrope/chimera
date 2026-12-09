@@ -65,6 +65,13 @@ func Text(w io.Writer, r *engine.Report) {
 	if len(attention) > 0 {
 		fmt.Fprintln(w)
 	}
+	if r.Ratchet != nil && len(r.Ratchet.TestsDropped) > 0 {
+		fmt.Fprintln(w, "Base tests that fail against the branch, so weren't compared:")
+		for _, t := range r.Ratchet.TestsDropped {
+			fmt.Fprintf(w, "  %s\n", t)
+		}
+		fmt.Fprintln(w)
+	}
 
 	for _, d := range r.Disagreements {
 		pos := d.Mutant.Site.Position()

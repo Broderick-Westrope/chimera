@@ -69,6 +69,12 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 		if err != nil {
 			return nil, fmt.Errorf("run the base's tests: %w", err)
 		}
+		for _, importPath := range slices.Sorted(maps.Keys(base.LeftOut)) {
+			for _, test := range base.LeftOut[importPath] {
+				summary.TestsDropped = append(summary.TestsDropped, importPath+" "+test)
+				fmt.Fprintf(log, "chimera: warning: ratchet: the base's %s in %s fails against the branch's code, so it wasn't compared\n", test, importPath)
+			}
+		}
 		for _, m := range base.Mutants {
 			if m.Status.Detected() {
 				killed[m.StableID] = m

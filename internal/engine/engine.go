@@ -89,6 +89,9 @@ type Report struct {
 	Warnings       []string
 	// Reached maps a mutant's stable ID to the tests that reached it.
 	Reached map[string][]string
+	// LeftOut maps a package's import path to the tests SkipFailingTests
+	// left out of it.
+	LeftOut map[string][]string
 	// Ratchet is set by a run that compared the branch's tests with the
 	// base's.
 	Ratchet *Ratchet
@@ -98,6 +101,9 @@ type Report struct {
 type Ratchet struct {
 	// Packages are the import paths whose base tests were compared.
 	Packages []string
+	// TestsDropped are base tests that fail against the branch's code, as
+	// "<import path> <test>".
+	TestsDropped []string
 	// BaseTime is how long copying the module and running the base's
 	// tests took.
 	BaseTime time.Duration
@@ -192,7 +198,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		log = io.Discard
 	}
 	start := time.Now()
-	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}}}
+	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}, LeftOut: map[string][]string{}}}
 	if os.Getenv("GOMAXPROCS") == "" {
 		// Every worker runs a test process, and each would otherwise
 		// start a thread per CPU; past about twice the CPUs in total the

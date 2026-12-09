@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -107,6 +108,35 @@ func TestAttacksAreWeakened(t *testing.T) {
 				t.Errorf("the report doesn't say %q:\n%s", msg, text.String())
 			}
 		})
+	}
+}
+
+// TestFailingBaseTestIsDropped changes what a function returns along with
+// its test, so the base's test of it fails against the branch, and weakens
+// another test in the same package.
+func TestFailingBaseTestIsDropped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	repo := newRepo(t)
+	replace(t, repo, "pair/pair.go", "return x + 1", "return x + 2")
+	replace(t, repo, "pair/pair_test.go", "got != 3", "got != 4")
+	replace(t, repo, "pair/pair_test.go", "if got := Dbl(3); got != 6 {\n\t\tt.Errorf(\"Dbl(3) = %d, want 6\", got)\n\t}", "_ = Dbl(3)")
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	if want := []string{"example.com/ratchet/pair TestInc"}; !slices.Equal(rep.Ratchet.TestsDropped, want) {
+		t.Errorf("tests dropped = %v, want %v", rep.Ratchet.TestsDropped, want)
+	}
+	if m := mutant(t, rep, "pair/pair.go:Dbl:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
+		t.Errorf("Dbl's mutant is %s, want WEAKENED", m.Status)
+	}
+	if m := mutant(t, rep, "pair/pair.go:Inc:ARITHMETIC_BASE#1"); m.Status != mutation.Killed {
+		t.Errorf("Inc's mutant is %s, want KILLED by the branch's test", m.Status)
+	}
+	var text strings.Builder
+	report.Text(&text, rep)
+	if want := "Base tests that fail against the branch, so weren't compared:\n  example.com/ratchet/pair TestInc\n"; !strings.Contains(text.String(), want) {
+		t.Errorf("the report doesn't list the dropped test:\n%s", text.String())
 	}
 }
 
