@@ -53,7 +53,9 @@ An equivalent mutant can land in either gap, which is why every hint ends by all
 
 ## Your build cache
 
-Every rebuild per mutant (the classic engine and `--verify`) compiles the package again, and the go command keeps each result. A `--verify 200` run on Anvil's `internal/agent` used to add about 12 GB to `~/Library/Caches/go-build`. Chimera now runs every go command it starts with itself as the `GOCACHEPROG`: builds read your cache, so dependencies still hit, but what they add goes to the run's scratch directory and is deleted with it. `--shared-build-cache` turns this off, and it's off anyway when you set `GOCACHEPROG` yourself or `GOCACHE=off`.
+Every rebuild per mutant (the classic engine and `--verify`) compiles the package again, and the go command keeps each result. A `--verify 200` run on Anvil's `internal/agent` used to add about 12 GB to `~/Library/Caches/go-build`. Chimera now runs every go command it starts (loading packages, building the rewritten test binaries, the classic engine and `--verify`) with itself as the `GOCACHEPROG`, and test processes inherit it. Builds read your cache, so dependencies you've built before still hit, but what they add goes to a scratch directory under the run's temporary directory (`$TMPDIR/chimera-*/gocache`) and is deleted with it. Each classic or `--verify` rebuild keeps its own build in a directory of its own, removed once that mutant is judged, so scratch peaks at what the run's shared builds add plus one build per rebuild running at once, not at one per mutant.
+
+`--shared-build-cache` turns this off, and it's off anyway when `go env` names a `GOCACHEPROG` of your own or `GOCACHE=off`. A CI job that saves `GOCACHE` between runs may prefer `--shared-build-cache`: with isolation, the dependencies a cold run compiles are thrown away rather than saved for the next one.
 
 ## Assumptions
 
