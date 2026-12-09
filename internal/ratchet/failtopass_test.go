@@ -309,7 +309,8 @@ func TestOldDeadlockTimesOutAndCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if err := ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep); err != nil {
+	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if took := time.Since(start); took > 60*time.Second {
@@ -647,12 +648,45 @@ func TestFailToPassWaitsForTheCopysLock(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = ratchet.FailToPass(ctx, engine.Config{Dir: repo, Diff: "main"}, cacheDir, &engine.Report{})
+	_, err = ratchet.FailToPass(ctx, engine.Config{Dir: repo, Diff: "main"}, cacheDir, &engine.Report{})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v, want the check to wait for the lock until its context ends", err)
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(lockPath), "base")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the copy was written while another run held the lock (%v)", err)
+	}
+}
+
+// TestInterruptedCheckSaysSo cancels the check once it starts the copy, and
+// checks the error is the interrupt rather than a broken copy.
+func TestInterruptedCheckSaysSo(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	commit(t, repo)
+	cfg := engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}
+	rep, err := engine.Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for ctx.Err() == nil {
+			if copies, _ := filepath.Glob(filepath.Join(cacheDir, "chimera", "*", "base")); len(copies) > 0 {
+				cancel()
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	_, err = ratchet.FailToPass(ctx, cfg, cacheDir, rep)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want the interrupt", err)
 	}
 }
 
@@ -679,7 +713,8 @@ func TestRatchetAndFailToPassShareTheCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ratchet.FailToPass(context.Background(), cfg, cacheDir, rep); err != nil {
+	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, cacheDir, rep)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if m := mutant(t, rep, "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
@@ -722,7 +757,8 @@ func TestFailToPassCacheProgLeavesAnEmptyUserCacheEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep); err != nil {
+	rep.FailToPass, err = ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if got := regressionTests(rep.FailToPass, "example.com/f2p/clamp"); !slices.Equal(got, []string{"TestLarge"}) {
@@ -764,9 +800,11 @@ func failToPass(t *testing.T, repo string, patterns ...string) *engine.Report {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep); err != nil {
+	f, err := ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep)
+	if err != nil {
 		t.Fatal(err)
 	}
+	rep.FailToPass = f
 	return rep
 }
 

@@ -69,9 +69,6 @@ func run(args []string) int {
 	} else {
 		rep, err = engine.Run(ctx, cfg)
 	}
-	if err == nil && opts.failToPass {
-		err = ratchet.FailToPass(ctx, cfg, copyRoot(), rep)
-	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, "chimera: interrupted")
@@ -79,6 +76,22 @@ func run(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
 		return 2
+	}
+	// A check that errors leaves the mutation report it ran after intact,
+	// so the report is still written, with the error in its warnings.
+	checkFailed := false
+	if opts.failToPass {
+		rep.FailToPass, err = ratchet.FailToPass(ctx, cfg, copyRoot(), rep)
+		if errors.Is(err, context.Canceled) {
+			fmt.Fprintln(os.Stderr, "chimera: interrupted")
+			return 130
+		}
+		if err != nil {
+			checkFailed = true
+			msg := fmt.Sprintf("the fail-to-pass check failed, so the branch's tests weren't checked against the old code: %v", err)
+			rep.Warnings = append(rep.Warnings, msg)
+			fmt.Fprintf(os.Stderr, "chimera: %s\n", msg)
+		}
 	}
 	text := os.Stdout
 	if opts.json == "-" || opts.html == "-" || opts.mte == "-" {
@@ -102,6 +115,9 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
 			return 2
 		}
+	}
+	if checkFailed {
+		return 2
 	}
 	if len(rep.Disagreements) > 0 || (rep.Failed() && !opts.noFail) {
 		return 1

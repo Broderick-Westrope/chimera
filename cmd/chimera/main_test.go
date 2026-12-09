@@ -86,10 +86,14 @@ func TestFailToPassExitCode(t *testing.T) {
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	tests := map[string]struct {
 		withTest bool
-		want     int
+		// brokenCache puts the copy where it can't be created, so the
+		// check errors after the mutation run.
+		brokenCache bool
+		want        int
 	}{
 		"fix with its regression test": {withTest: true, want: 0},
 		"fix without a test":           {want: 1},
+		"check that errors":            {withTest: true, brokenCache: true, want: 2},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -122,8 +126,36 @@ func TestFailToPassExitCode(t *testing.T) {
 			}
 			git("add", "-A")
 			git("commit", "-q", "-m", "fix")
-			if got := run([]string{"run", "--fail-to-pass", "--diff", "main", "--quiet", "--no-cache", "--shared-build-cache", "-C", repo}); got != tc.want {
+			if tc.brokenCache {
+				file := filepath.Join(t.TempDir(), "file")
+				if err := os.WriteFile(file, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("HOME", file)
+				t.Setenv("XDG_CACHE_HOME", file)
+			}
+			stdout := filepath.Join(t.TempDir(), "stdout")
+			f, err := os.Create(stdout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := os.Stdout
+			os.Stdout = f
+			got := run([]string{"run", "--fail-to-pass", "--diff", "main", "--quiet", "--no-cache", "--shared-build-cache", "-C", repo})
+			os.Stdout = saved
+			f.Close()
+			if got != tc.want {
 				t.Errorf("exit code = %d, want %d", got, tc.want)
+			}
+			text, err := os.ReadFile(stdout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(text), "Killed: ") {
+				t.Errorf("the report wasn't printed:\n%s", text)
+			}
+			if tc.brokenCache && !strings.Contains(string(text), "fail-to-pass check failed") {
+				t.Errorf("the report doesn't say the check failed:\n%s", text)
 			}
 		})
 	}

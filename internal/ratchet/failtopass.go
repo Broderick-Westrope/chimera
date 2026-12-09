@@ -31,13 +31,13 @@ import (
 // file the branch changed its merge base version, runs the tests of the
 // packages in cfg.Patterns whose code or tests changed, and runs those that
 // fail again on the branch's code. rep is the branch's run, whose traced
-// durations set the old run's timeouts; the outcome goes in rep.FailToPass.
-func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *engine.Report) error {
+// durations set the old run's timeouts.
+func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *engine.Report) (*engine.FailToPass, error) {
 	if cfg.Diff == "" {
-		return errors.New("the fail-to-pass check needs --diff to know the base")
+		return nil, errors.New("the fail-to-pass check needs --diff to know the base")
 	}
 	if cfg.Mutant != "" {
-		return errors.New("the fail-to-pass check can't be combined with --mutant")
+		return nil, errors.New("the fail-to-pass check can't be combined with --mutant")
 	}
 	log := cfg.Log
 	if log == nil {
@@ -47,7 +47,7 @@ func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *en
 	prune(cacheDir, log)
 	tmp, err := os.MkdirTemp("", "chimera-fail-to-pass-")
 	if err != nil {
-		return fmt.Errorf("create temporary directory: %w", err)
+		return nil, fmt.Errorf("create temporary directory: %w", err)
 	}
 	defer os.RemoveAll(tmp)
 	var goEnv []string
@@ -58,12 +58,12 @@ func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *en
 	}
 	fp, err := newFailPlan(cfg, goEnv)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	out := &engine.FailToPass{Changed: fp.changed, NotChecked: fp.notChecked, Unmapped: fp.unmapped}
 	if len(fp.changed) > 0 {
 		if err := fp.check(ctx, cfg, cacheDir, tmp, rep, log); err != nil {
-			return err
+			return nil, err
 		}
 		out.BaseModules = fp.baseModules
 		out.Untested = true
@@ -76,8 +76,7 @@ func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *en
 	}
 	out.KeptFromBranch = fp.kept
 	out.Time = time.Since(start)
-	rep.FailToPass = out
-	return nil
+	return out, nil
 }
 
 // failPlan is what a fail-to-pass check undoes and runs.
@@ -450,6 +449,9 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		fmt.Fprintf(log, "chimera: fail-to-pass: timing the branch's tests of %s\n", pk.importPath)
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
 		out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return fmt.Errorf("fail-to-pass: the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
 		}
@@ -528,6 +530,9 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		}
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
 		out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return fmt.Errorf("fail-to-pass: the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
 		}
@@ -613,12 +618,12 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 	unbuilt := ""
 	for round := range maxRestoreRounds + 1 {
 		out, err := fp.buildTests(ctx, dir, pk.bin, tags)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err == nil {
 			built = true
 			break
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
 		}
 		if round == 0 {
 			pk.result.CompileErrors = string(out)
