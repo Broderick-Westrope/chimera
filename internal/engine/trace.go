@@ -198,7 +198,8 @@ func tail(s string, lines int) string {
 }
 
 // testsToTrace is every test, or for --mutant with a usable cache only the
-// tests that could reach the mutant now.
+// new and changed tests; the tests the last run saw reach the mutant are
+// recorded from the cache without running.
 func (e *engine) testsToTrace(pr *pkgRun) []string {
 	if e.cfg.Mutant == "" || e.cache == nil {
 		return pr.tests
@@ -212,11 +213,16 @@ func (e *engine) testsToTrace(pr *pkgRun) []string {
 	if m == nil {
 		return pr.tests
 	}
-	tests, ok := e.cache.testsFor(pr.pkg, m.StableID, pr.tests)
+	cached, ok := e.cache.reachFor(pr.pkg, m.StableID, pr.tests)
 	if !ok {
 		fmt.Fprintf(e.log, "chimera: the package changed since the last run, so every test is traced\n")
 		return pr.tests
 	}
-	fmt.Fprintf(e.log, "chimera: tracing %d of %d tests, from the last run's reach and changed test files\n", len(tests), len(pr.tests))
-	return tests
+	for t, d := range cached.reached {
+		pr.traced[t] = true
+		pr.duration[t] = d
+		pr.reach[m.ID] = append(pr.reach[m.ID], t)
+	}
+	fmt.Fprintf(e.log, "chimera: %d tests reach the mutant per the last run; tracing %d new or changed tests\n", len(cached.reached), len(cached.retrace))
+	return cached.retrace
 }

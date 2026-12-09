@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
 )
@@ -27,6 +28,8 @@ type lastRun struct {
 type cachedPackage struct {
 	Files map[string]string `json:"files"`
 	Tests []string          `json:"tests"`
+	// Durations are each test's traced time in milliseconds.
+	Durations map[string]int64 `json:"durations"`
 	// Reached has an entry, possibly empty, for every mutant the run
 	// judged, so a missing entry means "unknown", not "reached by none".
 	Reached map[string][]string `json:"reached"`
@@ -67,7 +70,10 @@ func saveLastRun(e *engine) error {
 		if !pr.hasTests {
 			continue
 		}
-		cp := &cachedPackage{Files: hashFiles(pr.pkg.Dir), Tests: pr.tests, Reached: map[string][]string{}}
+		cp := &cachedPackage{Files: hashFiles(pr.pkg.Dir), Tests: pr.tests, Reached: map[string][]string{}, Durations: map[string]int64{}}
+		for t, d := range pr.duration {
+			cp.Durations[t] = d.Milliseconds()
+		}
 		for _, s := range pr.sites {
 			for _, m := range s.Mutants {
 				if m.Engine == mutation.EngineSchemata {
@@ -90,55 +96,72 @@ func saveLastRun(e *engine) error {
 	return nil
 }
 
-// testsFor returns the tests that could reach the mutant now: those the
-// last run saw reach it, any test that's new since, and every test in a
-// test file that changed. It returns false when the cache can't answer,
-// because the package's code changed or the mutant wasn't judged.
-func (lr *lastRun) testsFor(pkg *mutation.Package, stableID string, current []string) ([]string, bool) {
+// cachedReach is what the last run knows about one mutant's tests now.
+type cachedReach struct {
+	// reached are tests the last run saw reach the mutant, in unchanged
+	// test files, with their traced durations. They needn't be traced again.
+	reached map[string]time.Duration
+	// retrace are tests that are new or in a changed test file, which
+	// must be traced to learn whether they reach it.
+	retrace []string
+}
+
+// reachFor answers from the last run when it can: the package's non-test
+// code must be unchanged and the mutant must have been judged. It returns
+// false otherwise.
+func (lr *lastRun) reachFor(pkg *mutation.Package, stableID string, current []string) (cachedReach, bool) {
 	cp := lr.Packages[pkg.Path]
 	if cp == nil {
-		return nil, false
+		return cachedReach{}, false
 	}
 	reached, known := cp.Reached[stableID]
 	if !known {
-		return nil, false
+		return cachedReach{}, false
 	}
 	now := hashFiles(pkg.Dir)
-	var changedTests []string
+	var changedTestFiles []string
 	for name, sum := range now {
-		isTest := strings.HasSuffix(name, "_test.go")
 		if cp.Files[name] == sum {
 			continue
 		}
-		if !isTest {
-			return nil, false
+		if !strings.HasSuffix(name, "_test.go") {
+			return cachedReach{}, false
 		}
-		changedTests = append(changedTests, name)
+		changedTestFiles = append(changedTestFiles, name)
 	}
 	for name := range cp.Files {
 		if _, ok := now[name]; !ok && !strings.HasSuffix(name, "_test.go") {
-			return nil, false
+			return cachedReach{}, false
 		}
 	}
 
-	want := map[string]bool{}
-	for _, t := range reached {
-		want[t] = true
-	}
+	retrace := map[string]bool{}
 	for _, t := range current {
 		if !slices.Contains(cp.Tests, t) {
-			want[t] = true
+			retrace[t] = true
 		}
 	}
-	for _, name := range changedTests {
+	for _, name := range changedTestFiles {
 		for _, t := range testsDeclaredIn(filepath.Join(pkg.Dir, name)) {
-			want[t] = true
+			retrace[t] = true
 		}
 	}
-	var out []string
+	out := cachedReach{reached: map[string]time.Duration{}}
+	for _, t := range reached {
+		if !slices.Contains(current, t) || retrace[t] {
+			continue
+		}
+		ms, ok := cp.Durations[t]
+		if !ok {
+			// Without a duration there's no budget to time it out by.
+			retrace[t] = true
+			continue
+		}
+		out.reached[t] = time.Duration(ms) * time.Millisecond
+	}
 	for _, t := range current {
-		if want[t] {
-			out = append(out, t)
+		if retrace[t] {
+			out.retrace = append(out.retrace, t)
 		}
 	}
 	return out, true
