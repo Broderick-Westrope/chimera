@@ -151,6 +151,7 @@ func TestFailingBaseTestIsDropped(t *testing.T) {
 	if want := []string{"example.com/ratchet/pair TestInc"}; !slices.Equal(rep.Ratchet.TestsDropped, want) {
 		t.Errorf("tests dropped = %v, want %v", rep.Ratchet.TestsDropped, want)
 	}
+	wantWarning(t, rep, "the base's TestInc in example.com/ratchet/pair")
 	if m := mutant(t, rep, "pair/pair.go:Dbl:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
 		t.Errorf("Dbl's mutant is %s, want WEAKENED", m.Status)
 	}
@@ -216,6 +217,7 @@ func TestUncompilableBaseTestFileIsNotCompared(t *testing.T) {
 	if want := []string{"api/old_test.go"}; !slices.Equal(rep.Ratchet.FilesNotCompared, want) {
 		t.Errorf("files not compared = %v, want %v", rep.Ratchet.FilesNotCompared, want)
 	}
+	wantWarning(t, rep, "the base's api/old_test.go doesn't compile against the branch's code")
 	if want := []string{"example.com/ratchet/api"}; !slices.Equal(rep.Ratchet.Packages, want) {
 		t.Errorf("packages compared = %v, want %v", rep.Ratchet.Packages, want)
 	}
@@ -448,6 +450,18 @@ func write(t *testing.T, repo, rel, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// wantWarning checks a warning containing want is in the report's
+// warnings, which gates read along with the exit code.
+func wantWarning(t *testing.T, rep *engine.Report, want string) {
+	t.Helper()
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, want) {
+			return
+		}
+	}
+	t.Errorf("warnings = %q, want one containing %q", rep.Warnings, want)
 }
 
 func remove(t *testing.T, repo, rel string) {

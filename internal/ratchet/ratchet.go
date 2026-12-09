@@ -72,14 +72,14 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 				return nil, err
 			}
 			summary.FilesNotCompared = append(summary.FilesNotCompared, filepath.ToSlash(moduleRel))
-			fmt.Fprintf(log, "chimera: warning: ratchet: the base's %s doesn't compile against the branch's code, so its tests weren't compared\n", rel)
+			plan.warnings = append(plan.warnings, fmt.Sprintf("ratchet: the base's %s doesn't compile against the branch's code, so its tests weren't compared", filepath.ToSlash(moduleRel)))
 		}
 		for _, p := range plan.pkgs {
 			if compiled[p.dir] {
 				summary.Packages = append(summary.Packages, p.importPath)
 			} else {
 				summary.PackagesNotCompared = append(summary.PackagesNotCompared, p.importPath)
-				fmt.Fprintf(log, "chimera: warning: ratchet: the base's tests of %s don't compile against the branch's code, so none were compared\n", p.importPath)
+				plan.warnings = append(plan.warnings, fmt.Sprintf("ratchet: the base's tests of %s don't compile against the branch's code, so none were compared", p.importPath))
 			}
 		}
 	}
@@ -104,7 +104,7 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 		for _, importPath := range slices.Sorted(maps.Keys(base.LeftOut)) {
 			for _, test := range base.LeftOut[importPath] {
 				summary.TestsDropped = append(summary.TestsDropped, importPath+" "+test)
-				fmt.Fprintf(log, "chimera: warning: ratchet: the base's %s in %s fails against the branch's code, so it wasn't compared\n", test, importPath)
+				plan.warnings = append(plan.warnings, fmt.Sprintf("ratchet: the base's %s in %s fails against the branch's code, so it wasn't compared", test, importPath))
 			}
 		}
 		for _, m := range base.Mutants {
