@@ -38,6 +38,10 @@ type Config struct {
 	// When the mutant survives, that test is run alone against it, and a
 	// confirmed failure there kills it.
 	ConfirmedBy map[string]string
+	// JudgeTests, by package import path, are the only tests that package's
+	// mutants are judged with; a mutant none of them reaches isn't judged,
+	// and is left NOT COVERED. A package it doesn't name is judged as usual.
+	JudgeTests map[string][]string
 	// Mutant re-judges only the mutant with this stable ID (or a unique
 	// prefix of one).
 	Mutant             string
@@ -143,8 +147,12 @@ func (r *Report) Failed() bool {
 
 // pkgRun is one package's state through the run.
 type pkgRun struct {
-	pkg   *mutation.Package
-	sites []*mutation.Site
+	pkg *mutation.Package
+	// judgeTests, when restricted is set, are the only tests the package's
+	// mutants are judged with (Config.JudgeTests).
+	judgeTests []string
+	restricted bool
+	sites      []*mutation.Site
 	// traceOnly are sites in the rewrite only so the trace records what
 	// they see for a site in sites, such as the && or || a --mutant
 	// negation is the left operand of. They are never judged or reported.
@@ -263,6 +271,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if err := e.trace(ctx); err != nil {
 		return nil, err
 	}
+	e.restrictJudging()
 	if cfg.Overhead {
 		e.measureOverhead(ctx)
 	}

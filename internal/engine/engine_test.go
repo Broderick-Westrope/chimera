@@ -334,3 +334,36 @@ func TestAdd(t *testing.T) {
 		t.Errorf("no warning about the setup trace: %v", rep.Warnings)
 	}
 }
+
+// TestJudgeTestsRestrictsJudging judges a package with one of its two tests
+// and checks only the mutants that test reaches are judged, by it alone.
+func TestJudgeTestsRestrictsJudging(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"p/p.go":      "package p\n\nfunc Add(a, b int) int { return a + b }\n\nfunc Less(a, b int) bool { return a < b }\n",
+		"p/a_test.go": "package p\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatal(Add(2, 3))\n\t}\n}\n",
+		"p/l_test.go": "package p\n\nimport \"testing\"\n\nfunc TestLess(t *testing.T) {\n\tif !Less(1, 2) || Less(2, 1) {\n\t\tt.Fatal(Less(1, 2))\n\t}\n}\n",
+	})
+	var log lockedBuilder
+	rep, err := engine.Run(context.Background(), engine.Config{Dir: dir, NoCache: true, Log: &log, JudgeTests: map[string][]string{"example.com/m/p": {"TestLess"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range rep.Mutants {
+		switch m.Site.Func {
+		case "Add":
+			if m.Status != mutation.NotCovered {
+				t.Errorf("%s is %s, want NOT COVERED: only TestAdd reaches it", m.StableID, m.Status)
+			}
+		case "Less":
+			if m.Status == mutation.Killed && m.KilledBy != "TestLess" {
+				t.Errorf("%s was killed by %s", m.StableID, m.KilledBy)
+			}
+			if m.Status == mutation.NotCovered {
+				t.Errorf("%s wasn't judged", m.StableID)
+			}
+		}
+	}
+	if want := "chimera: example.com/m/p: judging with 1 of its 2 tests, which reach 2 of its 3 mutants\n"; !strings.Contains(log.String(), want) {
+		t.Errorf("missing %q in:\n%s", want, log.String())
+	}
+}

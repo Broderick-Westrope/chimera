@@ -47,6 +47,11 @@ func (e *engine) classic(ctx context.Context) {
 					m.Reason = "the package has no tests"
 					continue
 				}
+				if pr.restricted && len(pr.judgeTests) == 0 {
+					m.Status = mutation.NotCovered
+					m.Reason = "it is judged with no tests"
+					continue
+				}
 				jobs = append(jobs, job{pr, m})
 			}
 		}
@@ -60,7 +65,9 @@ func (e *engine) classic(ctx context.Context) {
 	for _, j := range jobs {
 		fns = append(fns, func() {
 			start := time.Now()
-			j.m.Status = e.classicJudge(ctx, j.pr, j.m, nil)
+			// nil runs every test; a restricted package runs only its
+			// judging tests.
+			j.m.Status = e.classicJudge(ctx, j.pr, j.m, j.pr.judgeTests)
 			j.m.Duration = time.Since(start)
 		})
 	}
