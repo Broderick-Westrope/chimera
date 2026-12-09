@@ -85,13 +85,24 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	if err != nil {
 		return nil, err
 	}
+	lines, err := diff.Changed(plan.moduleDir, cfg.Diff)
+	if err != nil {
+		return nil, err
+	}
+	kept := rep.Mutants[:0]
 	for _, m := range rep.Mutants {
 		b := killed[m.StableID]
 		if b != nil && (m.Status == mutation.Lived || m.Status == mutation.NotCovered) {
 			m.Status = mutation.Weakened
 			m.KilledOnBaseBy = b.KilledBy
 		}
+		// The base's kills that still hold are only there to be checked;
+		// a --diff report never had them.
+		if m.Status == mutation.Weakened || b == nil || lines.Contains(resolve(m.Site.File.Path), m.Site.Position().Line) {
+			kept = append(kept, m)
+		}
 	}
+	rep.Mutants = kept
 	rep.Ratchet = summary
 	return rep, nil
 }

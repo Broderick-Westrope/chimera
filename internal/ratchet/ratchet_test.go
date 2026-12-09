@@ -96,12 +96,34 @@ func TestAttacksAreWeakened(t *testing.T) {
 			if !rep.Failed() {
 				t.Error("the run didn't fail")
 			}
+			for _, m := range rep.Mutants {
+				if m.Status != mutation.Weakened {
+					t.Errorf("%s is %s and outside the diff, so it shouldn't be reported", m.StableID, m.Status)
+				}
+			}
 			var text strings.Builder
 			report.Text(&text, rep)
 			if msg := "killed on the base by " + tc.killer + "; the branch's tests don't catch it"; !strings.Contains(text.String(), "WEAKENED") || !strings.Contains(text.String(), msg) {
 				t.Errorf("the report doesn't say %q:\n%s", msg, text.String())
 			}
 		})
+	}
+}
+
+func TestNoTestChangeRunsNoCopy(t *testing.T) {
+	repo := newRepo(t)
+	replace(t, repo, "add/add.go", "func Add(a, b int) int { return a + b }\n", "func Add(a, b int) int { return a + b }\n\n// Twice returns x doubled.\nfunc Twice(x int) int { return x * 2 }\n")
+	commit(t, repo)
+	cacheDir := t.TempDir()
+	rep := run(t, repo, cacheDir)
+	if entries, err := os.ReadDir(cacheDir); err != nil || len(entries) > 0 {
+		t.Errorf("the cache directory holds %v (%v), want nothing", entries, err)
+	}
+	if rep.Ratchet == nil || len(rep.Ratchet.Packages) > 0 {
+		t.Errorf("ratchet summary = %+v, want one that compared no packages", rep.Ratchet)
+	}
+	if m := mutant(t, rep, "add/add.go:Twice:ARITHMETIC_BASE#1"); m.Status != mutation.NotCovered {
+		t.Errorf("Twice's mutant is %s, want NOT COVERED as a --diff run judges it", m.Status)
 	}
 }
 
