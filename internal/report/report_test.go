@@ -108,3 +108,19 @@ func TestJSONGaps(t *testing.T) {
 		t.Errorf("no infected_by field:\n%s", data)
 	}
 }
+
+// TestWeakenedCountsAsASurvivor checks a WEAKENED mutant counts against
+// efficacy and by its gap, as a LIVED one does.
+func TestWeakenedCountsAsASurvivor(t *testing.T) {
+	rep := gapReport(t)
+	rep.Ratchet = &engine.Ratchet{}
+	rep.Mutants[0].Status = mutation.Weakened
+	rep.Mutants[0].KilledOnBaseBy = "TestAddBase"
+	var b strings.Builder
+	report.Text(&b, rep)
+	for _, want := range []string{"Test efficacy: 25.00%\n", "  ARITHMETIC_BASE          propagation 1\n"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, b.String())
+		}
+	}
+}

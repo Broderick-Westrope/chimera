@@ -93,7 +93,7 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, ", Weakened: %d", counts[mutation.Weakened])
 	}
 	fmt.Fprintln(w)
-	judged := counts[mutation.Killed] + counts[mutation.Lived] + counts[mutation.TimedOut]
+	judged := counts[mutation.Killed] + counts[mutation.Lived] + counts[mutation.Weakened] + counts[mutation.TimedOut]
 	if judged > 0 {
 		fmt.Fprintf(w, "Test efficacy: %.2f%%\n", 100*float64(counts[mutation.Killed]+counts[mutation.TimedOut])/float64(judged))
 	}
@@ -139,11 +139,11 @@ func Text(w io.Writer, r *engine.Report) {
 	fmt.Fprintf(w, "Time: %s on %d workers (%s)\n", r.Total.Round(time.Millisecond), r.Workers, strings.Join(phases, ", "))
 }
 
-// gapCounts counts LIVED mutants by operator and gap.
+// gapCounts counts LIVED and WEAKENED mutants by operator and gap.
 func gapCounts(ms []*mutation.Mutant) map[string]map[mutation.Gap]int {
 	out := map[string]map[mutation.Gap]int{}
 	for _, m := range ms {
-		if m.Status != mutation.Lived || m.Gap == "" {
+		if (m.Status != mutation.Lived && m.Status != mutation.Weakened) || m.Gap == "" {
 			continue
 		}
 		op := m.Operator.String()
