@@ -20,7 +20,8 @@ func TestCacheProgLeavesTheUserCacheAlone(t *testing.T) {
 	}
 	tmp := t.TempDir()
 	exe := filepath.Join(tmp, "Brodie's bin", "chimera")
-	if out, err := exec.Command("go", "build", "-o", exe, ".").CombinedOutput(); err != nil {
+	out, err := exec.Command("go", "build", "-o", exe, ".").CombinedOutput()
+	if err != nil {
 		t.Fatalf("build chimera: %v\n%s", err, out)
 	}
 	mod := filepath.Join(tmp, "mod")
@@ -74,16 +75,16 @@ func TestCacheProgLeavesTheUserCacheAlone(t *testing.T) {
 	}
 }
 
-func tree(t *testing.T, dir string) map[string]bool {
+func tree(t *testing.T, dir string) map[string]struct{} {
 	t.Helper()
-	out := map[string]bool{}
+	out := map[string]struct{}{}
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if !d.IsDir() {
 			rel, _ := filepath.Rel(dir, path)
-			out[rel] = true
+			out[rel] = struct{}{}
 		}
 		return nil
 	})

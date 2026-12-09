@@ -19,7 +19,8 @@ func TestCacheProgLeavesAnEmptyUserCacheEmpty(t *testing.T) {
 		t.Skip("builds the standard library from an empty cache")
 	}
 	exe := filepath.Join(t.TempDir(), "chimera")
-	if out, err := exec.Command("go", "build", "-o", exe, "../../cmd/chimera").CombinedOutput(); err != nil {
+	out, err := exec.Command("go", "build", "-o", exe, "../../cmd/chimera").CombinedOutput()
+	if err != nil {
 		t.Fatalf("build chimera: %v\n%s", err, out)
 	}
 	userCache := t.TempDir()

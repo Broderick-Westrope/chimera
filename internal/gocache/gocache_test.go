@@ -334,7 +334,8 @@ func TestScratchDir(t *testing.T) {
 		if err := gocache.Serve(strings.NewReader(""), io.Discard, nil, dir); err != nil {
 			t.Fatal(err)
 		}
-		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
 			t.Errorf("scratch dir not created: %v", err)
 		}
 	})

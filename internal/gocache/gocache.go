@@ -183,7 +183,8 @@ func output(from, dir string, e entry) (string, bool) {
 		return src, true
 	}
 	dst := fileName(dir, e.output, "d")
-	if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() && info.Size() == e.size {
+	have, err := os.Stat(dst)
+	if err == nil && have.Mode().IsRegular() && have.Size() == e.size {
 		return dst, true
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
