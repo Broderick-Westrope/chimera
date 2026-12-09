@@ -13,6 +13,13 @@ import (
 	"github.com/Broderick-Westrope/chimera/internal/schemata"
 )
 
+// Hints end by allowing that the mutant may be equivalent to the original.
+const (
+	addOne      = ": add one, or the code behaves the same there"
+	assertOnIt  = ": assert on what it affects, or the code is redundant"
+	behavesSame = ", or the code behaves the same there"
+)
+
 // classifyGaps gives every LIVED mutant the gap that let it live, from what
 // the trace saw of it.
 func (e *engine) classifyGaps() {
@@ -29,9 +36,9 @@ func (e *engine) classifyGaps() {
 					continue
 				}
 				classify(m, pr.reach[m.ID], pr.facts[m.ID], logical)
-				if m.Gap == mutation.GapAssertion && fromSetup(m, pr.setupReach[m.ID], pr.setup[m.ID], logical) {
+				if m.Gap == mutation.GapAssertion && fromSetup(m, pr.setupReach[m.ID], pr.setup[m.ID]) {
 					m.InfectedBy = nil
-					m.Hint = "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant"
+					m.Hint = "changed during package setup (init or TestMain), which every test runs; tests may also change it" + assertOnIt
 				}
 			}
 		}
@@ -41,15 +48,15 @@ func (e *engine) classifyGaps() {
 
 // logicalSites are the && and || the schemata rewrote, whose helpers record
 // what the comparison on their left decided.
-func logicalSites(pr *pkgRun) map[ast.Node]bool {
-	out := map[ast.Node]bool{}
+func logicalSites(pr *pkgRun) map[ast.Node]struct{} {
+	out := map[ast.Node]struct{}{}
 	for _, s := range pr.rewritten() {
 		if pr.fallback[s] != "" {
 			continue
 		}
 		for _, m := range s.Mutants {
 			if m.Form == "logical" && m.Status != mutation.NotViable {
-				out[s.Node] = true
+				out[s.Node] = struct{}{}
 			}
 		}
 	}
@@ -58,7 +65,7 @@ func logicalSites(pr *pkgRun) map[ast.Node]bool {
 
 // fromSetup reports whether package setup alone already made the
 // difference the gap's hint would credit to tests.
-func fromSetup(m *mutation.Mutant, reached bool, setup testFacts, logical map[ast.Node]bool) bool {
+func fromSetup(m *mutation.Mutant, reached bool, setup testFacts) bool {
 	if alwaysInfects(m) {
 		return reached
 	}
@@ -94,13 +101,13 @@ func (e *engine) logUncatchableKills() {
 	slices.Sort(ids)
 	fmt.Fprintf(e.log, "chimera: %d killed mutants had no traced execution that could kill them", len(ids))
 	if len(ids) > 0 {
-		fmt.Fprintf(e.log, ": %s", tests(ids))
+		fmt.Fprintf(e.log, ": %s", names(ids))
 	}
 	fmt.Fprintln(e.log)
 }
 
 // uncatchable reports whether the trace saw nothing that could kill m.
-func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFacts, logical map[ast.Node]bool) bool {
+func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFacts, logical map[ast.Node]struct{}) bool {
 	var all testFacts
 	for _, t := range reached {
 		all |= facts[t]
@@ -109,7 +116,8 @@ func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFact
 	case m.Operator == mutation.ConditionalsNegation:
 		// A flip always changes the decision unless the right operand of
 		// an && or || hid it every time.
-		return m.Site.Logical == mutation.LogicalLeft && logical[m.Site.LogicalParent] && all&(factDecidedTrue|factDecidedFalse|factUndecidable) == 0
+		_, rewritten := logical[m.Site.LogicalParent]
+		return m.Site.Logical == mutation.LogicalLeft && rewritten && all&(factDecidedTrue|factDecidedFalse|factUndecidable) == 0
 	case m.Form == "branch", m.Form == "stmt-if":
 		return false
 	}
@@ -118,7 +126,7 @@ func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFact
 
 // classify sets m's gap, hint and infecting tests from the tests that
 // reached it and what each one's trace saw.
-func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, logical map[ast.Node]bool) {
+func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, logical map[ast.Node]struct{}) {
 	seen := func(f testFacts) bool {
 		for _, t := range reached {
 			if facts[t]&f != 0 {
@@ -147,32 +155,32 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 
 	case m.Operator == mutation.InvertLogical:
 		n := site.Node.(*ast.BinaryExpr)
-		a, b := "true", "false"
+		left := "true"
+		right := "false"
 		if n.Op == token.LOR {
-			a, b = b, a
+			left, right = right, left
 		}
-		missing := fmt.Sprintf("`%s` %s and `%s` %s", source(site.File, n.X), a, source(site.File, n.Y), b)
+		missing := fmt.Sprintf("`%s` %s and `%s` %s", source(site.File, n.X), left, source(site.File, n.Y), right)
 		if infected := with(factInfected); len(infected) > 0 {
 			setAssertion(m, infected, decidingSiblings(site))
 			return
 		}
 		if !seen(factUndecidable) {
 			m.Gap = mutation.GapInput
-			m.Hint = fmt.Sprintf("no test runs this with %s: add one, or the code behaves the same there", missing)
+			m.Hint = "no test runs this with " + missing + addOne
 			return
 		}
 		if schemata.HasSideEffects(site.File.Pkg.Info, n.Y) {
 			m.Hint = fmt.Sprintf("the mutant skips `%s`, whose side effects the trace can't see: assert on them, or add a case with %s", source(site.File, n.Y), missing)
 			return
 		}
-		m.Hint = fmt.Sprintf("where `%s` short-circuited %s the trace can't tell whether %s differs, and no other run changed the value: add a case with %s, or the code behaves the same there", source(site.File, n.X), n.Op, m.To, missing)
+		m.Hint = fmt.Sprintf("where `%s` short-circuited %s the trace can't tell whether %s differs, and no other run changed the value: add a case with %s", source(site.File, n.X), n.Op, m.To, missing) + behavesSame
 		return
 
 	case alwaysInfects(m):
 		m.Gap = mutation.GapAssertion
-		m.InfectedBy = append([]string{}, reached...)
-		slices.Sort(m.InfectedBy)
-		m.Hint = fmt.Sprintf("%s ran this and passed with `%s` in effect: assert on what it affects, or the code is redundant", tests(m.InfectedBy), m.To)
+		m.InfectedBy = slices.Sorted(slices.Values(reached))
+		m.Hint = fmt.Sprintf("%s ran this and passed with `%s` in effect", names(m.InfectedBy), m.To) + assertOnIt
 		return
 
 	case m.Form == "stmt-if":
@@ -189,11 +197,11 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		return
 	}
 	if seen(factUndecidable) {
-		m.Hint = "the trace can't compare float zeros' signs or NaNs, and no other run changed the value: add a case " + inputCondition(m) + ", or the code behaves the same there"
+		m.Hint = "the trace can't compare float zeros' signs or NaNs, and no other run changed the value: add a case " + inputCondition(m) + behavesSame
 		return
 	}
 	m.Gap = mutation.GapInput
-	m.Hint = "no test runs this " + inputCondition(m) + ": add one, or the code behaves the same there"
+	m.Hint = "no test runs this " + inputCondition(m) + addOne
 }
 
 // setAssertion gives m the assertion gap from the tests that changed its
@@ -203,15 +211,15 @@ func setAssertion(m *mutation.Mutant, infected []string, siblings string) {
 	m.Gap = mutation.GapAssertion
 	m.InfectedBy = infected
 	if siblings != "" {
-		m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, add a case with %s, or the code is redundant", tests(infected), siblings)
+		m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, add a case with %s, or the code is redundant", names(infected), siblings)
 		return
 	}
-	m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, or the code is redundant", tests(infected))
+	m.Hint = names(infected) + " changed this value and passed" + assertOnIt
 }
 
 // classifyNegation gives a negation mutant its gap from which ways its
 // condition went where flipping it could change the decision.
-func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts) bool, with func(testFacts) []string, logical map[ast.Node]bool) {
+func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts) bool, with func(testFacts) []string, logical map[ast.Node]struct{}) {
 	site := m.Site
 	cond := source(site.File, site.Node)
 	trueFact := factTrue
@@ -223,7 +231,7 @@ func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts)
 		m.Hint = "it is nested inside another && or ||, so the trace can't tell when flipping it decides the result"
 		return
 	case mutation.LogicalLeft:
-		if !logical[site.LogicalParent] {
+		if _, ok := logical[site.LogicalParent]; !ok {
 			m.Hint = fmt.Sprintf("the %s it is an operand of isn't rewritten, so the trace can't tell when flipping it decides the result", site.LogicalParent.Op)
 			return
 		}
@@ -235,12 +243,12 @@ func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts)
 		undecidable = seen(factUndecidable)
 		sibling = decidingSiblings(site)
 	}
-	sawTrue, sawFalse := seen(trueFact), seen(falseFact)
+	sawTrue := seen(trueFact)
+	sawFalse := seen(falseFact)
 	if sawTrue && sawFalse {
 		m.Gap = mutation.GapAssertion
-		m.InfectedBy = append([]string{}, reached...)
-		slices.Sort(m.InfectedBy)
-		m.Hint = fmt.Sprintf("%s ran this with `%s` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", tests(m.InfectedBy), cond)
+		m.InfectedBy = slices.Sorted(slices.Values(reached))
+		m.Hint = fmt.Sprintf("%s ran this with `%s` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", names(m.InfectedBy), cond)
 		return
 	}
 	want := sibling
@@ -265,7 +273,7 @@ func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts)
 	} else if sawFalse {
 		m.InfectedBy = with(falseFact)
 	}
-	m.Hint = fmt.Sprintf("no test runs this with %s: add one, or the code behaves the same there", want)
+	m.Hint = "no test runs this with " + want + addOne
 }
 
 // decidingSiblings are the operands of the && and || enclosing a site that
@@ -314,7 +322,8 @@ func alwaysInfects(m *mutation.Mutant) bool {
 	case m.Form == "branch":
 		return true
 	case m.Form == "stmt-if" && m.Site.Kind == mutation.KindIncDec:
-		return operandClass(m.Site).Integer
+		x := m.Site.Node.(*ast.IncDecStmt).X
+		return mutation.Classify(m.Site.File.Pkg.Info.TypeOf(x)).Integer
 	}
 	return false
 }
@@ -341,57 +350,43 @@ func inputCondition(m *mutation.Mutant) string {
 			nonzero = n.Rhs[0]
 		}
 	}
-	differ := fmt.Sprintf("where `%s` and `%s` give different values", source(f, m.Site.Node), mutatedSource(m))
+	orig := source(f, m.Site.Node)
+	mutated := orig
+	fset := f.Pkg.Fset
+	start := fset.Position(m.Site.Node.Pos()).Offset
+	end := fset.Position(m.Site.Node.End()).Offset
+	op := fset.Position(m.Site.OpPos).Offset
+	from := m.Site.Tok.String()
+	if start >= 0 && end <= len(f.Src) && op >= start && op+len(from) <= end {
+		text := string(f.Src[start:op]) + m.To.String() + string(f.Src[op+len(from):end])
+		mutated = strings.Join(strings.Fields(text), " ")
+	}
+	differ := fmt.Sprintf("where `%s` and `%s` give different values", orig, mutated)
 	if nonzero != nil {
 		differ += fmt.Sprintf(", such as `%s` nonzero", source(f, nonzero))
 	}
 	return differ
 }
 
-// operandClass is the type class of what an inc/dec or assignment changes.
-func operandClass(s *mutation.Site) mutation.TypeClass {
-	info := s.File.Pkg.Info
-	switch n := s.Node.(type) {
-	case *ast.IncDecStmt:
-		return mutation.Classify(info.TypeOf(n.X))
-	case *ast.AssignStmt:
-		return mutation.Classify(info.TypeOf(n.Lhs[0]))
-	}
-	return mutation.TypeClass{}
-}
-
 // source is n's text in its file, on one line.
 func source(f *mutation.File, n ast.Node) string {
 	fset := f.Pkg.Fset
-	start, end := fset.Position(n.Pos()).Offset, fset.Position(n.End()).Offset
+	start := fset.Position(n.Pos()).Offset
+	end := fset.Position(n.End()).Offset
 	if start < 0 || end > len(f.Src) || start > end {
 		return ""
 	}
 	return strings.Join(strings.Fields(string(f.Src[start:end])), " ")
 }
 
-// mutatedSource is the site's text with the mutant's operator in place.
-func mutatedSource(m *mutation.Mutant) string {
-	f := m.Site.File
-	fset := f.Pkg.Fset
-	start, end := fset.Position(m.Site.Node.Pos()).Offset, fset.Position(m.Site.Node.End()).Offset
-	op := fset.Position(m.Site.OpPos).Offset
-	from := m.Site.Tok.String()
-	if start < 0 || end > len(f.Src) || op < start || op+len(from) > end {
-		return source(f, m.Site.Node)
-	}
-	text := string(f.Src[start:op]) + m.To.String() + string(f.Src[op+len(from):end])
-	return strings.Join(strings.Fields(text), " ")
-}
-
-// tests names up to five tests, and how many more there are.
-func tests(names []string) string {
+// names lists up to five names, and how many more there are.
+func names(all []string) string {
 	const shown = 5
-	if len(names) <= shown {
-		if len(names) == 1 {
-			return names[0]
+	if len(all) <= shown {
+		if len(all) == 1 {
+			return all[0]
 		}
-		return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+		return strings.Join(all[:len(all)-1], ", ") + " and " + all[len(all)-1]
 	}
-	return fmt.Sprintf("%s and %d more", strings.Join(names[:shown], ", "), len(names)-shown)
+	return fmt.Sprintf("%s and %d more", strings.Join(all[:shown], ", "), len(all)-shown)
 }
