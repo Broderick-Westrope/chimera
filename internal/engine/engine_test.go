@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -165,4 +166,44 @@ func TestFixtureGaps(t *testing.T) {
 			t.Errorf("%s:\ngot  %s %q %q %v\nwant %s %q %q %v", id, m.Status, m.Gap, m.Hint, m.InfectedBy, w.status, w.gap, w.hint, w.infectedBy)
 		}
 	}
+}
+
+func writeModule(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	files["go.mod"] = "module example.com/m\n\ngo 1.27.4\n"
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// TestConstMutantBreakingAnotherFile checks a mutant whose compile error
+// lands outside its own file is NOT VIABLE, not blamed on the machine.
+func TestConstMutantBreakingAnotherFile(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"p/a.go":      "package p\n\nconst N = 1 + 2\n",
+		"p/b.go":      "package p\n\nvar Arr [N]int\n",
+		"p/p_test.go": "package p\n\nimport \"testing\"\n\nfunc TestArr(t *testing.T) {\n\tif len(Arr) != 3 {\n\t\tt.Fatal(len(Arr))\n\t}\n}\n",
+	})
+	rep, err := engine.Run(context.Background(), engine.Config{Dir: dir, NoCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range rep.Mutants {
+		if m.StableID != "p/a.go:N:ARITHMETIC_BASE#1" {
+			continue
+		}
+		if m.Status != mutation.NotViable || !strings.Contains(m.Reason, "b.go:3:") {
+			t.Fatalf("got %s (%s), want NOT VIABLE from b.go", m.Status, m.Reason)
+		}
+		return
+	}
+	t.Fatal("no mutant p/a.go:N:ARITHMETIC_BASE#1")
 }
