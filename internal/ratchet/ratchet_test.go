@@ -2,6 +2,7 @@ package ratchet_test
 
 import (
 	"context"
+	"encoding/json"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -160,6 +161,42 @@ func TestFailingBaseTestIsDropped(t *testing.T) {
 	report.Text(&text, rep)
 	if want := "Base tests that fail against the branch, so weren't compared:\n  example.com/ratchet/pair TestInc\n"; !strings.Contains(text.String(), want) {
 		t.Errorf("the report doesn't list the dropped test:\n%s", text.String())
+	}
+	if want := "Ratchet: compared the base's tests of 1 packages with the branch's"; !strings.Contains(text.String(), want) {
+		t.Errorf("the report doesn't say %q:\n%s", want, text.String())
+	}
+
+	path := filepath.Join(t.TempDir(), "report.json")
+	if err := report.JSON(path, rep); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type jsonMutant struct {
+		ID             string `json:"id"`
+		Status         string `json:"status"`
+		KilledOnBaseBy string `json:"killed_on_base_by"`
+	}
+	var got struct {
+		Ratchet struct {
+			Packages     []string `json:"packages"`
+			TestsDropped []string `json:"tests_dropped"`
+		} `json:"ratchet"`
+		Mutants []jsonMutant `json:"mutants"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Ratchet.Packages, []string{"example.com/ratchet/pair"}) || !slices.Equal(got.Ratchet.TestsDropped, []string{"example.com/ratchet/pair TestInc"}) {
+		t.Errorf("JSON ratchet = %+v", got.Ratchet)
+	}
+	i := slices.IndexFunc(got.Mutants, func(m jsonMutant) bool {
+		return m.ID == "pair/pair.go:Dbl:ARITHMETIC_BASE#1"
+	})
+	if i < 0 || got.Mutants[i].Status != "WEAKENED" || got.Mutants[i].KilledOnBaseBy != "TestDbl" {
+		t.Errorf("JSON mutants = %+v, want Dbl's WEAKENED and killed on the base by TestDbl", got.Mutants)
 	}
 }
 

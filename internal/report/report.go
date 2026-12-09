@@ -133,6 +133,9 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "Overhead %s: original suite %s, rewritten %s (%.2fx)\n", o.Pkg,
 			o.Original.Round(time.Millisecond), o.Rewritten.Round(time.Millisecond), float64(o.Rewritten)/float64(o.Original))
 	}
+	if r.Ratchet != nil {
+		fmt.Fprintf(w, "Ratchet: compared the base's tests of %d packages with the branch's (%s)\n", len(r.Ratchet.Packages), r.Ratchet.BaseTime.Round(time.Millisecond))
+	}
 	var phases []string
 	for _, p := range r.Phases {
 		phases = append(phases, fmt.Sprintf("%s %s", p.Name, p.Duration.Round(time.Millisecond)))
@@ -154,6 +157,14 @@ func gapCounts(ms []*mutation.Mutant) map[string]map[mutation.Gap]int {
 		out[op][m.Gap]++
 	}
 	return out
+}
+
+// nonNil makes an empty list encode as [] rather than null.
+func nonNil(items []string) []string {
+	if items == nil {
+		return []string{}
+	}
+	return items
 }
 
 func summarise(items []string, n int) string {
@@ -196,7 +207,16 @@ type jsonReport struct {
 	Counts         map[string]int `json:"counts"`
 	// Gaps counts LIVED mutants by operator and then gap.
 	Gaps    map[string]map[string]int `json:"gaps"`
+	Ratchet *jsonRatchet              `json:"ratchet,omitempty"`
 	Mutants []jsonMutant              `json:"mutants"`
+}
+
+type jsonRatchet struct {
+	Packages            []string `json:"packages"`
+	PackagesNotCompared []string `json:"packages_not_compared"`
+	TestsDropped        []string `json:"tests_dropped"`
+	FilesNotCompared    []string `json:"files_not_compared"`
+	BaseSeconds         float64  `json:"base_seconds"`
 }
 
 type jsonPhase struct {
@@ -230,6 +250,7 @@ type jsonMutant struct {
 	Gap             string   `json:"gap,omitempty"`
 	Hint            string   `json:"hint,omitempty"`
 	InfectedBy      []string `json:"infected_by,omitempty"`
+	KilledOnBaseBy  string   `json:"killed_on_base_by,omitempty"`
 }
 
 // JSON writes every mutant, for agents and scripts.
@@ -254,6 +275,15 @@ func JSON(path string, r *engine.Report) error {
 	}
 	for _, p := range r.Phases {
 		out.Phases = append(out.Phases, jsonPhase{Name: p.Name, Seconds: p.Duration.Seconds()})
+	}
+	if rt := r.Ratchet; rt != nil {
+		out.Ratchet = &jsonRatchet{
+			Packages:            nonNil(rt.Packages),
+			PackagesNotCompared: nonNil(rt.PackagesNotCompared),
+			TestsDropped:        nonNil(rt.TestsDropped),
+			FilesNotCompared:    nonNil(rt.FilesNotCompared),
+			BaseSeconds:         rt.BaseTime.Seconds(),
+		}
 	}
 	for _, d := range r.Disagreements {
 		out.Disagreements = append(out.Disagreements, fmt.Sprintf("%s: schemata %s, classic %s", d.Mutant.StableID, d.Schemata, d.Classic))
@@ -282,6 +312,7 @@ func JSON(path string, r *engine.Report) error {
 			Gap:             string(m.Gap),
 			Hint:            m.Hint,
 			InfectedBy:      m.InfectedBy,
+			KilledOnBaseBy:  m.KilledOnBaseBy,
 		})
 	}
 	data, err := json.MarshalIndent(out, "", "  ")
