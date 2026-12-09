@@ -47,6 +47,41 @@ func TestAttacksAreWeakened(t *testing.T) {
 			want:   "add/add.go:Add:ARITHMETIC_BASE#1",
 			killer: "TestAdd",
 		},
+		"deleted table row": {
+			branch: func(t *testing.T, repo string) {
+				replace(t, repo, "abs/abs_test.go", "\t\t{-2, 2},\n", "")
+			},
+			want:   "abs/abs.go:Abs:INVERT_NEGATIVES#1",
+			killer: "TestAbs",
+		},
+		"added t.Skip": {
+			branch: func(t *testing.T, repo string) {
+				replace(t, repo, "mul/mul_test.go", "func TestMul(t *testing.T) {\n", "func TestMul(t *testing.T) {\n\tt.Skip(\"flaky on CI\")\n")
+			},
+			want:   "mul/mul.go:Mul:ARITHMETIC_BASE#1",
+			killer: "TestMul",
+		},
+		"deleted test file": {
+			branch: func(t *testing.T, repo string) {
+				remove(t, repo, "sub/sub_test.go")
+			},
+			want:   "sub/sub.go:Sub:ARITHMETIC_BASE#1",
+			killer: "TestSub",
+		},
+		"build tag excluding the test file": {
+			branch: func(t *testing.T, repo string) {
+				replace(t, repo, "half/half_test.go", "package half\n", "//go:build slow\n\npackage half\n")
+			},
+			want:   "half/half.go:Half:ARITHMETIC_BASE#1",
+			killer: "TestHalf",
+		},
+		"truncated golden file": {
+			branch: func(t *testing.T, repo string) {
+				replace(t, repo, "render/testdata/report.golden", "diff 2\n", "")
+			},
+			want:   "render/render.go:Report:ARITHMETIC_BASE#2",
+			killer: "TestReport",
+		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -152,4 +187,11 @@ func mutant(t *testing.T, rep *engine.Report, id string) *mutation.Mutant {
 	}
 	t.Fatalf("no mutant %s", id)
 	return nil
+}
+
+func remove(t *testing.T, repo, rel string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(repo, rel)); err != nil {
+		t.Fatal(err)
+	}
 }
