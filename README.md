@@ -11,6 +11,7 @@ go install github.com/Broderick-Westrope/chimera/cmd/chimera@latest
 
 chimera run ./...                          # every mutant in the module
 chimera run --diff origin/main ./...       # only lines the branch added
+chimera run --extended --diff origin/main ./...   # add the Go operators
 chimera run --mutant 'internal/agent/chief.go:coordinator.isChief:INVERT_LOGICAL#2'
 chimera run --diff origin/main --verify 200 --json report.json ./...
 chimera run --diff origin/main --ratchet ./...   # also fail on weakened tests
@@ -67,9 +68,32 @@ Base tests that fail in the copy (a changed expectation, or a test that needs fi
 
 Before trusting the copy, Chimera checks that every restored file matches the merge base, that each package's non-test code matches the working tree, that the base's test binary lists every test the restored files declare, and that every base kill has a branch mutant; any mismatch is an error. It refuses a `go.work` outside the repository, or one named by `GOWORK`, and a `replace` pointing outside it, and a copy whose build fails anywhere but in a test file is an error rather than a package not compared. Not covered: test helpers in non-test files, single rows of a table test whose other rows fail against the branch (the whole test is dropped), and golden files regenerated because the output changed (their base test is dropped, not compared).
 
+## Go operators
+
+gremlins' eleven operators only swap operators and branch keywords, so an untested error path or a function no test checks goes unseen. `--extended` adds three operators for those, which `--operators` can also name one by one:
+
+| Operator | Mutant | Left alone |
+|---|---|---|
+| `NIL_ERROR` | An expression returned as an `error` is evaluated and `nil` returned in its place. A function literal is judged by its own signature. | The literal `nil`, and `return f()` of a tuple |
+| `ZERO_BODY` | A function returns its results' zero values at once. Under `--diff` it's selected by a change to any line of the body. | `init`, `main`, `String`, `Error`, `GoString` and `Format` methods, a body that only returns identifiers, selectors or constants, or only calls `panic`, `os.Exit` or `log.Fatal` |
+| `REMOVE_DEFER` | A `defer` is skipped. | `Close`, `End` and `Stop` methods, a `context.CancelFunc`, and logging calls |
+
+```text
+LIVED       gooperators/nilerr.go:25:12 NIL_ERROR
+            - return n, err
+            + return n, func(error) error { return nil }(err)
+            input gap: no test returns a non-nil error here: add a case where `err` is non-nil, or the code behaves the same there
+LIVED       gooperators/zerobody.go:11:30 ZERO_BODY
+            - func Describe(n int) string {
+            + func Describe(n int) (_ string) { if true { return };
+            propagation gap: TestDescribe called this with its body replaced by zero results, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)
+```
+
+They're off by default so gremlins parity and existing gates don't move, and the eleven's stable IDs are the same either way. `--disable` applies after `--extended`. NIL_ERROR's helper sees the error, so its gap is exact; ZERO_BODY and REMOVE_DEFER change behaviour wherever they're reached, so a survivor's gap is always `propagation`. A removed `defer mu.Unlock()` usually deadlocks the next `Lock`, which ends as TIMED OUT. On `if err != nil { return nil, err }` the negation of `err != nil` already reports the same untested error path, so it shows twice.
+
 ## How it works
 
-1. **Find mutants.** The same eleven operators, meanings, stable IDs (`path:decl:OPERATOR#n`) and statuses as [gremlins](https://github.com/go-gremlins/gremlins), so results compare one to one. Replacements that wouldn't compile (`-` on strings, integer division by a constant zero) are NOT VIABLE without building anything.
+1. **Find mutants.** The same eleven operators, meanings, stable IDs (`path:decl:OPERATOR#n`) and statuses as [gremlins](https://github.com/go-gremlins/gremlins), so results compare one to one, plus the opt-in Go operators. Replacements that wouldn't compile (`-` on strings, integer division by a constant zero) are NOT VIABLE without building anything.
 2. **Rewrite.** Each operator becomes a call to a small generic helper, or a one-line `if` for statements, that does the original thing unless its mutant is the active one. Every operand is evaluated exactly as often as before, `&&` and `||` keep short-circuiting, and no newlines are added, so line numbers in test output don't move. The rewrite goes to an `-overlay`; your files are never touched.
 3. **Type-check, then build once.** The rewritten package is type-checked in process. A site that doesn't check, or that the compiler later rejects, falls back to the classic engine.
 4. **Trace.** Each test runs alone against the rewritten binary and records the exact mutants it reaches, whether each mutant would have changed the value at its site, and which way each condition went. That's per mutant, not per line, and it reaches switch cases Go's coverage can't. Package setup (`init`, `TestMain`) is traced once on its own.
