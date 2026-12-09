@@ -1,0 +1,68 @@
+package engine
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+)
+
+func TestReachFor(t *testing.T) {
+	write := func(dir, name, src string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setup := func(t *testing.T) (*mutation.Package, *lastRun) {
+		dir := t.TempDir()
+		write(dir, "p.go", "package p\n")
+		write(dir, "p_test.go", "package p\n\nfunc TestA(t *testing.T) {}\nfunc TestB(t *testing.T) {}\n")
+		pkg := &mutation.Package{Path: "example.com/p", Dir: dir}
+		lr := &lastRun{Packages: map[string]*cachedPackage{pkg.Path: {
+			Files:     hashFiles(dir),
+			Tests:     []string{"TestA", "TestB"},
+			Durations: map[string]int64{"TestA": 5, "TestB": 7},
+			Reached:   map[string][]string{"m": {"TestA"}},
+		}}}
+		return pkg, lr
+	}
+
+	t.Run("unchanged reuses reach", func(t *testing.T) {
+		pkg, lr := setup(t)
+		got, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB"})
+		if !ok || got.reached["TestA"] != 5*time.Millisecond || len(got.retrace) != 0 {
+			t.Fatalf("got %+v, %v", got, ok)
+		}
+	})
+	t.Run("a new test file is traced", func(t *testing.T) {
+		pkg, lr := setup(t)
+		write(pkg.Dir, "new_test.go", "package p\n\nfunc TestC(t *testing.T) {}\n")
+		got, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB", "TestC"})
+		if !ok || !slices.Equal(got.retrace, []string{"TestC"}) || len(got.reached) != 1 {
+			t.Fatalf("got %+v, %v", got, ok)
+		}
+	})
+	t.Run("a changed test file can't be trusted", func(t *testing.T) {
+		pkg, lr := setup(t)
+		write(pkg.Dir, "p_test.go", "package p\n\nfunc TestA(t *testing.T) { helper() }\n")
+		if _, ok := lr.reachFor(pkg, "m", []string{"TestA"}); ok {
+			t.Fatal("trusted the cache after a test file changed")
+		}
+	})
+	t.Run("changed code can't be trusted", func(t *testing.T) {
+		pkg, lr := setup(t)
+		write(pkg.Dir, "p.go", "package p\n\nvar x = 1\n")
+		if _, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB"}); ok {
+			t.Fatal("trusted the cache after the code changed")
+		}
+	})
+	t.Run("an unjudged mutant is unknown", func(t *testing.T) {
+		pkg, lr := setup(t)
+		if _, ok := lr.reachFor(pkg, "other", []string{"TestA", "TestB"}); ok {
+			t.Fatal("answered for a mutant the last run didn't judge")
+		}
+	})
+}
