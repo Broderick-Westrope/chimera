@@ -182,6 +182,9 @@ type plan struct {
 	// restore are the changes the base copy undoes.
 	restore  []diff.Change
 	warnings []string
+	// workspace are the go.work file and its go.work.sum, relative to the
+	// toplevel, which the copy takes even when git ignores them.
+	workspace []string
 	// returned are restored paths that got their branch versions back
 	// because the base's didn't compile.
 	returned map[string]bool
@@ -293,6 +296,7 @@ func (p *plan) checkWorkspace(dir string) error {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("ratchet: the workspace file %s is outside the git toplevel %s, so the base copy can't take it along; set GOWORK=off", work, p.branch.Root)
 	}
+	p.workspace = []string{filepath.ToSlash(rel), filepath.ToSlash(rel) + ".sum"}
 	return nil
 }
 
@@ -376,6 +380,7 @@ func (p *plan) copyBase(cacheDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	files = append(files, p.workspace...)
 	if err := syncTree(p.branch.Root, root, files); err != nil {
 		return "", err
 	}

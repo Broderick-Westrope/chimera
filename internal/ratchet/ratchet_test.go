@@ -333,6 +333,27 @@ func TestGoWorkOutsideTheRepoIsRefused(t *testing.T) {
 	}
 }
 
+// TestIgnoredGoWorkIsCopied checks a workspace file git ignores still
+// reaches the copy, so its go commands resolve modules as the working
+// tree's do.
+func TestIgnoredGoWorkIsCopied(t *testing.T) {
+	repo := newRepo(t)
+	write(t, repo, ".gitignore", "go.work\ngo.work.sum\n")
+	write(t, repo, "go.work", "go 1.27.4\n\nuse .\n")
+	write(t, repo, "go.work.sum", "")
+	replace(t, repo, "add/add_test.go", "got != 5", "got > 5")
+	err := ratchet.PrepareCopy(engine.Config{Dir: repo, Diff: "main"}, t.TempDir(), func(root string) {
+		for _, name := range []string{"go.work", "go.work.sum"} {
+			if _, err := os.Stat(filepath.Join(root, name)); err != nil {
+				t.Errorf("the copy has no %s: %v", name, err)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestTestdataOutsideAnyComparedPackageWarns changes testdata no compared
 // package owns, which the ratchet can't attribute to any test.
 func TestTestdataOutsideAnyComparedPackageWarns(t *testing.T) {
