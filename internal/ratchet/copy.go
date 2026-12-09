@@ -33,7 +33,10 @@ func (p *plan) copyBase(cacheDir string) (string, error) {
 		return "", err
 	}
 	for _, c := range p.restore {
-		dst := filepath.Join(root, filepath.FromSlash(c.Path))
+		dst, err := copyPath(root, c.Path)
+		if err != nil {
+			return "", err
+		}
 		if c.Added {
 			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return "", fmt.Errorf("remove %s from the base copy: %w", c.Path, err)
@@ -134,7 +137,10 @@ func (p *plan) added(rel string) bool {
 // deletes it when the branch has none.
 func (p *plan) giveBack(root, rel string) error {
 	p.returned[rel] = true
-	dst := filepath.Join(root, filepath.FromSlash(rel))
+	dst, err := copyPath(root, rel)
+	if err != nil {
+		return err
+	}
 	copied, err := copyEntry(filepath.Join(p.branch.Root, filepath.FromSlash(rel)), dst)
 	if err != nil || copied {
 		return err
@@ -145,13 +151,43 @@ func (p *plan) giveBack(root, rel string) error {
 	return nil
 }
 
+// copyPath is rel's path in the copy at root. It refuses a path that leaves
+// the copy or that has a symlink among the directories on the way to it,
+// since writing there could follow the symlink out of the copy.
+func copyPath(root, rel string) (string, error) {
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("ratchet: %s is outside the base copy", rel)
+	}
+	dir := root
+	parts := strings.Split(clean, string(filepath.Separator))
+	for i, part := range parts[:len(parts)-1] {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", dir, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("ratchet: %s is under the symlink %s in the base copy, so writing it could leave the copy", rel, path.Join(parts[:i+1]...))
+		}
+	}
+	return filepath.Join(root, clean), nil
+}
+
 // syncTree makes dst hold exactly the files of src listed, leaving files
 // that already match alone.
 func syncTree(src, dst string, files []string) error {
 	keep := map[string]bool{}
 	for _, rel := range files {
+		to, err := copyPath(dst, rel)
+		if err != nil {
+			return err
+		}
 		rel = filepath.FromSlash(rel)
-		copied, err := copyEntry(filepath.Join(src, rel), filepath.Join(dst, rel))
+		copied, err := copyEntry(filepath.Join(src, rel), to)
 		if err != nil {
 			return err
 		}

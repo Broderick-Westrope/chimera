@@ -610,6 +610,30 @@ func TestReplaceOutsideTheRepoIsRefused(t *testing.T) {
 	}
 }
 
+// TestRestoreDoesntWriteThroughASymlink replaces a testdata directory with
+// a symlink out of the repository, so restoring the base's golden file
+// would write through it, and checks the ratchet refuses instead.
+func TestRestoreDoesntWriteThroughASymlink(t *testing.T) {
+	repo := newRepo(t)
+	outside := t.TempDir()
+	if err := os.RemoveAll(filepath.Join(repo, "render", "testdata")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "render", "testdata")); err != nil {
+		t.Fatal(err)
+	}
+	replace(t, repo, "render/render_test.go", "package render\n", "package render\n\n// The golden file moved.\n")
+	commit(t, repo)
+	_, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("err = %v, want the symlink refused", err)
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil || len(entries) > 0 {
+		t.Errorf("the ratchet wrote %v outside the copy (%v)", entries, err)
+	}
+}
+
 // TestNestedModuleIsCompared puts the module below the git toplevel.
 func TestNestedModuleIsCompared(t *testing.T) {
 	if testing.Short() {

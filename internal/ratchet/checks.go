@@ -85,7 +85,11 @@ func (p *plan) checkCopy(root string) error {
 		if p.returned[c.Path] {
 			continue
 		}
-		got, exists, err := readEntry(filepath.Join(root, filepath.FromSlash(c.Path)))
+		inBase, err := copyPath(root, c.Path)
+		if err != nil {
+			return err
+		}
+		got, exists, err := readEntry(inBase)
 		if err != nil {
 			return err
 		}
