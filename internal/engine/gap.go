@@ -117,7 +117,7 @@ func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFact
 		// an && or || hid it every time.
 		_, rewritten := logical[m.Site.LogicalParent]
 		return m.Site.Logical == mutation.LogicalLeft && rewritten && all&(factDecidedTrue|factDecidedFalse|factUndecidable) == 0
-	case m.Form == "branch", m.Form == "stmt-if":
+	case m.Form == "branch", m.Form == "stmt-if", m.Operator == mutation.ZeroBody:
 		return false
 	}
 	return all&(factInfected|factUndecidable) == 0
@@ -192,6 +192,18 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		}
 		m.Gap = mutation.GapInput
 		m.Hint = fmt.Sprintf("no test returns a non-nil error here: add a case where `%s` %s", source(site.File, site.Node), failing) + behavesSame
+		return
+
+	case m.Operator == mutation.ZeroBody:
+		// Returning at once always changes what the function does, so
+		// reaching it infects it.
+		m.Gap = mutation.GapPropagation
+		m.InfectedBy = slices.Sorted(slices.Values(reached))
+		did := "with its body replaced by zero results"
+		if site.Node.(*ast.FuncDecl).Type.Results.NumFields() == 0 {
+			did = "with its body skipped"
+		}
+		m.Hint = fmt.Sprintf("%s called this %s", names(m.InfectedBy), did) + unseen(len(m.InfectedBy))
 		return
 
 	case alwaysInfects(m):

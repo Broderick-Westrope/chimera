@@ -57,7 +57,7 @@ func TestFixtureEnginesAgree(t *testing.T) {
 			forms[m.Operator.String()+"/"+m.Form] = true
 		}
 	}
-	for _, form := range []string{"NIL_ERROR/nil-error"} {
+	for _, form := range []string{"NIL_ERROR/nil-error", "ZERO_BODY/zero-body"} {
 		if !forms[form] {
 			t.Errorf("no schemata mutant uses the form %s", form)
 		}
@@ -93,12 +93,20 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		"calc/calc.go:Fused:ARITHMETIC_BASE#1":          mutation.Killed,
 		"calc/calc.go:Labelled:INVERT_LOOPCTRL#1":       mutation.Killed,
 
-		"gooperators/nilerr.go:Parse:NIL_ERROR#1":    mutation.Killed,
-		"gooperators/nilerr.go:Atoi:NIL_ERROR#1":     mutation.Lived,
-		"gooperators/nilerr.go:Fetch:NIL_ERROR#1":    mutation.Killed,
-		"gooperators/nilerr.go:Lookup:NIL_ERROR#1":   mutation.Killed,
-		"gooperators/nilerr.go:Positive:NIL_ERROR#1": mutation.Lived,
-		"gooperators/check.go:Check:NIL_ERROR#1":     mutation.Lived,
+		"gooperators/nilerr.go:Parse:NIL_ERROR#1":      mutation.Killed,
+		"gooperators/nilerr.go:Atoi:NIL_ERROR#1":       mutation.Lived,
+		"gooperators/nilerr.go:Fetch:NIL_ERROR#1":      mutation.Killed,
+		"gooperators/nilerr.go:Lookup:NIL_ERROR#1":     mutation.Killed,
+		"gooperators/nilerr.go:Positive:NIL_ERROR#1":   mutation.Lived,
+		"gooperators/check.go:Check:NIL_ERROR#1":       mutation.Lived,
+		"gooperators/zerobody.go:Describe:ZERO_BODY#1": mutation.Lived,
+		"gooperators/zerobody.go:Touch:ZERO_BODY#1":    mutation.Lived,
+		"gooperators/zerobody.go:Split:ZERO_BODY#1":    mutation.Killed,
+		"gooperators/zerobody.go:Largest:ZERO_BODY#1":  mutation.Killed,
+		"gooperators/zerobody.go:ParseURL:ZERO_BODY#1": mutation.Killed,
+		"gooperators/zerobody.go:parseURL:ZERO_BODY#1": mutation.Killed,
+		"gooperators/zerobody.go:Deadline:ZERO_BODY#1": mutation.Killed,
+		"gooperators/zerobody.go:Wait:ZERO_BODY#1":     mutation.Killed,
 	}
 	for id, status := range want {
 		m := byID[id]
@@ -427,13 +435,21 @@ func TestFixtureGoOperators(t *testing.T) {
 		infectedBy []string
 	}
 	cases := map[string]want{
-		"gooperators/nilerr.go:Parse:NIL_ERROR#1":    {mutation.Killed, "", "", nil},
-		"gooperators/nilerr.go:Atoi:NIL_ERROR#1":     {mutation.Lived, mutation.GapInput, "no test returns a non-nil error here: add a case where `err` is non-nil, or the code behaves the same there", nil},
-		"gooperators/nilerr.go:Run:NIL_ERROR#1":      {mutation.Killed, "", "", nil},
-		"gooperators/nilerr.go:Fetch:NIL_ERROR#1":    {mutation.Killed, "", "", nil},
-		"gooperators/nilerr.go:Lookup:NIL_ERROR#1":   {mutation.Killed, "", "", nil},
-		"gooperators/nilerr.go:Positive:NIL_ERROR#1": {mutation.Lived, mutation.GapInput, "no test returns a non-nil error here: add a case where `Check(n)` fails, or the code behaves the same there", nil},
-		"gooperators/check.go:Check:NIL_ERROR#1":     {mutation.Lived, mutation.GapPropagation, "TestCheck got nil in place of a non-nil error here, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)", []string{"TestCheck"}},
+		"gooperators/nilerr.go:Parse:NIL_ERROR#1":      {mutation.Killed, "", "", nil},
+		"gooperators/nilerr.go:Atoi:NIL_ERROR#1":       {mutation.Lived, mutation.GapInput, "no test returns a non-nil error here: add a case where `err` is non-nil, or the code behaves the same there", nil},
+		"gooperators/nilerr.go:Run:NIL_ERROR#1":        {mutation.Killed, "", "", nil},
+		"gooperators/nilerr.go:Fetch:NIL_ERROR#1":      {mutation.Killed, "", "", nil},
+		"gooperators/nilerr.go:Lookup:NIL_ERROR#1":     {mutation.Killed, "", "", nil},
+		"gooperators/nilerr.go:Positive:NIL_ERROR#1":   {mutation.Lived, mutation.GapInput, "no test returns a non-nil error here: add a case where `Check(n)` fails, or the code behaves the same there", nil},
+		"gooperators/check.go:Check:NIL_ERROR#1":       {mutation.Lived, mutation.GapPropagation, "TestCheck got nil in place of a non-nil error here, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)", []string{"TestCheck"}},
+		"gooperators/zerobody.go:Describe:ZERO_BODY#1": {mutation.Lived, mutation.GapPropagation, "TestDescribe called this with its body replaced by zero results, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)", []string{"TestDescribe"}},
+		"gooperators/zerobody.go:Touch:ZERO_BODY#1":    {mutation.Lived, mutation.GapPropagation, "TestTouch called this with its body skipped, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)", []string{"TestTouch"}},
+		"gooperators/zerobody.go:Split:ZERO_BODY#1":    {mutation.Killed, "", "", nil},
+		"gooperators/zerobody.go:Largest:ZERO_BODY#1":  {mutation.Killed, "", "", nil},
+		"gooperators/zerobody.go:ParseURL:ZERO_BODY#1": {mutation.Killed, "", "", nil},
+		"gooperators/zerobody.go:parseURL:ZERO_BODY#1": {mutation.Killed, "", "", nil},
+		"gooperators/zerobody.go:Deadline:ZERO_BODY#1": {mutation.Killed, "", "", nil},
+		"gooperators/zerobody.go:Wait:ZERO_BODY#1":     {mutation.Killed, "", "", nil},
 	}
 	byID := map[string]*mutation.Mutant{}
 	for _, m := range rep.Mutants {

@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 )
 
 // FindConfig narrows which mutants Find makes.
@@ -137,8 +138,12 @@ func replacementsFor(tok token.Token, unary bool, n ast.Node) []replacement {
 }
 
 func (f *finder) visit(n ast.Node) {
-	if r, ok := n.(*ast.ReturnStmt); ok {
-		f.visitReturn(r)
+	switch n := n.(type) {
+	case *ast.ReturnStmt:
+		f.visitReturn(n)
+		return
+	case *ast.FuncDecl:
+		f.visitFunc(n)
 		return
 	}
 	tok, unary, ok := operatorOf(n)
@@ -249,6 +254,119 @@ func (f *finder) visitReturn(n *ast.ReturnStmt) {
 		site.Mutants = []*Mutant{m}
 		f.sites = append(f.sites, site)
 	}
+}
+
+// zeroBodyGuard is the classic form of ZERO_BODY, inserted after the body's
+// opening brace. The semicolon ends it before a statement on the same line.
+const zeroBodyGuard = " if true { return };"
+
+// zeroBodyMethods are methods whose results tests rarely check, since only
+// formatting calls them.
+var zeroBodyMethods = map[string]bool{"String": true, "Error": true, "GoString": true, "Format": true}
+
+// visitFunc makes the ZERO_BODY mutant of a function declaration: a bare
+// return at the top of the body, with unnamed results named _ so the
+// return is legal. Named results are still zero there.
+func (f *finder) visitFunc(d *ast.FuncDecl) {
+	if !f.enabled(ZeroBody) || d.Body == nil || len(d.Body.List) == 0 {
+		return
+	}
+	if d.Recv == nil && (d.Name.Name == "init" || d.Name.Name == "main") {
+		return
+	}
+	if d.Recv != nil && zeroBodyMethods[d.Name.Name] {
+		return
+	}
+	if f.trivialBody(d.Body.List) {
+		return
+	}
+	fset := f.file.Pkg.Fset
+	site := &Site{File: f.file, Kind: KindZeroBody, Node: d, OpPos: d.Body.Lbrace + 1, Func: f.decl}
+	stableID := f.nextStableID(ZeroBody)
+	inLines := false
+	for line := fset.Position(d.Body.Lbrace).Line; line <= fset.Position(d.Body.Rbrace).Line; line++ {
+		inLines = inLines || f.inLines(line)
+	}
+	_, included := f.cfg.IncludeIDs[stableID]
+	if !inLines && !included {
+		return
+	}
+	var edits []Edit
+	if results := d.Type.Results; results != nil && len(results.List) > 0 && len(results.List[0].Names) == 0 {
+		if !results.Opening.IsValid() {
+			typ := results.List[0].Type
+			edits = append(edits,
+				Edit{Start: fset.Position(typ.Pos()).Offset, End: fset.Position(typ.Pos()).Offset, Text: "(_ "},
+				Edit{Start: fset.Position(typ.End()).Offset, End: fset.Position(typ.End()).Offset, Text: ")"})
+		} else {
+			for _, field := range results.List {
+				start := fset.Position(field.Type.Pos()).Offset
+				edits = append(edits, Edit{Start: start, End: start, Text: "_ "})
+			}
+		}
+	}
+	guard := fset.Position(d.Body.Lbrace).Offset + 1
+	edits = append(edits, Edit{Start: guard, End: guard, Text: zeroBodyGuard})
+	site.Mutants = []*Mutant{{StableID: stableID, Site: site, Operator: ZeroBody, Edits: edits, IncludedOnly: !inLines}}
+	f.sites = append(f.sites, site)
+}
+
+// trivialBody reports whether replacing a body with zero results would
+// teach little: a single return of identifiers, selectors and constants,
+// or only calls that end the program or goroutine.
+func (f *finder) trivialBody(stmts []ast.Stmt) bool {
+	if ret, ok := stmts[0].(*ast.ReturnStmt); ok && len(stmts) == 1 {
+		for _, x := range ret.Results {
+			switch x.(type) {
+			case *ast.Ident, *ast.SelectorExpr:
+				continue
+			}
+			if f.info.Types[x].Value == nil {
+				return false
+			}
+		}
+		return true
+	}
+	for _, s := range stmts {
+		expr, ok := s.(*ast.ExprStmt)
+		if !ok {
+			return false
+		}
+		call, ok := expr.X.(*ast.CallExpr)
+		if !ok || !f.endsProgram(call) {
+			return false
+		}
+	}
+	return true
+}
+
+// endsProgram reports whether a call is panic, os.Exit or one of log's
+// Fatal functions or methods.
+func (f *finder) endsProgram(call *ast.CallExpr) bool {
+	var id *ast.Ident
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		id = fun
+	case *ast.SelectorExpr:
+		id = fun.Sel
+	default:
+		return false
+	}
+	switch obj := f.info.Uses[id].(type) {
+	case *types.Builtin:
+		return obj.Name() == "panic"
+	case *types.Func:
+		if obj.Pkg() == nil {
+			return false
+		}
+		switch obj.Pkg().Path() {
+		case "os":
+			return obj.Name() == "Exit"
+		case "log":
+			return strings.HasPrefix(obj.Name(), "Fatal")
+		}
+	}
+	return false
 }
 
 // enclosingResults are the results of the innermost function holding the

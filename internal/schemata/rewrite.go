@@ -157,6 +157,9 @@ type rendered struct {
 type span struct {
 	site       *mutation.Site
 	start, end int
+	// insert is the text of a zero-width span, which adds text at start
+	// rather than rewriting a node.
+	insert string
 }
 
 func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Site]string) *rendered {
@@ -169,11 +172,20 @@ func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Sit
 	}
 	var spans []span
 	for _, s := range sites {
+		if s.Kind == mutation.KindZeroBody {
+			spans = append(spans, zeroBodySpans(s)...)
+			continue
+		}
 		spans = append(spans, span{site: s, start: tf.Offset(s.Node.Pos()), end: tf.Offset(s.Node.End())})
 	}
+	// An insertion comes before a node that starts where it does, so it
+	// isn't taken for one of the node's children.
 	sort.Slice(spans, func(i, j int) bool {
 		if spans[i].start != spans[j].start {
 			return spans[i].start < spans[j].start
+		}
+		if zi, zj := spans[i].start == spans[i].end, spans[j].start == spans[j].end; zi != zj {
+			return zi
 		}
 		return spans[i].end > spans[j].end
 	})
@@ -201,7 +213,7 @@ func (e *emitter) emitRange(lo, hi int, spans []span) {
 	for i := 0; i < len(spans); {
 		s := spans[i]
 		j := i + 1
-		for j < len(spans) && spans[j].end <= s.end {
+		for j < len(spans) && spans[j].end <= s.end && spans[j].start < s.end {
 			j++
 		}
 		children := spans[i+1 : j]
@@ -271,6 +283,19 @@ func ids(s *mutation.Site, tos ...token.Token) []int {
 	return out
 }
 
+// zeroBodySpans are the insertions of a ZERO_BODY mutant's classic edits,
+// with its guard testing the mutant instead of true: the results named _
+// and the bare return after the body's opening brace.
+func zeroBodySpans(s *mutation.Site) []span {
+	edits := s.Mutants[0].Edits
+	spans := make([]span, len(edits))
+	for i, edit := range edits {
+		spans[i] = span{site: s, start: edit.Start, end: edit.Start, insert: edit.Text}
+	}
+	spans[len(spans)-1].insert = fmt.Sprintf(" if %sHit1(%d) == 1 { return };", Prefix, onlyID(s))
+	return spans
+}
+
 // onlyID is the ID of a site's one mutant, 0 when it is not viable.
 func onlyID(s *mutation.Site) int {
 	if m := s.Mutants[0]; m.Status != mutation.NotViable {
@@ -325,6 +350,10 @@ var assignHelpers = map[token.Token]struct {
 // reason in place of the form.
 func (e *emitter) emitSite(s span, children []span) (string, bool) {
 	site := s.site
+	if s.start == s.end {
+		e.out.WriteString(s.insert)
+		return "zero-body", true
+	}
 	switch site.Kind {
 	case mutation.KindNilError:
 		fmt.Fprintf(&e.out, "%sNilErr(%d, ", Prefix, onlyID(site))

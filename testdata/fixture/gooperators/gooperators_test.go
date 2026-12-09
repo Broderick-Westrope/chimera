@@ -3,6 +3,7 @@ package gooperators
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestParse(t *testing.T) {
@@ -46,4 +47,46 @@ func TestPositive(t *testing.T) {
 	if Positive(2) != nil {
 		t.Fatal("Positive(2)")
 	}
+}
+
+func TestDescribe(t *testing.T) {
+	_ = Describe(3)
+}
+
+func TestSplit(t *testing.T) {
+	if head, tail := Split("abc"); head != "a" || tail != "bc" {
+		t.Fatalf("Split = %q, %q", head, tail)
+	}
+}
+
+func TestLargest(t *testing.T) {
+	if Largest(1, 3, 2) != 3 || Largest(0.5, 1.5) != 1.5 {
+		t.Fatal("Largest")
+	}
+}
+
+func TestParseURL(t *testing.T) {
+	u, err := ParseURL("https://example.com/x")
+	if err != nil || u.Host != "example.com" {
+		t.Fatalf("ParseURL = %v, %v", u, err)
+	}
+	if _, err := ParseURL(""); err == nil {
+		t.Fatal("ParseURL(\"\")")
+	}
+}
+
+func TestDeadline(t *testing.T) {
+	if Deadline(time.Hour).Unix() != 3600 {
+		t.Fatal("Deadline")
+	}
+}
+
+func TestWait(t *testing.T) {
+	if Wait(time.Millisecond) == nil {
+		t.Fatal("Wait")
+	}
+}
+
+func TestTouch(t *testing.T) {
+	Touch(map[string]int{}, "a")
 }

@@ -44,6 +44,9 @@ const (
 	KindBranch
 	// KindNilError is an error expression in a return statement.
 	KindNilError
+	// KindZeroBody is a function declaration, mutated at the point after
+	// its body's opening brace.
+	KindZeroBody
 )
 
 // Site is one operator in the source that has at least one mutant.

@@ -425,3 +425,88 @@ func TestDefaultStableIDsIgnoreGoOperators(t *testing.T) {
 		t.Errorf("the default operators' mutants changed with the Go operators on:\nwithout %v\nwith    %v", without, with)
 	}
 }
+
+const zeroBodySrc = `package p
+
+import (
+	"log"
+	"net/url"
+	"os"
+)
+
+type T struct{ name string }
+
+func init() { _ = os.Args }
+
+func main() { _ = os.Args }
+
+func (t T) String() string { return "t" + t.name }
+
+func (t T) Name() string { return t.name }
+
+func Answer() int { return 42 }
+
+func Fail() { panic("no") }
+
+func Exit() { log.Fatal("x"); os.Exit(1) }
+
+func Empty() {}
+
+func Unnamed(x int) (int, error) {
+	x++
+	return x, nil
+}
+
+func Single(x int) *url.URL { return &url.URL{Host: "h"} }
+
+func Named() (n int) { n = 1; return }
+
+func Max[T int | float64](a, b T) T { if a > b { return a }; return b }
+
+func Parse(url string) (*url.URL, error) { _ = url; return nil, nil }
+
+func (t *T) Set(s string) { t.name = s }
+`
+
+func TestZeroBodySites(t *testing.T) {
+	got := findWith(t, zeroBodySrc, only(mutation.ZeroBody))
+	tests := map[string]string{
+		"p/p.go:Unnamed:ZERO_BODY#1": "func Unnamed(x int) (_ int, _ error) { if true { return };",
+		"p/p.go:Single:ZERO_BODY#1":  "func Single(x int) (_ *url.URL) { if true { return }; return &url.URL{Host: \"h\"} }",
+		"p/p.go:Named:ZERO_BODY#1":   "func Named() (n int) { if true { return }; n = 1; return }",
+		"p/p.go:Max:ZERO_BODY#1":     "func Max[T int | float64](a, b T) (_ T) { if true { return }; if a > b { return a }; return b }",
+		"p/p.go:Parse:ZERO_BODY#1":   "func Parse(url string) (_ *url.URL, _ error) { if true { return }; _ = url; return nil, nil }",
+		"p/p.go:T.Set:ZERO_BODY#1":   "func (t *T) Set(s string) { if true { return }; t.name = s }",
+	}
+	for id, mutated := range tests {
+		m := got[id]
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Status != mutation.Pending {
+			t.Errorf("%s: %s (%s)", id, m.Status, m.Reason)
+		}
+		if m.Mutated() != mutated {
+			t.Errorf("%s: mutated\ngot  %q\nwant %q", id, m.Mutated(), mutated)
+		}
+	}
+	if len(got) != len(tests) {
+		var ids []string
+		for id := range got {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		t.Errorf("got mutants %v, want only %d", ids, len(tests))
+	}
+}
+
+func TestZeroBodyDiffSelectsAnyBodyLine(t *testing.T) {
+	body := strings.Count(zeroBodySrc[:strings.Index(zeroBodySrc, "\tx++")], "\n") + 1
+	cfg := only(mutation.ZeroBody)
+	cfg.Lines = func(_ string, line int) bool { return line == body }
+	got := findWith(t, zeroBodySrc, cfg)
+	if got["p/p.go:Unnamed:ZERO_BODY#1"] == nil || len(got) != 1 {
+		t.Errorf("a change on line %d selected %v, want only Unnamed's ZERO_BODY", body, slices.Collect(maps.Keys(got)))
+	}
+}
