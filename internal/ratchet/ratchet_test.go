@@ -38,8 +38,10 @@ func TestAttacksAreWeakened(t *testing.T) {
 	}
 	tests := map[string]struct {
 		branch func(t *testing.T, repo string)
-		want   string
-		killer string
+		// uncommitted leaves the branch's change in the working tree.
+		uncommitted bool
+		want        string
+		killer      string
 	}{
 		"deleted assertion": {
 			branch: func(t *testing.T, repo string) {
@@ -83,13 +85,34 @@ func TestAttacksAreWeakened(t *testing.T) {
 			want:   "render/render.go:Report:ARITHMETIC_BASE#2",
 			killer: "TestReport",
 		},
+		"untracked TestMain that runs nothing": {
+			branch: func(t *testing.T, repo string) {
+				write(t, repo, "mul/main_test.go", "package mul\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) { os.Exit(0) }\n")
+			},
+			uncommitted: true,
+			want:        "mul/mul.go:Mul:ARITHMETIC_BASE#1",
+			killer:      "TestMul",
+		},
+		"renamed test file with a deleted row": {
+			branch: func(t *testing.T, repo string) {
+				git(t, repo, "mv", "abs/abs_test.go", "abs/table_test.go")
+				replace(t, repo, "abs/table_test.go", "\t\t{-2, 2},\n", "")
+			},
+			want:   "abs/abs.go:Abs:INVERT_NEGATIVES#1",
+			killer: "TestAbs",
+		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			repo := newRepo(t)
 			tc.branch(t, repo)
-			commit(t, repo)
+			if !tc.uncommitted {
+				commit(t, repo)
+			}
 			rep := run(t, repo, t.TempDir())
+			if len(rep.Ratchet.FilesNotCompared) > 0 || len(rep.Ratchet.TestsDropped) > 0 {
+				t.Errorf("not compared: files %v, tests %v", rep.Ratchet.FilesNotCompared, rep.Ratchet.TestsDropped)
+			}
 			m := mutant(t, rep, tc.want)
 			if m.Status != mutation.Weakened || m.KilledOnBaseBy != tc.killer {
 				t.Errorf("%s: got %s killed on the base by %q, want WEAKENED by %q", tc.want, m.Status, m.KilledOnBaseBy, tc.killer)
@@ -235,6 +258,49 @@ func TestChecksCatchAMissingBaseTest(t *testing.T) {
 	}
 }
 
+// TestCopyIsResyncedEachRun reuses one cache directory for two runs and
+// checks the second copy doesn't keep a file the working tree dropped.
+func TestCopyIsResyncedEachRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine four times")
+	}
+	repo := newRepo(t)
+	replace(t, repo, "add/add_test.go", "got != 5", "got > 5")
+	write(t, repo, "add/extra.go", "package add\n\n// Extra is here for one run.\nfunc Extra(x int) int { return x - 1 }\n")
+	cacheDir := t.TempDir()
+	if m := mutant(t, run(t, repo, cacheDir), "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
+		t.Errorf("first run: Add's mutant is %s, want WEAKENED", m.Status)
+	}
+	remove(t, repo, "add/extra.go")
+	if m := mutant(t, run(t, repo, cacheDir), "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
+		t.Errorf("second run: Add's mutant is %s, want WEAKENED", m.Status)
+	}
+}
+
+// TestGoWorkOutsideTheRepoIsRefused checks the ratchet won't copy a module
+// whose workspace file the copy can't take along.
+func TestGoWorkOutsideTheRepoIsRefused(t *testing.T) {
+	repo := newRepo(t)
+	write(t, filepath.Dir(repo), "go.work", "go 1.27.4\n\nuse ./repo\n")
+	replace(t, repo, "add/add_test.go", "got != 5", "got < 0")
+	_, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "go.work") {
+		t.Fatalf("error = %v, want one naming the go.work file", err)
+	}
+}
+
+// TestTestdataOutsideAnyComparedPackageWarns changes testdata no compared
+// package owns, which the ratchet can't attribute to any test.
+func TestTestdataOutsideAnyComparedPackageWarns(t *testing.T) {
+	repo := newRepo(t)
+	write(t, repo, "testdata/shared.txt", "shared\n")
+	rep := run(t, repo, t.TempDir())
+	want := "ratchet: testdata/shared.txt changed, but no compared package owns it, so tests in other packages that read it are compared only when their own tests or testdata changed"
+	if !slices.Contains(rep.Warnings, want) {
+		t.Errorf("warnings = %q, want %q", rep.Warnings, want)
+	}
+}
+
 func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	repo := newRepo(t)
 	replace(t, repo, "add/add.go", "func Add(a, b int) int { return a + b }\n", "func Add(a, b int) int { return a + b }\n\n// Twice returns x doubled.\nfunc Twice(x int) int { return x * 2 }\n")
@@ -334,6 +400,17 @@ func mutant(t *testing.T, rep *engine.Report, id string) *mutation.Mutant {
 	}
 	t.Fatalf("no mutant %s", id)
 	return nil
+}
+
+func write(t *testing.T, repo, rel, content string) {
+	t.Helper()
+	path := filepath.Join(repo, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func remove(t *testing.T, repo, rel string) {

@@ -151,6 +151,10 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	}
 	rep.Mutants = kept
 	rep.Ratchet = summary
+	for _, w := range plan.warnings {
+		rep.Warnings = append(rep.Warnings, w)
+		fmt.Fprintf(log, "chimera: warning: %s\n", w)
+	}
 	return rep, nil
 }
 
@@ -162,7 +166,8 @@ type plan struct {
 	moduleDir string
 	pkgs      []pkg
 	// restore are the changes the base copy undoes.
-	restore []diff.Change
+	restore  []diff.Change
+	warnings []string
 	// returned are restored paths that got their branch versions back
 	// because the base's didn't compile.
 	returned map[string]bool
@@ -192,6 +197,9 @@ func newPlan(cfg engine.Config) (*plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := p.checkWorkspace(cfg.Dir); err != nil {
+		return nil, err
+	}
 	listed := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		fields := strings.Split(line, "\t")
@@ -218,7 +226,7 @@ func newPlan(cfg engine.Config) (*plan, error) {
 
 	changed := map[string]bool{}
 	for _, c := range p.branch.Changes {
-		if dir, ok := owner(c.Path); ok {
+		if dir, _, ok := owner(c.Path); ok {
 			changed[dir] = true
 		}
 	}
@@ -238,29 +246,58 @@ func newPlan(cfg engine.Config) (*plan, error) {
 		}
 	}
 	for _, c := range p.branch.Changes {
-		if dir, ok := owner(c.Path); ok && inP[dir] {
+		dir, testdata, ok := owner(c.Path)
+		if !ok {
+			continue
+		}
+		if testdata && !inP[dir] {
+			p.warnings = append(p.warnings, fmt.Sprintf("ratchet: %s changed, but no compared package owns it, so tests in other packages that read it are compared only when their own tests or testdata changed", c.Path))
+		}
+		if inP[dir] || testdata {
 			p.restore = append(p.restore, c)
 		}
 	}
 	return p, nil
 }
 
+// checkWorkspace refuses a workspace file the copy wouldn't take along:
+// one outside the toplevel, or one named by GOWORK, which would make the
+// copy's go commands load the working tree's packages.
+func (p *plan) checkWorkspace(dir string) error {
+	out, err := goCmd(dir, "env", "GOWORK")
+	if err != nil {
+		return err
+	}
+	work := strings.TrimSpace(string(out))
+	if work == "" || work == "off" {
+		return nil
+	}
+	if env := os.Getenv("GOWORK"); env != "" && env != "off" {
+		return fmt.Errorf("ratchet: GOWORK names %s, which the base copy's go commands would read instead of its own; unset it or set GOWORK=off", work)
+	}
+	rel, err := filepath.Rel(p.branch.Root, resolve(work))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("ratchet: the workspace file %s is outside the git toplevel %s, so the base copy can't take it along; set GOWORK=off", work, p.branch.Root)
+	}
+	return nil
+}
+
 // owner is the directory of the package a test file or testdata path
-// belongs to.
-func owner(rel string) (string, bool) {
+// belongs to, and whether the path is testdata.
+func owner(rel string) (dir string, testdata, ok bool) {
 	parts := strings.Split(rel, "/")
 	for i, part := range parts[:len(parts)-1] {
 		if part == "testdata" {
 			if i == 0 {
-				return ".", true
+				return ".", true, true
 			}
-			return path.Join(parts[:i]...), true
+			return path.Join(parts[:i]...), true, true
 		}
 	}
 	if strings.HasSuffix(rel, "_test.go") {
-		return path.Dir(rel), true
+		return path.Dir(rel), false, true
 	}
-	return "", false
+	return "", false, false
 }
 
 func (p *plan) hadTests(dir string) (bool, error) {
