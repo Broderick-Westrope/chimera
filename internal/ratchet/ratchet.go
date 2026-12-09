@@ -74,12 +74,12 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	if err != nil {
 		return nil, err
 	}
-	judged := map[string]bool{}
+	judged := map[string]struct{}{}
 	for _, m := range rep.Mutants {
-		judged[m.StableID] = true
+		judged[m.StableID] = struct{}{}
 	}
 	for _, id := range slices.Sorted(maps.Keys(killed)) {
-		if !judged[id] {
+		if _, ok := judged[id]; !ok {
 			return nil, fmt.Errorf("ratchet: the base's tests killed %s, but the branch run has no such mutant, so the copy's code differs from the working tree's", id)
 		}
 	}
@@ -138,7 +138,7 @@ func (p *plan) compareBase(ctx context.Context, cfg engine.Config, cacheDir stri
 		p.warnings = append(p.warnings, fmt.Sprintf("ratchet: the base's %s doesn't compile against the branch's code, so its tests weren't compared", filepath.ToSlash(moduleRel)))
 	}
 	for _, pk := range p.pkgs {
-		if compiled[pk.dir] {
+		if _, ok := compiled[pk.dir]; ok {
 			summary.Packages = append(summary.Packages, pk.importPath)
 		} else {
 			summary.PackagesNotCompared = append(summary.PackagesNotCompared, pk.importPath)
@@ -218,7 +218,7 @@ type plan struct {
 	workspace []string
 	// returned are restored paths that got their branch versions back
 	// because the base's didn't compile.
-	returned map[string]bool
+	returned map[string]struct{}
 	// goEnv is added to the environment of the go commands the ratchet
 	// starts itself.
 	goEnv []string
@@ -274,13 +274,14 @@ func newPlan(cfg engine.Config, goEnv []string) (*plan, error) {
 	}
 	p.moduleRel = moduleRel
 
-	changed := map[string]bool{}
+	changed := map[string]struct{}{}
 	for _, c := range p.branch.Changes {
-		if dir, _, ok := owner(c.Path); ok {
-			changed[dir] = true
+		dir, _, ok := owner(c.Path)
+		if ok {
+			changed[dir] = struct{}{}
 		}
 	}
-	inP := map[string]bool{}
+	inP := map[string]struct{}{}
 	for _, dir := range slices.Sorted(maps.Keys(changed)) {
 		importPath, ok := listed[dir]
 		if !ok {
@@ -291,7 +292,7 @@ func newPlan(cfg engine.Config, goEnv []string) (*plan, error) {
 			return nil, err
 		}
 		if hadTests {
-			inP[dir] = true
+			inP[dir] = struct{}{}
 			p.pkgs = append(p.pkgs, pkg{dir: dir, importPath: importPath})
 		}
 	}
@@ -300,10 +301,11 @@ func newPlan(cfg engine.Config, goEnv []string) (*plan, error) {
 		if !ok {
 			continue
 		}
-		if testdata && !inP[dir] {
+		_, compared := inP[dir]
+		if testdata && !compared {
 			p.warnings = append(p.warnings, fmt.Sprintf("ratchet: %s changed, but no compared package owns it, so tests in other packages that read it are compared only when their own tests or testdata changed", c.Path))
 		}
-		if inP[dir] || testdata {
+		if compared || testdata {
 			p.restore = append(p.restore, c)
 		}
 	}
@@ -363,8 +365,9 @@ func (p *plan) goCmd(dir string, args ...string) ([]byte, error) {
 }
 
 func resolve(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return path
 	}
-	return path
+	return resolved
 }

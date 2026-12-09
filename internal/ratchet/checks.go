@@ -82,7 +82,7 @@ func (p *plan) checkReplaces() error {
 // copy that silently differs would report nothing WEAKENED and pass.
 func (p *plan) checkCopy(root string) error {
 	for _, c := range p.restore {
-		if p.returned[c.Path] {
+		if p.givenBack(c.Path) {
 			continue
 		}
 		inBase, err := copyPath(root, c.Path)
@@ -108,7 +108,7 @@ func (p *plan) checkCopy(root string) error {
 		}
 	}
 	for _, pk := range p.pkgs {
-		names := map[string]bool{}
+		names := map[string]struct{}{}
 		for _, dir := range []string{root, p.branch.Root} {
 			entries, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(pk.dir)))
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -116,7 +116,7 @@ func (p *plan) checkCopy(root string) error {
 			}
 			for _, e := range entries {
 				if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
-					names[e.Name()] = true
+					names[e.Name()] = struct{}{}
 				}
 			}
 		}
@@ -149,7 +149,7 @@ func (p *plan) checkTests(root, tags string, base *engine.Report) error {
 			continue
 		}
 		for _, c := range p.restore {
-			if c.Added || p.returned[c.Path] || path.Dir(c.Path) != pk.dir || !strings.HasSuffix(c.Path, "_test.go") {
+			if c.Added || p.givenBack(c.Path) || path.Dir(c.Path) != pk.dir || !strings.HasSuffix(c.Path, "_test.go") {
 				continue
 			}
 			dir := filepath.Join(root, filepath.FromSlash(pk.dir))
@@ -192,7 +192,8 @@ func declaredTests(file string) ([]string, error) {
 			if !ok {
 				continue
 			}
-			if r, _ := utf8.DecodeRuneInString(rest); rest == "" || !unicode.IsLower(r) {
+			r, _ := utf8.DecodeRuneInString(rest)
+			if rest == "" || !unicode.IsLower(r) {
 				names = append(names, fn.Name.Name)
 			}
 		}

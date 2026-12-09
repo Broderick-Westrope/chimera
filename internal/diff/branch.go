@@ -35,7 +35,8 @@ func Compare(dir, ref string) (*Branch, error) {
 		return nil, err
 	}
 	b := &Branch{Root: strings.TrimSpace(string(top))}
-	if resolved, err := filepath.EvalSymlinks(b.Root); err == nil {
+	resolved, err := filepath.EvalSymlinks(b.Root)
+	if err == nil {
 		b.Root = resolved
 	}
 	base, err := git(b.Root, "merge-base", ref, "HEAD")
@@ -69,11 +70,11 @@ func (b *Branch) Files() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
+	seen := map[string]struct{}{}
 	var files []string
 	for _, path := range splitNUL(out) {
-		if !seen[path] {
-			seen[path] = true
+		if _, ok := seen[path]; !ok {
+			seen[path] = struct{}{}
 			files = append(files, path)
 		}
 	}

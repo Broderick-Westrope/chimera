@@ -63,13 +63,13 @@ var compileError = regexp.MustCompile(`(?m)^(\S[^:\n]*\.go):\d+:\d+: `)
 // compileBase builds each package's tests in the copy, and gives restored
 // files the build names their branch versions back until it compiles. It
 // returns the package directories that compile; summary lists the rest.
-func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]bool, error) {
-	restored := map[string]bool{}
+func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]struct{}, error) {
+	restored := map[string]struct{}{}
 	for _, c := range p.restore {
-		restored[c.Path] = true
+		restored[c.Path] = struct{}{}
 	}
-	p.returned = map[string]bool{}
-	compiled := map[string]bool{}
+	p.returned = map[string]struct{}{}
+	compiled := map[string]struct{}{}
 	for _, pk := range p.pkgs {
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
 		for round := range maxRestoreRounds + 1 {
@@ -84,7 +84,7 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 			cmd.Env = append(os.Environ(), p.goEnv...)
 			out, err := cmd.CombinedOutput()
 			if err == nil {
-				compiled[pk.dir] = true
+				compiled[pk.dir] = struct{}{}
 				break
 			}
 			if ctx.Err() != nil {
@@ -104,7 +104,8 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 				if err != nil || rel == ".." || strings.HasPrefix(rel, "../") || !strings.HasSuffix(rel, "_test.go") {
 					return nil, fmt.Errorf("ratchet: building the base's tests of %s failed in %s, which the ratchet doesn't change, so the copy is broken:\n%s", pk.importPath, m[1], out)
 				}
-				if restored[rel] && !p.returned[rel] && !slices.Contains(named, rel) {
+				_, isRestored := restored[rel]
+				if isRestored && !p.givenBack(rel) && !slices.Contains(named, rel) {
 					named = append(named, rel)
 				}
 			}
@@ -114,7 +115,7 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 			// A given-back file may need helpers the branch moved into
 			// test files it added, so those come back with it.
 			for _, c := range p.restore {
-				if c.Added && !p.returned[c.Path] && strings.HasSuffix(c.Path, "_test.go") && slices.ContainsFunc(named, func(rel string) bool { return path.Dir(rel) == path.Dir(c.Path) }) {
+				if c.Added && !p.givenBack(c.Path) && strings.HasSuffix(c.Path, "_test.go") && slices.ContainsFunc(named, func(rel string) bool { return path.Dir(rel) == path.Dir(c.Path) }) {
 					named = append(named, c.Path)
 				}
 			}
@@ -128,6 +129,13 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 	return compiled, nil
 }
 
+// givenBack reports whether the restore loop gave the path its branch
+// version back.
+func (p *plan) givenBack(rel string) bool {
+	_, ok := p.returned[rel]
+	return ok
+}
+
 // added reports whether the branch added the restored path.
 func (p *plan) added(rel string) bool {
 	return slices.ContainsFunc(p.restore, func(c diff.Change) bool { return c.Path == rel && c.Added })
@@ -136,7 +144,7 @@ func (p *plan) added(rel string) bool {
 // giveBack puts the branch's version of a restored file in the copy, or
 // deletes it when the branch has none.
 func (p *plan) giveBack(root, rel string) error {
-	p.returned[rel] = true
+	p.returned[rel] = struct{}{}
 	dst, err := copyPath(root, rel)
 	if err != nil {
 		return err
@@ -233,7 +241,8 @@ func copyEntry(from, to string) (bool, error) {
 
 // writeFile writes a file or symlink unless it already holds data.
 func writeFile(path string, data []byte, mode os.FileMode) error {
-	if info, err := os.Lstat(path); err == nil {
+	info, err := os.Lstat(path)
+	if err == nil {
 		same := info.Mode().Type() == mode.Type()
 		if same && mode&os.ModeSymlink != 0 {
 			target, err := os.Readlink(path)

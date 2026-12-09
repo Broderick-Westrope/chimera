@@ -699,7 +699,8 @@ func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	commit(t, repo)
 	cacheDir := t.TempDir()
 	rep := run(t, repo, cacheDir)
-	if entries, err := os.ReadDir(cacheDir); err != nil || len(entries) > 0 {
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil || len(entries) > 0 {
 		t.Errorf("the cache directory holds %v (%v), want nothing", entries, err)
 	}
 	if rep.Ratchet == nil || len(rep.Ratchet.Packages) > 0 {

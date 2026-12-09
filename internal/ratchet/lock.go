@@ -85,7 +85,8 @@ func prune(cacheDir string, log io.Writer) {
 		if _, err := os.Stat(filepath.Join(dir, "base")); err != nil {
 			continue
 		}
-		if module, err := os.ReadFile(filepath.Join(dir, "module")); err == nil {
+		module, err := os.ReadFile(filepath.Join(dir, "module"))
+		if err == nil {
 			if _, err := os.Stat(string(module)); !errors.Is(err, os.ErrNotExist) {
 				continue
 			}
