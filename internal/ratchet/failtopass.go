@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/build"
+	"go/parser"
+	"go/token"
 	"io"
 	"maps"
 	"os"
@@ -374,7 +377,10 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 				return err
 			}
 		}
-		pk.failed, pk.result.TimedOut = fp.runTests(ctx, pk.bin, dir, tests, budget(pk))
+		pk.failed, pk.result.TimedOut, err = fp.runTests(ctx, pk.bin, dir, tests, budget(pk))
+		if err != nil {
+			return err
+		}
 	}
 
 	if _, err := fp.syncCopy(cacheDir); err != nil {
@@ -391,7 +397,10 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		if out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags); err != nil {
 			return fmt.Errorf("fail-to-pass: the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
 		}
-		stillFailing, _ := fp.runTests(ctx, pk.bin, dir, pk.failed, budget(pk))
+		stillFailing, _, err := fp.runTests(ctx, pk.bin, dir, pk.failed, budget(pk))
+		if err != nil {
+			return err
+		}
 		for _, test := range pk.failed {
 			if slices.Contains(stillFailing, test) {
 				pk.result.FailingForOtherReasons = append(pk.result.FailingForOtherReasons, test)
@@ -439,6 +448,34 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 		// merge base, so only test files can fail against it; anything
 		// else means the copy itself is broken.
 		matches := compileError.FindAllStringSubmatch(string(out), -1)
+		// A package the branch added has only its tests left in the old
+		// state, and the go command names the package, not the test file
+		// importing it.
+		for _, m := range noGoFiles.FindAllStringSubmatch(string(out), -1) {
+			importers, err := testFiles(dir, func(f *ast.File) bool {
+				return slices.ContainsFunc(f.Imports, func(spec *ast.ImportSpec) bool { return strings.Trim(spec.Path.Value, "`\"") == m[1] })
+			})
+			if err != nil {
+				return err
+			}
+			for _, name := range importers {
+				matches = append(matches, []string{"", name})
+			}
+		}
+		// When it's this package that the branch added, its internal test
+		// files have no package to go in.
+		if noOwnGoFiles.Match(out) {
+			internal, err := testFiles(dir, func(f *ast.File) bool { return !strings.HasSuffix(f.Name.Name, "_test") })
+			if err != nil {
+				return err
+			}
+			for _, name := range internal {
+				matches = append(matches, []string{"", name})
+			}
+		}
+		if len(matches) == 0 && len(pk.dropped) > 0 && noOwnGoFiles.Match(out) {
+			break
+		}
 		if len(matches) == 0 {
 			return fmt.Errorf("fail-to-pass: building the tests of %s on the old code failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
 		}
@@ -491,6 +528,34 @@ func (fp *failPlan) buildTests(ctx context.Context, dir, bin, tags string) ([]by
 }
 
 var (
+	noGoFiles    = regexp.MustCompile(`(?m)^(\S+): no (?:non-test )?Go files in `)
+	noOwnGoFiles = regexp.MustCompile(`(?m)^no Go files in `)
+)
+
+// testFiles are the names of the test files in dir whose package clause
+// and imports keep returns true for.
+func testFiles(dir string, keep func(*ast.File) bool) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dir, e.Name()), nil, parser.ImportsOnly)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", e.Name(), err)
+		}
+		if keep(f) {
+			names = append(names, e.Name())
+		}
+	}
+	return names, nil
+}
+
+var (
 	topFail      = regexp.MustCompile(`(?m)^--- FAIL: (\S+) \(`)
 	runningTests = regexp.MustCompile(`(?m)^\t+([^\s/]+)\S* \(`)
 )
@@ -499,12 +564,15 @@ var (
 // failed, and of those the ones that timed out. A run that ends early
 // leaves the tests after the failing one unknown, so they run again; one
 // that fails without naming a test counts every test it ran as failed.
-func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []string, budget time.Duration) (failed, timedOut []string) {
+func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []string, budget time.Duration) (failed, timedOut []string, err error) {
 	remaining := slices.Clone(tests)
-	for len(remaining) > 0 && ctx.Err() == nil {
+	for len(remaining) > 0 {
 		res := gotest.Exec(ctx, dir, budget+10*time.Second, fp.goEnv, bin,
 			"-test.run="+gotest.RunPattern(remaining), "-test.count=1", "-test.paniconexit0",
 			"-test.timeout="+budget.String())
+		if res.Err != nil {
+			return nil, nil, fmt.Errorf("run the tests in %s: %w", dir, res.Err)
+		}
 		if res.Passed {
 			break
 		}
@@ -515,6 +583,7 @@ func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []strin
 			}
 		}
 		if _, running, ok := strings.Cut(res.Output, "running tests:\n"); ok {
+			running, _, _ = strings.Cut(running, "\n\n")
 			for _, m := range runningTests.FindAllStringSubmatch(running, -1) {
 				if slices.Contains(remaining, m[1]) && !slices.Contains(timedOut, m[1]) {
 					timedOut = append(timedOut, m[1])
@@ -525,7 +594,10 @@ func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []strin
 			}
 		}
 		if len(named) == 0 {
-			return append(failed, remaining...), timedOut
+			if res.TimedOut {
+				timedOut = append(timedOut, remaining...)
+			}
+			return append(failed, remaining...), timedOut, nil
 		}
 		failed = append(failed, named...)
 		lines := strings.Split(strings.TrimRight(res.Output, "\n"), "\n")
@@ -534,7 +606,7 @@ func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []strin
 		}
 		remaining = slices.DeleteFunc(remaining, func(t string) bool { return slices.Contains(named, t) })
 	}
-	return failed, timedOut
+	return failed, timedOut, nil
 }
 
 // declared are the tests and fuzz targets the test files in dir declare,

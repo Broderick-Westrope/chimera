@@ -272,6 +272,45 @@ func TestRefactorFails(t *testing.T) {
 	}
 }
 
+// TestNewPackageIsTestedByCompilation adds a package, which the old state
+// deletes, with its own test and one in another package that imports it.
+func TestNewPackageIsTestedByCompilation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a module copy")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	write(t, repo, "double/double.go", "package double\n\n// Double doubles x.\nfunc Double(x int) int { return x * 2 }\n")
+	write(t, repo, "double/double_test.go", "package double\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(2) != 4 {\n\t\tt.Error(\"Double(2) != 4\")\n\t}\n}\n")
+	write(t, repo, "clamp/double_test.go", "package clamp\n\nimport (\n\t\"testing\"\n\n\t\"example.com/f2p/double\"\n)\n\nfunc TestClampDouble(t *testing.T) {\n\tif Clamp(double.Double(2)) != 4 {\n\t\tt.Error(\"Clamp(4) != 4\")\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	if p := pkgResult(t, f, "example.com/f2p/double"); !p.TestedByCompilation || f.Untested {
+		t.Errorf("double = %+v (untested %v), want tested by compilation", p, f.Untested)
+	}
+	if p := pkgResult(t, f, "example.com/f2p/clamp"); !slices.Equal(p.FilesLeftOut, []string{"clamp/double_test.go"}) {
+		t.Errorf("clamp = %+v, want double_test.go left out", p)
+	}
+}
+
+// TestPanicOnOldCodeDoesntHideLaterTests panics in one test on the old
+// code, which ends the binary, and checks a later test that also fails
+// there is still found.
+func TestPanicOnOldCodeDoesntHideLaterTests(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	lookup := "package lookup\n\nvar names map[string]int\n\n// Add records a name.\nfunc Add(name string) { names[name] = len(names) }\n\n// Count is how many names there are.\nfunc Count() int { return len(names) + 1 }\n"
+	repo := newModule(t, map[string]string{"lookup/lookup.go": lookup})
+	replace(t, repo, "lookup/lookup.go", "var names map[string]int", "var names = map[string]int{}")
+	replace(t, repo, "lookup/lookup.go", "len(names) + 1", "len(names)")
+	write(t, repo, "lookup/lookup_test.go", "package lookup\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { Add(\"a\") }\n\nfunc TestFine(t *testing.T) {}\n\nfunc TestCount(t *testing.T) {\n\tif Count() != len(names) {\n\t\tt.Error(\"Count() is off\")\n\t}\n}\n")
+	commit(t, repo)
+	p := pkgResult(t, failToPass(t, repo).FailToPass, "example.com/f2p/lookup")
+	if !slices.Equal(p.RegressionTests, []string{"TestAdd", "TestCount"}) {
+		t.Errorf("lookup = %+v, want TestAdd and TestCount regression tests and TestFine not", p)
+	}
+}
+
 // TestSlowSuitesDontTimeOut runs slow tests in a package the engine traced
 // and in one it didn't, which has no mutants, with a budget their traced
 // or timed durations must stretch.
