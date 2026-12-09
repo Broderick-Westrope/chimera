@@ -357,6 +357,30 @@ func TestParallelSuiteBudgetIsItsWallTime(t *testing.T) {
 	}
 }
 
+// TestTestSlowOnlyInTheCopyGetsTheWorkingTreesBudget adds a test that
+// fails slowly without .git, as a test replaying recorded requests that
+// name the repository does in the copy, to a package the engine didn't
+// trace. Timed in the copy, its slowness would set every run's budget.
+func TestTestSlowOnlyInTheCopyGetsTheWorkingTreesBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for a slow test to time out")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	write(t, repo, "clamp/repo_test.go", "package clamp\n\nimport (\n\t\"os\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestRepo(t *testing.T) {\n\tif _, err := os.Stat(\"../.git\"); err != nil {\n\t\ttime.Sleep(20 * time.Second)\n\t\tt.Fatal(err)\n\t}\n}\n")
+	commit(t, repo)
+	start := time.Now()
+	rep := failToPassWith(t, repo, ratchet.FailToPassOptions{RunAllowance: 2 * time.Second})
+	if took := time.Since(start); took > 45*time.Second {
+		t.Errorf("the run took %s, want TestRepo cut off by budgets from its time in the working tree", took)
+	}
+	p := pkgResult(t, rep.FailToPass, "example.com/f2p/clamp")
+	if !slices.Equal(p.RegressionTests, []string{"TestLarge"}) || !slices.Equal(p.FailingForOtherReasons, []string{"TestRepo"}) {
+		t.Errorf("clamp = %+v, want TestLarge a regression test and TestRepo failing for other reasons", p)
+	}
+}
+
 // TestCheckStopsAtItsDeadline gives old code that deadlocks a run budget
 // longer than the check's own deadline.
 func TestCheckStopsAtItsDeadline(t *testing.T) {

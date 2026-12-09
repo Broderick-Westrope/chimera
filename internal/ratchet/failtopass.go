@@ -495,15 +495,17 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 			continue
 		}
 		// The engine traces only packages with mutants, so the rest are
-		// timed on the branch's code here instead.
+		// timed here instead, in the working tree as the trace is: a test
+		// that needs what the copy lacks (.git, gitignored files) can fail
+		// slowly there, and would stretch every budget.
 		fmt.Fprintf(log, "chimera: fail-to-pass: timing the branch's tests of %s\n", pk.importPath)
-		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
+		dir := filepath.Join(fp.branch.Root, filepath.FromSlash(pk.dir))
 		out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
-			return fmt.Errorf("the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
+			return fmt.Errorf("build the branch's tests of %s:\n%s", pk.importPath, out)
 		}
 		if _, err := os.Stat(pk.bin); err != nil {
 			continue
