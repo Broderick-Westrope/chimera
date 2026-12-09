@@ -1,6 +1,8 @@
 package calc
 
 import (
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -148,8 +150,18 @@ func TestTotal(t *testing.T) {
 }
 
 func TestCallerLine(t *testing.T) {
-	if got := Caller(); got != 172 {
-		t.Fatalf("Caller reported line %d", got)
+	src, err := os.ReadFile("calc.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 0
+	for i, line := range strings.Split(string(src), "\n") {
+		if strings.Contains(line, "runtime.Caller(0)") {
+			want = i + 1
+		}
+	}
+	if got := Caller(); got != want {
+		t.Fatalf("Caller reported line %d, want %d", got, want)
 	}
 }
 

@@ -183,6 +183,9 @@ type emitter struct {
 	r        *rendered
 	out      strings.Builder
 	fallback map[*mutation.Site]string
+	// counted and lines are how much of out syncLine has counted and the
+	// newlines in it, so each byte is counted once.
+	counted, lines int
 }
 
 // emitRange writes src[lo:hi], replacing each outermost site in spans with
@@ -235,7 +238,10 @@ func (e *emitter) node(n ast.Node, children []span) {
 // reports the original line again.
 func (e *emitter) syncLine(offset int) {
 	want := e.tf.PositionFor(e.tf.Pos(offset), false)
-	if strings.Count(e.out.String(), "\n") == want.Line-1 {
+	out := e.out.String()
+	e.lines += strings.Count(out[e.counted:], "\n")
+	e.counted = len(out)
+	if e.lines == want.Line-1 {
 		return
 	}
 	fmt.Fprintf(&e.out, "/*line %s:%d:%d*/", e.f.Path, want.Line, want.Column)

@@ -461,16 +461,13 @@ func bisect(candidates []*mutation.Site, passes func(exclude []*mutation.Site) b
 		}
 		left, right := set[:len(set)/2], set[len(set)/2:]
 		var found []*mutation.Site
-		if failsWith(left) {
+		leftFails := failsWith(left)
+		if leftFails {
 			found = append(found, search(left)...)
 		}
-		if failsWith(right) {
+		// set fails, so when left doesn't, right must: skip that probe.
+		if !leftFails || failsWith(right) {
 			found = append(found, search(right)...)
-		}
-		if len(found) == 0 {
-			// Neither half fails alone, so the failure needs sites from
-			// both; blame the whole set.
-			return set
 		}
 		return found
 	}

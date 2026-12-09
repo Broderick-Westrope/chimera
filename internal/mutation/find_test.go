@@ -115,3 +115,35 @@ func F(s string, x int, f float64, xs []int) (string, int, float64) {
 		}
 	}
 }
+
+func TestConstantOverflowIsNotViable(t *testing.T) {
+	src := `package p
+
+import "math"
+
+func F() (uint8, int, uint8, uint8) {
+	var m uint8 = 255 - 1
+	x := math.MaxInt64 - 1
+	var below uint8 = 3 + 4
+	var fine uint8 = 4 + 3
+	return m, x, below, fine
+}
+`
+	got := findAll(t, src)
+	tests := map[string]mutation.Status{
+		"p/p.go:F:ARITHMETIC_BASE#1": mutation.NotViable, // uint8(255 + 1)
+		"p/p.go:F:ARITHMETIC_BASE#2": mutation.NotViable, // math.MaxInt64 + 1
+		"p/p.go:F:ARITHMETIC_BASE#3": mutation.NotViable, // uint8(3 - 4)
+		"p/p.go:F:ARITHMETIC_BASE#4": mutation.Pending,   // uint8(4 - 3)
+	}
+	for id, want := range tests {
+		m := got[id]
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Status != want {
+			t.Errorf("%s: got %s, want %s (%s)", id, m.Status, want, m.Reason)
+		}
+	}
+}

@@ -15,11 +15,7 @@ import (
 )
 
 func TestFixtureRewriteCompiles(t *testing.T) {
-	fixture := "../../testdata/fixture"
-	if dir := os.Getenv("CHIMERA_FIXTURE"); dir != "" {
-		fixture = dir
-	}
-	dir, err := filepath.Abs(fixture)
+	dir, err := filepath.Abs("../../testdata/fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,15 +56,6 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 		}
 	}
 	data, _ := json.Marshal(overlay)
-	if dump := os.Getenv("CHIMERA_DUMP"); dump != "" {
-		tmp = dump
-		for path, src := range res.Overlay {
-			p := filepath.Join(tmp, filepath.Base(path))
-			_ = os.WriteFile(p, src, 0o644)
-			overlay["Replace"][path] = p
-		}
-		data, _ = json.Marshal(overlay)
-	}
 	ov := filepath.Join(tmp, "overlay.json")
 	if err := os.WriteFile(ov, data, 0o644); err != nil {
 		t.Fatal(err)

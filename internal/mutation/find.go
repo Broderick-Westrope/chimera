@@ -192,6 +192,62 @@ func (f *finder) visit(n ast.Node) {
 	}
 }
 
+// constantOverflow says why a mutated integer constant expression wouldn't
+// compile: the compiler evaluates it exactly and rejects a result its type
+// can't hold (uint8(255 - 1) with + becomes 256), where the schemata would
+// wrap at run time.
+func (f *finder) constantOverflow(n ast.Expr, to token.Token) string {
+	tv, ok := f.info.Types[n]
+	if !ok || tv.Value == nil || !Classify(tv.Type).Integer {
+		return ""
+	}
+	if b, ok := tv.Type.(*types.Basic); ok && b.Info()&types.IsUntyped != 0 {
+		return ""
+	}
+	var result constant.Value
+	switch n := n.(type) {
+	case *ast.BinaryExpr:
+		x, y := f.info.Types[n.X].Value, f.info.Types[n.Y].Value
+		if x == nil || y == nil {
+			return ""
+		}
+		x, y = constant.ToInt(x), constant.ToInt(y)
+		switch to {
+		case token.SHL, token.SHR:
+			count, exact := constant.Uint64Val(y)
+			if !exact || count > 1<<16 {
+				return "the mutated constant shift is out of range"
+			}
+			result = constant.Shift(x, to, uint(count))
+		case token.QUO, token.REM:
+			if constant.Sign(y) == 0 {
+				return "division by a constant zero"
+			}
+			op := token.QUO_ASSIGN // integer division
+			if to == token.REM {
+				op = token.REM
+			}
+			result = constant.BinaryOp(x, op, y)
+		case token.ADD, token.SUB, token.MUL, token.AND, token.OR, token.XOR, token.AND_NOT:
+			result = constant.BinaryOp(x, to, y)
+		default:
+			return ""
+		}
+	case *ast.UnaryExpr:
+		x := f.info.Types[n.X].Value
+		if x == nil {
+			return ""
+		}
+		result = constant.UnaryOp(to, constant.ToInt(x), 0)
+	default:
+		return ""
+	}
+	if !representable(result, tv.Type) {
+		return fmt.Sprintf("the mutated constant %s overflows %s", result, tv.Type)
+	}
+	return ""
+}
+
 func (f *finder) isConstantZero(e ast.Expr) bool {
 	tv, ok := f.info.Types[e]
 	if !ok || tv.Value == nil {
@@ -279,6 +335,13 @@ func (f *finder) unviable(n ast.Node, r replacement) string {
 		}
 		if (r.to == token.QUO || r.to == token.REM) && f.isConstantZero(n.Y) {
 			return "division by a constant zero"
+		}
+		if reason := f.constantOverflow(n, r.to); reason != "" {
+			return reason
+		}
+	case *ast.UnaryExpr:
+		if reason := f.constantOverflow(n, r.to); reason != "" {
+			return reason
 		}
 	case *ast.AssignStmt:
 		lhs := f.info.TypeOf(n.Lhs[0])

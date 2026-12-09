@@ -230,7 +230,11 @@ func (e *engine) judgeAlone(ctx context.Context, pr *pkgRun, m *mutation.Mutant,
 			}
 			return true
 		}
-		if run.reached && e.baseline(ctx, pr, []string{t}) {
+		if !run.reached {
+			continue
+		}
+		again := e.runStage(ctx, pr, m.ID, []string{t}, multiplier)
+		if !again.res.Passed && !again.res.TimedOut && again.res.Err == nil && again.reached && e.baseline(ctx, pr, []string{t}) {
 			m.Status = mutation.Killed
 			m.KilledBy = t
 			return true
@@ -375,20 +379,23 @@ func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) 
 	return stageOutcome{}, false
 }
 
-// baseline reports whether the tests pass together with no mutant on,
-// running them once per set of tests.
+// baseline reports whether the tests pass together with no mutant on. A
+// pass is remembered per set of tests; a failure is tried once more and
+// never remembered, so one slow moment can't weaken every later check.
 func (e *engine) baseline(ctx context.Context, pr *pkgRun, tests []string) bool {
 	sorted := slices.Sorted(slices.Values(tests))
 	key := strings.Join(sorted, "|")
 	pr.mu.Lock()
-	passed, ok := pr.baselineOff[key]
+	passed := pr.baselineOff[key]
 	pr.mu.Unlock()
-	if ok {
-		return passed
+	if passed {
+		return true
 	}
-	passed = e.runStage(ctx, pr, 0, sorted, 2).res.Passed
-	pr.mu.Lock()
-	pr.baselineOff[key] = passed
-	pr.mu.Unlock()
+	passed = e.runStage(ctx, pr, 0, sorted, 2).res.Passed || e.runStage(ctx, pr, 0, sorted, 2).res.Passed
+	if passed {
+		pr.mu.Lock()
+		pr.baselineOff[key] = true
+		pr.mu.Unlock()
+	}
 	return passed
 }
