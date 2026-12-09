@@ -457,6 +457,31 @@ func TestBaseTimeoutsAreNotAccused(t *testing.T) {
 	}
 }
 
+// TestGivenBackFileGetsTheBranchsHelpers renames a function and moves a
+// test helper out of its test file into a new one. The base's file then
+// doesn't compile and is given back, and needs the new file to compile.
+func TestGivenBackFileGetsTheBranchsHelpers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	repo := newRepo(t)
+	replace(t, repo, "shapes/shapes.go", "func Area(", "func Size(")
+	write(t, repo, "shapes/area_test.go", "package shapes\n\nimport \"testing\"\n\nfunc TestSize(t *testing.T) {\n\tcheck(t, \"Size(2, 3)\", Size(2, 3), 6)\n}\n")
+	write(t, repo, "shapes/helpers_test.go", "package shapes\n\nimport \"testing\"\n\nfunc check(t *testing.T, name string, got, want int) {\n\tt.Helper()\n\tif got != want {\n\t\tt.Errorf(\"%s = %d, want %d\", name, got, want)\n\t}\n}\n")
+	replace(t, repo, "shapes/perim_test.go", "Perim(2, 3), 10)", "Perim(2, 3), Perim(2, 3))")
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	if want := []string{"example.com/ratchet/shapes"}; !slices.Equal(rep.Ratchet.Packages, want) {
+		t.Errorf("packages compared = %v, want %v (not compared: %v)", rep.Ratchet.Packages, want, rep.Ratchet.PackagesNotCompared)
+	}
+	if want := []string{"shapes/area_test.go"}; !slices.Equal(rep.Ratchet.FilesNotCompared, want) {
+		t.Errorf("files not compared = %v, want %v", rep.Ratchet.FilesNotCompared, want)
+	}
+	if m := mutant(t, rep, "shapes/shapes.go:Perim:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
+		t.Errorf("Perim's mutant is %s, want WEAKENED", m.Status)
+	}
+}
+
 func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	repo := newRepo(t)
 	replace(t, repo, "add/add.go", "func Add(a, b int) int { return a + b }\n", "func Add(a, b int) int { return a + b }\n\n// Twice returns x doubled.\nfunc Twice(x int) int { return x * 2 }\n")

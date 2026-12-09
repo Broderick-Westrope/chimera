@@ -75,6 +75,9 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 			return nil, err
 		}
 		for _, rel := range slices.Sorted(maps.Keys(plan.returned)) {
+			if plan.added(rel) {
+				continue
+			}
 			moduleRel, err := filepath.Rel(plan.moduleDir, filepath.Join(plan.branch.Root, filepath.FromSlash(rel)))
 			if err != nil {
 				return nil, err
@@ -593,6 +596,13 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 			if len(named) == 0 {
 				break
 			}
+			// A given-back file may need helpers the branch moved into
+			// test files it added, so those come back with it.
+			for _, c := range p.restore {
+				if c.Added && !p.returned[c.Path] && strings.HasSuffix(c.Path, "_test.go") && slices.ContainsFunc(named, func(rel string) bool { return path.Dir(rel) == path.Dir(c.Path) }) {
+					named = append(named, c.Path)
+				}
+			}
 			for _, rel := range named {
 				if err := p.giveBack(root, rel); err != nil {
 					return nil, err
@@ -601,6 +611,11 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 		}
 	}
 	return compiled, nil
+}
+
+// added reports whether the branch added the restored path.
+func (p *plan) added(rel string) bool {
+	return slices.ContainsFunc(p.restore, func(c diff.Change) bool { return c.Path == rel && c.Added })
 }
 
 // giveBack puts the branch's version of a restored file in the copy, or
