@@ -16,9 +16,10 @@ import (
 	"github.com/Broderick-Westrope/chimera/internal/schemata"
 )
 
-// stageOneSize is how many of the fastest reaching tests a mutant tries
-// alone before the rest.
-const stageOneSize = 3
+// stageSizes are how many of the fastest reaching tests each stage adds
+// before the last stage runs the rest. Most mutants die to one of the
+// first few tests, and a stage that kills skips the slower tests after it.
+var stageSizes = []int{3, 12}
 
 // maxSplitStage is the largest stage whose tests are run one by one when
 // they interfere with each other.
@@ -26,7 +27,7 @@ const maxSplitStage = 20
 
 // retryMultiplier stretches the budget of a timed-out mutant that looked
 // starved rather than stuck.
-const retryMultiplier = 4
+const retryMultiplier = 2
 
 type stageKind int
 
@@ -81,6 +82,11 @@ func (e *engine) execute(ctx context.Context) {
 			}
 		}
 	}
+	// Start the mutants with the most test time first, so the slowest
+	// aren't left running alone at the end.
+	slices.SortStableFunc(jobs, func(a, b job) int {
+		return int(e.budget(b.pr, b.pr.reach[b.m.ID], 1) - e.budget(a.pr, a.pr.reach[a.m.ID], 1))
+	})
 	fmt.Fprintf(e.log, "chimera: judging %d mutants on %d workers\n", len(jobs), e.cfg.Workers)
 
 	var finished atomic.Int64
@@ -138,14 +144,17 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, m
 	start := time.Now()
 	defer func() { m.Duration = time.Since(start) }()
 
-	tests := slices.Clone(pr.reach[m.ID])
-	slices.SortStableFunc(tests, func(a, b string) int {
-		return int(pr.duration[a] - pr.duration[b])
-	})
-	stages := [][]string{tests}
-	if len(tests) > stageOneSize {
-		stages = [][]string{tests[:stageOneSize], tests[stageOneSize:]}
+	tests := e.order(pr, pr.reach[m.ID])
+	var stages [][]string
+	rest := tests
+	for _, size := range stageSizes {
+		if len(rest) <= size {
+			break
+		}
+		stages = append(stages, rest[:size])
+		rest = rest[size:]
 	}
+	stages = append(stages, rest)
 	m.TestsRun = nil
 	for i, stage := range stages {
 		m.TestsRun = append(m.TestsRun, stage...)
@@ -164,6 +173,9 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, m
 		case stageKilled:
 			m.Status = mutation.Killed
 			m.KilledBy = out.killedBy
+			pr.mu.Lock()
+			pr.kills[out.killedBy]++
+			pr.mu.Unlock()
 			return true
 		case stageTimedOut:
 			m.Status = mutation.TimedOut
@@ -185,11 +197,37 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, m
 	return true
 }
 
+// order sorts the tests to try: cheapest per kill first. A test's cost is
+// its traced duration divided by one plus the mutants it has killed so
+// far, so a slow test that keeps killing moves ahead of fast ones that
+// never do.
+func (e *engine) order(pr *pkgRun, reach []string) []string {
+	tests := slices.Clone(reach)
+	pr.mu.Lock()
+	score := make(map[string]float64, len(tests))
+	for _, t := range tests {
+		score[t] = float64(pr.duration[t]) / float64(1+pr.kills[t])
+	}
+	pr.mu.Unlock()
+	slices.SortStableFunc(tests, func(a, b string) int {
+		switch {
+		case score[a] < score[b]:
+			return -1
+		case score[a] > score[b]:
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	return tests
+}
+
 type stageRun struct {
 	res     gotest.Result
 	reached bool
 }
 
+// budget is how long a run of the tests may take: a multiple of their
+// traced durations added up.
 func (e *engine) budget(pr *pkgRun, tests []string, multiplier float64) time.Duration {
 	var sum time.Duration
 	for _, t := range tests {
@@ -204,7 +242,7 @@ func (e *engine) runStage(ctx context.Context, pr *pkgRun, id int, tests []strin
 	timeout := e.budget(pr, tests, multiplier)
 	reachedFile := filepath.Join(e.tmp, "reached-"+strconv.FormatInt(runCounter.Add(1), 10))
 	defer os.Remove(reachedFile)
-	env := []string{schemata.EnvReached + "=" + reachedFile}
+	env := append([]string{schemata.EnvReached + "=" + reachedFile}, e.procEnv...)
 	if id != 0 {
 		env = append(env, schemata.EnvMutant+"="+strconv.Itoa(id))
 	}
@@ -222,6 +260,15 @@ func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []str
 	first := e.runStage(ctx, pr, id, tests, multiplier)
 	if out, done := e.settled(first, multiplier); done {
 		return out
+	}
+	// The cheap confirmation: the first failing test, run alone with the
+	// mutant on, fails again and reaches it. The trace already saw it pass
+	// alone with no mutant on, so the mutant is what fails it.
+	if killer := first.res.FirstFail; killer != "" && slices.Contains(tests, killer) {
+		alone := e.runStage(ctx, pr, id, []string{killer}, multiplier)
+		if !alone.res.Passed && !alone.res.TimedOut && alone.res.Err == nil && alone.reached {
+			return stageOutcome{kind: stageKilled, killedBy: killer}
+		}
 	}
 	second := e.runStage(ctx, pr, id, tests, multiplier)
 	if out, done := e.settled(second, multiplier); done {

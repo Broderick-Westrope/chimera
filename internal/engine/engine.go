@@ -112,6 +112,9 @@ type pkgRun struct {
 	// traced is the set of tests whose reach is known.
 	traced map[string]bool
 	failed []string
+	// kills counts how many mutants each test has killed so far, so later
+	// mutants try proven killers first.
+	kills map[string]int
 
 	mu          sync.Mutex
 	baselineOff map[string]gotest.Result
@@ -126,6 +129,8 @@ type engine struct {
 	maxID  int
 	log    io.Writer
 	cache  *lastRun
+	// procEnv is added to every test process's environment.
+	procEnv []string
 
 	statsMu sync.Mutex
 }
@@ -147,6 +152,13 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	start := time.Now()
 	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}}}
+	if os.Getenv("GOMAXPROCS") == "" {
+		// Every worker runs a test process, and each would otherwise
+		// start a thread per CPU; past about twice the CPUs in total the
+		// machine spends its time switching between them.
+		procs := max(2, (2*runtime.NumCPU()+cfg.Workers-1)/cfg.Workers)
+		e.procEnv = []string{fmt.Sprintf("GOMAXPROCS=%d", procs)}
+	}
 
 	tmp, err := os.MkdirTemp("", "chimera-")
 	if err != nil {
@@ -253,7 +265,7 @@ func (e *engine) findSites() error {
 		}
 		pr := byPkg[s.File.Pkg]
 		if pr == nil {
-			pr = &pkgRun{pkg: s.File.Pkg, fallback: map[*mutation.Site]string{}, baselineOff: map[string]gotest.Result{}}
+			pr = &pkgRun{pkg: s.File.Pkg, fallback: map[*mutation.Site]string{}, baselineOff: map[string]gotest.Result{}, kills: map[string]int{}}
 			byPkg[s.File.Pkg] = pr
 			e.runs = append(e.runs, pr)
 		}

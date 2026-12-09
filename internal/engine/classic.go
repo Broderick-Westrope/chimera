@@ -90,7 +90,7 @@ func (e *engine) classicJudge(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 	}
 	args = append(args, ".")
 	run := func() gotest.Result {
-		return gotest.Exec(ctx, pr.pkg.Dir, budget, nil, "go", args...)
+		return gotest.Exec(ctx, pr.pkg.Dir, budget, e.procEnv, "go", args...)
 	}
 	res := run()
 	switch {

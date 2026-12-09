@@ -95,7 +95,8 @@ func (e *engine) recordTrace(pr *pkgRun, test string, tr traceResult) {
 func (e *engine) traceTest(ctx context.Context, pr *pkgRun, test string, n int) traceResult {
 	file := filepath.Join(e.tmp, fmt.Sprintf("trace-%d-%d", n, time.Now().UnixNano()))
 	defer os.Remove(file)
-	res := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, []string{schemata.EnvTrace + "=" + file},
+	env := append([]string{schemata.EnvTrace + "=" + file}, e.procEnv...)
+	res := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, env,
 		pr.bin, "-test.run", gotest.RunPattern([]string{test}), "-test.count=1", "-test.paniconexit0",
 		"-test.timeout="+(traceTimeout+time.Minute).String())
 	if res.NoTests {
