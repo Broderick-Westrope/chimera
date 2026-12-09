@@ -333,6 +333,17 @@ func TestGoWorkOutsideTheRepoIsRefused(t *testing.T) {
 	}
 }
 
+// TestGoWorkOutsideTheRepoIsFineWithoutTestChanges checks a workspace the
+// copy couldn't take along doesn't matter to a branch that runs no copy.
+func TestGoWorkOutsideTheRepoIsFineWithoutTestChanges(t *testing.T) {
+	repo := newRepo(t)
+	write(t, filepath.Dir(repo), "go.work", "go 1.27.4\n\nuse ./repo\n")
+	replace(t, repo, "add/add.go", "return a + b", "return b + a")
+	if _, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestIgnoredGoWorkIsCopied checks a workspace file git ignores still
 // reaches the copy, so its go commands resolve modules as the working
 // tree's do.

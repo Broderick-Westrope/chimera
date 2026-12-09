@@ -248,9 +248,6 @@ func newPlan(cfg engine.Config) (*plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := p.checkWorkspace(cfg.Dir); err != nil {
-		return nil, err
-	}
 	listed := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		fields := strings.Split(line, "\t")
@@ -309,6 +306,9 @@ func newPlan(cfg engine.Config) (*plan, error) {
 		}
 	}
 	if len(p.pkgs) > 0 {
+		if err := p.checkWorkspace(cfg.Dir); err != nil {
+			return nil, err
+		}
 		if err := p.checkReplaces(); err != nil {
 			return nil, err
 		}
