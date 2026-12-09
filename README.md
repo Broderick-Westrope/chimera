@@ -51,6 +51,10 @@ An equivalent mutant can land in either gap, which is why every hint ends by all
 5. **Judge.** A mutant tries its 3 cheapest reaching tests, then the next 12, then the rest, where cheap means fast and good at killing so far. A failure only counts once the failing test fails again alone with the mutant on; tests that only fail together are split up, and a timeout is told apart by its CPU time: a mutant that spun on the CPU times out at once, and one that barely ran (a deadlock, or a process the busy machine never scheduled) or ran slowly is judged once more after the rest, with the same budget or twice it.
 6. **Check itself.** `--verify N` re-judges a stratified sample by rebuilding the package with each mutant applied plainly, the way gremlins does, and fails the run on any disagreement.
 
+## Your build cache
+
+Every rebuild per mutant (the classic engine and `--verify`) compiles the package again, and the go command keeps each result. A `--verify 200` run on Anvil's `internal/agent` used to add about 12 GB to `~/Library/Caches/go-build`. Chimera now runs every go command it starts with itself as the `GOCACHEPROG`: builds read your cache, so dependencies still hit, but what they add goes to the run's scratch directory and is deleted with it. `--shared-build-cache` turns this off, and it's off anyway when you set `GOCACHEPROG` yourself or `GOCACHE=off`.
+
 ## Assumptions
 
 - Tests that start child processes pass their environment on; a child given a fresh `cmd.Env` runs unmutated code.

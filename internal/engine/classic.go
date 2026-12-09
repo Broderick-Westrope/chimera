@@ -229,7 +229,7 @@ func (e *engine) measureOverhead(ctx context.Context) {
 			continue
 		}
 		orig := filepath.Join(e.tmp, fmt.Sprintf("orig%d.test", i))
-		if ok, err := gotest.BuildTest(ctx, pr.pkg.Dir, "", orig, e.cfg.Tags); err != nil || !ok {
+		if ok, err := gotest.BuildTest(ctx, pr.pkg.Dir, "", orig, e.cfg.Tags, e.goEnv); err != nil || !ok {
 			e.warn("could not build %s without the rewrite to measure overhead: %v", pr.pkg.Path, err)
 			continue
 		}

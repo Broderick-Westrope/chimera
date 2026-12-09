@@ -8,14 +8,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Broderick-Westrope/chimera/internal/diff"
+	"github.com/Broderick-Westrope/chimera/internal/gocache"
 	"github.com/Broderick-Westrope/chimera/internal/gotest"
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
 	"github.com/Broderick-Westrope/chimera/internal/schemata"
@@ -42,7 +45,11 @@ type Config struct {
 	Overhead bool
 	// NoCache skips reading and writing the last-run cache.
 	NoCache bool
-	Log     io.Writer
+	// CacheProg, when set, is a GOCACHEPROG command (chimera cacheprog)
+	// every go command the run starts uses, so its builds read the user's
+	// build cache but keep what they add in the run's scratch directory.
+	CacheProg string
+	Log       io.Writer
 }
 
 // Phase is how long one part of the run took.
@@ -146,6 +153,8 @@ type engine struct {
 	cache  *lastRun
 	// procEnv is added to every test process's environment.
 	procEnv []string
+	// goEnv is added to every go command's environment.
+	goEnv []string
 
 	statsMu sync.Mutex
 }
@@ -181,6 +190,14 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	defer os.RemoveAll(tmp)
 	e.tmp = tmp
+	if cfg.CacheProg != "" {
+		if env, err := cacheEnv(cfg.CacheProg, tmp); err != nil {
+			e.warn("builds will add to your Go build cache: %v", err)
+		} else {
+			e.goEnv = env
+			e.procEnv = append(e.procEnv, env...)
+		}
+	}
 
 	phase := e.phase("load")
 	prog, err := mutation.Load(mutation.LoadConfig{Dir: cfg.Dir, Patterns: cfg.Patterns, Tags: cfg.Tags})
@@ -224,6 +241,24 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		}
 	}
 	return e.report, nil
+}
+
+// cacheEnv is the environment that points the go command at the cache
+// program, reading the user's GOCACHE and writing under tmp.
+func cacheEnv(prog, tmp string) ([]string, error) {
+	out, err := exec.Command("go", "env", "GOCACHE").Output()
+	if err != nil {
+		return nil, fmt.Errorf("go env GOCACHE: %w", err)
+	}
+	base := strings.TrimSpace(string(out))
+	if base == "" || base == "off" {
+		return nil, fmt.Errorf("GOCACHE is %q", base)
+	}
+	return []string{
+		"GOCACHEPROG=" + prog,
+		gocache.EnvRead + "=" + base,
+		gocache.EnvDir + "=" + filepath.Join(tmp, "gocache"),
+	}, nil
 }
 
 func (e *engine) phase(name string) func() {
@@ -447,7 +482,7 @@ func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Si
 			}
 		}
 		_ = os.Remove(bin)
-		return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags)
+		return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags, e.goEnv)
 	}
 	var traceOK bool
 	var traceErr error

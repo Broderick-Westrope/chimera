@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
+	"github.com/Broderick-Westrope/chimera/internal/gocache"
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
 	"github.com/Broderick-Westrope/chimera/internal/report"
 )
@@ -31,6 +33,13 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) > 0 && args[0] == gocache.Command {
+		if err := gocache.Serve(os.Stdin, os.Stdout, os.Getenv(gocache.EnvRead), os.Getenv(gocache.EnvDir)); err != nil {
+			fmt.Fprintf(os.Stderr, "chimera %s: %v\n", gocache.Command, err)
+			return 1
+		}
+		return 0
+	}
 	if len(args) == 0 || args[0] != "run" {
 		fmt.Fprint(os.Stderr, usage)
 		newFlags(&options{}).PrintDefaults()
@@ -96,6 +105,7 @@ type options struct {
 	noCache     bool
 	quiet       bool
 	dir         string
+	sharedCache bool
 }
 
 func newFlags(o *options) *flag.FlagSet {
@@ -116,6 +126,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.BoolVar(&o.noCache, "no-cache", false, "don't read or write the last-run cache --mutant uses")
 	fs.BoolVar(&o.quiet, "quiet", false, "don't print progress")
 	fs.StringVar(&o.dir, "C", "", "run as if started in `dir`")
+	fs.BoolVar(&o.sharedCache, "shared-build-cache", false, "let builds add to your Go build cache (by default they read it but keep what they build in a scratch directory deleted after the run)")
 	return fs
 }
 
@@ -137,6 +148,9 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 	}
 	if o.quiet {
 		cfg.Log = nil
+	}
+	if !o.sharedCache {
+		cfg.CacheProg = cacheProg()
 	}
 	if o.operators != "" || o.disable != "" {
 		enabled := map[mutation.Operator]bool{}
@@ -162,6 +176,19 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 		cfg.Operators = enabled
 	}
 	return cfg, nil
+}
+
+// cacheProg is the GOCACHEPROG command that runs this binary as the cache
+// program, or "" when the user already has one or turned the cache off.
+func cacheProg() string {
+	if os.Getenv("GOCACHEPROG") != "" || os.Getenv("GOCACHE") == "off" {
+		return ""
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return strconv.Quote(exe) + " " + gocache.Command
 }
 
 func splitList(s string) []string {

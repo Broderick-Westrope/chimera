@@ -55,7 +55,7 @@ func (e *BuildError) Error() string {
 
 // BuildTest compiles the test binary of the package in pkgDir to out, with
 // an optional overlay. It returns false when the package has no tests.
-func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string) (bool, error) {
+func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string, env []string) (bool, error) {
 	args := []string{"test", "-c", "-vet=off", "-o", out}
 	if overlay != "" {
 		args = append(args, "-overlay", overlay)
@@ -66,7 +66,7 @@ func BuildTest(ctx context.Context, pkgDir, overlay, out, tags string) (bool, er
 	args = append(args, ".")
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = pkgDir
-	cmd.Env = cleanEnv(pkgDir, nil)
+	cmd.Env = cleanEnv(pkgDir, env)
 	inGroup(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
