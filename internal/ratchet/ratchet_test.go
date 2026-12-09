@@ -481,6 +481,30 @@ func (s *syncBuilder) String() string {
 	return s.b.String()
 }
 
+// TestBaseClassicKillsAreNotCompared kills a constant's mutant on the base,
+// which only the classic engine can judge, and checks it stays out of the
+// comparison with a warning rather than costing the branch run a rebuild.
+func TestBaseClassicKillsAreNotCompared(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	repo := newRepo(t)
+	write(t, repo, "konst/konst.go", "package konst\n\n// N is five.\nconst N = 2 + 3\n")
+	write(t, repo, "konst/konst_test.go", "package konst\n\nimport \"testing\"\n\nfunc TestN(t *testing.T) {\n\tif N != 5 {\n\t\tt.Fatal(N)\n\t}\n}\n")
+	commit(t, repo)
+	git(t, repo, "branch", "-f", "main")
+	replace(t, repo, "konst/konst_test.go", "N != 5", "N > 100")
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	const id = "konst/konst.go:N:ARITHMETIC_BASE#1"
+	for _, m := range rep.Mutants {
+		if m.StableID == id {
+			t.Errorf("%s is reported %s, want it left out", id, m.Status)
+		}
+	}
+	wantWarning(t, rep, "ratchet: 1 mutant the base judged with the classic engine, so whether the branch still kills it wasn't compared: "+id)
+}
+
 // TestSurvivalIsConfirmedAlone makes the base's killing test pass only
 // when another test runs before it, so the branch's staged run lets the
 // mutant live, and checks the killing test is run alone before the

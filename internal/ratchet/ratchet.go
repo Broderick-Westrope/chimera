@@ -179,35 +179,49 @@ func (p *plan) compareBase(ctx context.Context, cfg engine.Config, cacheDir stri
 		}
 	}
 	var timedOut []string
+	var classic []string
 	for _, m := range base.Mutants {
-		// A timeout on a loaded machine is too weak a signal to accuse
-		// the branch of losing a kill.
-		switch m.Status {
-		case mutation.Killed:
-			killed[m.StableID] = m
-		case mutation.TimedOut:
+		switch {
+		case m.Status == mutation.TimedOut:
+			// A timeout on a loaded machine is too weak a signal to
+			// accuse the branch of losing a kill.
 			timedOut = append(timedOut, m.StableID)
+		case m.Status == mutation.Killed && m.Engine == mutation.EngineClassic:
+			// Judging it again on the branch would rebuild the package and
+			// run the whole suite for one mutant.
+			classic = append(classic, m.StableID)
+		case m.Status == mutation.Killed:
+			killed[m.StableID] = m
 		}
 	}
 	if len(timedOut) > 0 {
-		slices.Sort(timedOut)
-		noun := "mutants"
-		pronoun := "them"
-		if len(timedOut) == 1 {
-			noun = "mutant"
-			pronoun = "it"
-		}
-		listed := strings.Join(timedOut[:min(len(timedOut), maxListed)], ", ")
-		if len(timedOut) > maxListed {
-			listed += fmt.Sprintf(" and %d more", len(timedOut)-maxListed)
-		}
-		p.warnings = append(p.warnings, fmt.Sprintf("ratchet: %d %s timed out on the base, so whether the branch still kills %s wasn't compared: %s", len(timedOut), noun, pronoun, listed))
+		p.warnings = append(p.warnings, notCompared(timedOut, "timed out on the base"))
+	}
+	if len(classic) > 0 {
+		p.warnings = append(p.warnings, notCompared(classic, "the base judged with the classic engine"))
 	}
 	return summary, killed, nil
 }
 
 // maxListed caps the stable IDs a warning names.
 const maxListed = 10
+
+// notCompared is the warning for base mutants left out of the comparison:
+// how many, why, and the first few of their stable IDs.
+func notCompared(ids []string, why string) string {
+	slices.Sort(ids)
+	noun := "mutants"
+	pronoun := "them"
+	if len(ids) == 1 {
+		noun = "mutant"
+		pronoun = "it"
+	}
+	listed := strings.Join(ids[:min(len(ids), maxListed)], ", ")
+	if len(ids) > maxListed {
+		listed += fmt.Sprintf(" and %d more", len(ids)-maxListed)
+	}
+	return fmt.Sprintf("ratchet: %d %s %s, so whether the branch still kills %s wasn't compared: %s", len(ids), noun, why, pronoun, listed)
+}
 
 // plan is what the ratchet compares.
 type plan struct {
