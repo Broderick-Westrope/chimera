@@ -312,16 +312,40 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 	if err != nil {
 		return err
 	}
-	if err := fp.restoreBase(root); err != nil {
-		return err
-	}
-	fmt.Fprintf(log, "chimera: fail-to-pass: running the branch's tests of %d packages on the old code in %s\n", len(fp.pkgs), root)
+	suiteTime := maps.Clone(rep.SuiteTime)
 	for i, pk := range fp.pkgs {
 		if !pk.hasTests {
 			pk.result.NoTests = true
 			continue
 		}
 		pk.bin = filepath.Join(tmp, fmt.Sprintf("pkg%d.test", i))
+		if _, ok := suiteTime[pk.importPath]; ok {
+			continue
+		}
+		// The engine traces only packages with mutants, so the rest are
+		// timed on the branch's code here instead.
+		fmt.Fprintf(log, "chimera: fail-to-pass: timing the branch's tests of %s\n", pk.importPath)
+		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
+		if out, err := fp.buildTests(ctx, dir, pk.bin, cfg.Tags); err != nil {
+			return fmt.Errorf("fail-to-pass: the branch's tests of %s don't build in the copy, so the copy is broken:\n%s", pk.importPath, out)
+		}
+		if _, err := os.Stat(pk.bin); err != nil {
+			continue
+		}
+		res := gotest.Exec(ctx, dir, maxTiming, fp.goEnv, pk.bin, "-test.count=1", "-test.timeout="+maxTiming.String())
+		if res.Err != nil {
+			return fmt.Errorf("fail-to-pass: time the tests of %s: %w", pk.importPath, res.Err)
+		}
+		suiteTime[pk.importPath] = res.Wall
+	}
+	if err := fp.restoreBase(root); err != nil {
+		return err
+	}
+	fmt.Fprintf(log, "chimera: fail-to-pass: running the branch's tests of %d packages on the old code in %s\n", len(fp.pkgs), root)
+	for _, pk := range fp.pkgs {
+		if pk.bin == "" {
+			continue
+		}
 		if err := fp.buildOld(ctx, root, pk, cfg.Tags); err != nil {
 			return err
 		}
@@ -334,7 +358,7 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 		if coefficient <= 0 {
 			coefficient = 5
 		}
-		return time.Duration(coefficient*float64(rep.SuiteTime[pk.importPath])) + runAllowance
+		return time.Duration(coefficient*float64(suiteTime[pk.importPath])) + runAllowance
 	}
 	for _, pk := range fp.pkgs {
 		if pk.bin == "" {
@@ -378,6 +402,10 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 	}
 	return nil
 }
+
+// maxTiming bounds the run that times a package's tests on the branch's
+// code, as the engine's trace bounds each test.
+const maxTiming = 10 * time.Minute
 
 // runAllowance is added to every run's timeout, so a suite traced at a few
 // milliseconds isn't cut off by a slow start.

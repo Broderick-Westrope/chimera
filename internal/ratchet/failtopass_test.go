@@ -2,6 +2,7 @@ package ratchet_test
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -262,6 +263,34 @@ func TestRefactorFails(t *testing.T) {
 	commit(t, repo)
 	if f := failToPass(t, repo).FailToPass; !f.Untested {
 		t.Errorf("fail-to-pass = %+v, want a refactor reported untested", f)
+	}
+}
+
+// TestSlowSuitesDontTimeOut runs slow tests in a package the engine traced
+// and in one it didn't, which has no mutants, with a budget their traced
+// or timed durations must stretch.
+func TestSlowSuitesDontTimeOut(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs slow tests in a module copy")
+	}
+	defer ratchet.SetRunAllowance(time.Second)()
+	slowTest := "package %s\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlow(t *testing.T) { time.Sleep(1500 * time.Millisecond) }\n"
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest, "clamp/slow_test.go": fmt.Sprintf(slowTest, "clamp")})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return x - x + 10")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	write(t, repo, "slow/slow_test.go", fmt.Sprintf(slowTest, "slow"))
+	commit(t, repo)
+	rep := failToPass(t, repo)
+	if _, ok := rep.SuiteTime["example.com/f2p/clamp"]; !ok {
+		t.Fatalf("the engine didn't trace clamp: %v", rep.SuiteTime)
+	}
+	for _, importPath := range []string{"example.com/f2p/clamp", "example.com/f2p/slow"} {
+		if p := pkgResult(t, rep.FailToPass, importPath); len(p.TimedOut) > 0 || len(p.FailingForOtherReasons) > 0 {
+			t.Errorf("%s = %+v, want TestSlow given time to pass", importPath, p)
+		}
+	}
+	if got := regressionTests(rep.FailToPass, "example.com/f2p/clamp"); !slices.Equal(got, []string{"TestLarge"}) {
+		t.Errorf("regression tests = %v, want [TestLarge]", got)
 	}
 }
 
