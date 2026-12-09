@@ -145,8 +145,11 @@ func Text(w io.Writer, r *engine.Report) {
 					fmt.Fprintf(w, "    %s\n", line)
 				}
 			}
-			if p.NoTests {
+			switch {
+			case p.NoTests:
 				fmt.Fprintln(w, "  no tests")
+			case len(p.RegressionTests) == 0 && !p.TestedByCompilation:
+				fmt.Fprintln(w, "  no test fails on the old code and passes on the branch's")
 			}
 		}
 		if len(f.NotChecked) > 0 {

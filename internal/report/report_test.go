@@ -205,8 +205,13 @@ func TestTextUntestedChange(t *testing.T) {
 	}}
 	var b strings.Builder
 	report.Text(&b, rep)
-	if want := "UNTESTED    no test fails when this change is undone\n            changed: clamp/clamp.go\n"; !strings.Contains(b.String(), want) {
-		t.Errorf("missing:\n%s\nin:\n%s", want, b.String())
+	for _, want := range []string{
+		"UNTESTED    no test fails when this change is undone\n            changed: clamp/clamp.go\n",
+		"Fail-to-pass example.com/m/clamp:\n  no test fails on the old code and passes on the branch's\n",
+	} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("missing:\n%s\nin:\n%s", want, b.String())
+		}
 	}
 }
 
