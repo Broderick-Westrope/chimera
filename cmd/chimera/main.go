@@ -195,7 +195,7 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 	if o.operators != "" || o.disable != "" {
 		enabled := map[mutation.Operator]bool{}
 		if o.operators == "" {
-			for _, op := range mutation.AllOperators() {
+			for _, op := range mutation.DefaultOperators() {
 				enabled[op] = true
 			}
 		}

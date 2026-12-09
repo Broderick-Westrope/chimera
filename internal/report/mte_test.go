@@ -142,7 +142,7 @@ func TestMTEColumnsAreUTF16(t *testing.T) {
 	plus := strings.Index(src, "+ b")
 	site := &mutation.Site{File: file, Tok: token.ADD, OpPos: tf.Pos(plus), Func: "Add"}
 	rep := &engine.Report{Reached: map[string][]string{}, Mutants: []*mutation.Mutant{
-		{StableID: "p/p.go:Add:ARITHMETIC_BASE#1", Site: site, Operator: mutation.ArithmeticBase, To: token.SUB, Status: mutation.Lived, Engine: mutation.EngineSchemata},
+		{StableID: "p/p.go:Add:ARITHMETIC_BASE#1", Site: site, Operator: mutation.ArithmeticBase, Edits: []mutation.Edit{{Start: plus, End: plus + 1, Text: "-"}}, Status: mutation.Lived, Engine: mutation.EngineSchemata},
 	}}
 	lineStart := strings.LastIndexByte(src[:plus], '\n') + 1
 	// é is one code unit and 😀 two, where they're two and four bytes.

@@ -46,8 +46,9 @@ func (o Operator) String() string {
 	return fmt.Sprintf("Operator(%d)", int(o))
 }
 
-// AllOperators lists every operator in a fixed order.
-func AllOperators() []Operator {
+// DefaultOperators are the operators a run uses unless told otherwise:
+// gremlins' eleven, so verdicts compare one to one with it.
+func DefaultOperators() []Operator {
 	return []Operator{
 		ArithmeticBase, ConditionalsBoundary, ConditionalsNegation,
 		IncrementDecrement, InvertAssignments, InvertBitwise,

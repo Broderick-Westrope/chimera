@@ -6,11 +6,12 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 )
 
 // FindConfig narrows which mutants Find makes.
 type FindConfig struct {
-	// Operators enabled; nil means all.
+	// Operators enabled; nil means DefaultOperators.
 	Operators map[Operator]bool
 	// Lines reports whether a line of a file (by absolute path) is in
 	// scope; nil means every line.
@@ -183,7 +184,9 @@ func (f *finder) visit(n ast.Node) {
 		if !f.enabled(r.op) || (!inLines && !included) {
 			continue
 		}
-		m := &Mutant{StableID: stableIDs[i], Site: site, Operator: r.op, To: r.to, IncludedOnly: !inLines}
+		start := f.file.Pkg.Fset.Position(site.OpPos).Offset
+		edit := Edit{Start: start, End: start + len(tok.String()), Text: r.to.String()}
+		m := &Mutant{StableID: stableIDs[i], Site: site, Operator: r.op, Edits: []Edit{edit}, IncludedOnly: !inLines}
 		if reason := f.unviable(n, r); reason != "" {
 			m.Status = NotViable
 			m.Reason = reason
@@ -341,7 +344,10 @@ func (f *finder) classicOnly(n ast.Node) string {
 }
 
 func (f *finder) enabled(op Operator) bool {
-	return f.cfg.Operators == nil || f.cfg.Operators[op]
+	if f.cfg.Operators == nil {
+		return slices.Contains(DefaultOperators(), op)
+	}
+	return f.cfg.Operators[op]
 }
 
 func (f *finder) isConstant(n ast.Node) bool {

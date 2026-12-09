@@ -265,3 +265,38 @@ func TestIncludeAdmitsMutantsOutsideTheLines(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenSwapIsOneEdit(t *testing.T) {
+	src := "package p\n\nfunc Inc(x int) int {\n\treturn x+1\n}\n"
+	m := findAll(t, src)["p/p.go:Inc:ARITHMETIC_BASE#1"]
+	if m == nil {
+		t.Fatal("no mutant")
+	}
+	plus := strings.Index(src, "+")
+	want := []mutation.Edit{{Start: plus, End: plus + 1, Text: "-"}}
+	if !slices.Equal(m.Edits, want) {
+		t.Errorf("edits: got %v, want %v", m.Edits, want)
+	}
+	if got := m.Mutated(); got != "\treturn x-1" {
+		t.Errorf("mutated line: got %q", got)
+	}
+	if got := string(m.MutatedSource()); got != strings.Replace(src, "x+1", "x - 1", 1) {
+		t.Errorf("mutated source: got %q", got)
+	}
+}
+
+func TestDefaultOperatorsAreGremlins(t *testing.T) {
+	want := []string{
+		"ARITHMETIC_BASE", "CONDITIONALS_BOUNDARY", "CONDITIONALS_NEGATION",
+		"INCREMENT_DECREMENT", "INVERT_ASSIGNMENTS", "INVERT_BITWISE",
+		"INVERT_BWASSIGN", "INVERT_LOGICAL", "INVERT_LOOPCTRL",
+		"INVERT_NEGATIVES", "REMOVE_SELF_ASSIGNMENTS",
+	}
+	var got []string
+	for _, op := range mutation.DefaultOperators() {
+		got = append(got, op.String())
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}

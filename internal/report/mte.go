@@ -111,15 +111,12 @@ func buildMTE(r *engine.Report) mteReport {
 		if !ok {
 			file = mteFile{Language: "go", Source: string(f.Src)}
 		}
-		start := f.Pkg.Fset.Position(m.Site.OpPos).Offset
+		replacement, location := mteEdit(m)
 		mm := mteMutant{
-			ID:          m.StableID,
-			MutatorName: m.Operator.String(),
-			Replacement: m.To.String(),
-			Location: mteLocation{
-				Start: mteAt(f.Src, start),
-				End:   mteAt(f.Src, start+len(m.Site.Tok.String())),
-			},
+			ID:             m.StableID,
+			MutatorName:    m.Operator.String(),
+			Replacement:    replacement,
+			Location:       location,
 			Status:         mteStatus[m.Status],
 			TestsCompleted: len(m.TestsRun),
 			Duration:       float64(m.Duration.Milliseconds()),
@@ -166,6 +163,20 @@ func mteAt(src []byte, offset int) mtePosition {
 	lineStart := bytes.LastIndexByte(before, '\n') + 1
 	units := len(utf16.Encode([]rune(string(before[lineStart:]))))
 	return mtePosition{Line: bytes.Count(before, []byte{'\n'}) + 1, Column: units + 1}
+}
+
+// mteEdit is the source a mutant replaces, from its first edit's start to
+// its last one's end, and that range's text with the edits made.
+func mteEdit(m *mutation.Mutant) (string, mteLocation) {
+	src := m.Site.File.Src
+	if len(m.Edits) == 0 {
+		at := mteAt(src, m.Site.File.Pkg.Fset.Position(m.Site.OpPos).Offset)
+		return "", mteLocation{Start: at, End: at}
+	}
+	lo := m.Edits[0].Start
+	hi := m.Edits[len(m.Edits)-1].End
+	text, _ := m.MutatedRange(lo, hi)
+	return text, mteLocation{Start: mteAt(src, lo), End: mteAt(src, hi)}
 }
 
 // MTE writes the run in the mutation-testing-elements schema, which the

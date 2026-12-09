@@ -182,7 +182,7 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 	case alwaysInfects(m):
 		m.Gap = mutation.GapPropagation
 		m.InfectedBy = slices.Sorted(slices.Values(reached))
-		m.Hint = fmt.Sprintf("%s ran this with `%s` in effect", names(m.InfectedBy), m.To) + unseen(len(m.InfectedBy))
+		m.Hint = fmt.Sprintf("%s ran this with `%s` in effect", names(m.InfectedBy), m.Edits[0].Text) + unseen(len(m.InfectedBy))
 		return
 
 	case m.Form == "stmt-if":
@@ -370,11 +370,10 @@ func inputCondition(m *mutation.Mutant) string {
 	fset := f.Pkg.Fset
 	start := fset.Position(m.Site.Node.Pos()).Offset
 	end := fset.Position(m.Site.Node.End()).Offset
-	op := fset.Position(m.Site.OpPos).Offset
-	from := m.Site.Tok.String()
-	if start >= 0 && end <= len(f.Src) && op >= start && op+len(from) <= end {
-		text := string(f.Src[start:op]) + m.To.String() + string(f.Src[op+len(from):end])
-		mutated = strings.Join(strings.Fields(text), " ")
+	if start >= 0 && end <= len(f.Src) {
+		if text, ok := m.MutatedRange(start, end); ok {
+			mutated = strings.Join(strings.Fields(text), " ")
+		}
 	}
 	differ := fmt.Sprintf("where `%s` and `%s` give different values", orig, mutated)
 	if nonzero != nil {

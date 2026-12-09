@@ -263,12 +263,17 @@ func ids(s *mutation.Site, tos ...token.Token) []int {
 	out := make([]int, len(tos))
 	for i, to := range tos {
 		for _, m := range s.Mutants {
-			if m.To == to && m.Status != mutation.NotViable {
+			if replaces(m, to) && m.Status != mutation.NotViable {
 				out[i] = m.ID
 			}
 		}
 	}
 	return out
+}
+
+// replaces reports whether the mutant swaps its site's token for to.
+func replaces(m *mutation.Mutant, to token.Token) bool {
+	return len(m.Edits) == 1 && m.Edits[0].Text == to.String()
 }
 
 var binaryHelpers = map[token.Token]string{
@@ -451,11 +456,11 @@ func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span
 	if !ok {
 		return "the operands' type can't be named in this file", false
 	}
-	var to token.Token
-	for _, m := range site.Mutants {
-		to = m.To
+	id := 0
+	if m := site.Mutants[len(site.Mutants)-1]; m.Status != mutation.NotViable {
+		id = m.ID
 	}
-	fmt.Fprintf(&e.out, "%s%s%s(%d, ", Prefix, name, targ, ids(site, to)[0])
+	fmt.Fprintf(&e.out, "%s%s%s(%d, ", Prefix, name, targ, id)
 	e.node(n.X, children)
 	e.out.WriteString(", ")
 	e.node(n.Y, children)
