@@ -179,15 +179,29 @@ func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Sit
 		spans = append(spans, span{site: s, start: tf.Offset(s.Node.Pos()), end: tf.Offset(s.Node.End())})
 	}
 	// An insertion comes before a node that starts where it does, so it
-	// isn't taken for one of the node's children.
+	// isn't taken for one of the node's children, and of two sites on the
+	// same node the one that wraps the node's value comes first, so the
+	// other nests inside it.
 	sort.Slice(spans, func(i, j int) bool {
-		if spans[i].start != spans[j].start {
-			return spans[i].start < spans[j].start
+		a := spans[i]
+		b := spans[j]
+		if a.start != b.start {
+			return a.start < b.start
 		}
-		if zi, zj := spans[i].start == spans[i].end, spans[j].start == spans[j].end; zi != zj {
-			return zi
+		aInserts := a.start == a.end
+		bInserts := b.start == b.end
+		if aInserts != bInserts {
+			return aInserts
 		}
-		return spans[i].end > spans[j].end
+		if a.end != b.end {
+			return a.end > b.end
+		}
+		aWraps := a.site.Kind == mutation.KindNilError
+		bWraps := b.site.Kind == mutation.KindNilError
+		if aWraps != bWraps {
+			return aWraps
+		}
+		return a.site.OpPos < b.site.OpPos
 	})
 	e := &emitter{f: f, tf: tf, r: r, fallback: fallback}
 	e.emitRange(0, len(f.Src), spans)

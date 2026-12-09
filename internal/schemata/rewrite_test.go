@@ -201,3 +201,45 @@ func TestImpureRightOperand(t *testing.T) {
 		})
 	}
 }
+
+// TestSitesWithTheSameSpanNest returns a sum that is itself an error, so the
+// NIL_ERROR site and the + site cover the same bytes, and checks every
+// rewrite puts the nil-error wrapper outside the operator, whatever order
+// the sites come in.
+func TestSitesWithTheSameSpanNest(t *testing.T) {
+	dir := t.TempDir()
+	src := "package p\n\ntype E int\n\nfunc (e E) Error() string { return \"e\" }\n\nfunc F(a, b E) error { return a + b }\n"
+	files := map[string]string{"go.mod": "module example.com/m\n\ngo 1.27.4\n", "p.go": src}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prog, err := mutation.Load(mutation.LoadConfig{Dir: dir, Patterns: []string{"./..."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites := mutation.Find(prog, mutation.FindConfig{Operators: map[mutation.Operator]bool{mutation.NilError: true, mutation.ArithmeticBase: true}})
+	if len(sites) != 2 {
+		t.Fatalf("got %d sites, want the nil error and the +", len(sites))
+	}
+	ids := map[mutation.Kind]int{}
+	for _, s := range sites {
+		ids[s.Kind] = s.Mutants[0].ID
+	}
+	want := fmt.Sprintf("_chimeraNilErr(%d, _chimeraAdd(%d, a, b))", ids[mutation.KindNilError], ids[mutation.KindBinary])
+	for i := range 20 {
+		order := sites
+		if i%2 == 1 {
+			order = []*mutation.Site{sites[1], sites[0]}
+		}
+		res, err := schemata.Rewrite(prog, prog.Packages[0], order, nil, maxID(sites))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(res.Overlay[filepath.Join(prog.Packages[0].Dir, "p.go")])
+		if !strings.Contains(got, want) || len(res.Fallback) > 0 {
+			t.Fatalf("run %d: want %s, got fallbacks %v and:\n%s", i, want, res.Fallback, got)
+		}
+	}
+}
