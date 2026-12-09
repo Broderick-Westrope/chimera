@@ -1,0 +1,110 @@
+package report_test
+
+import (
+	"encoding/json"
+	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/Broderick-Westrope/chimera/internal/engine"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/report"
+)
+
+const src = "package p\n\nfunc Add(a, b int) int { return a + b }\n\nfunc Less(a, b int) bool { return a < b }\n"
+
+// gapReport has a LIVED mutant of each gap, and one KILLED, in a file p.go
+// holding src.
+func gapReport(t *testing.T) *engine.Report {
+	t.Helper()
+	fset := token.NewFileSet()
+	tf := fset.AddFile("p.go", -1, len(src))
+	tf.SetLinesForContent([]byte(src))
+	file := &mutation.File{Path: "/m/p/p.go", Rel: "p/p.go", Src: []byte(src), Pkg: &mutation.Package{Path: "example.com/m/p", Fset: fset}}
+	site := func(fn string, tok token.Token, op string) *mutation.Site {
+		return &mutation.Site{File: file, Tok: tok, OpPos: tf.Pos(strings.Index(src, op)), Func: fn}
+	}
+	add := site("Add", token.ADD, "+ b")
+	less := site("Less", token.LSS, "< b")
+	mutants := []*mutation.Mutant{
+		{StableID: "p/p.go:Add:ARITHMETIC_BASE#1", Site: add, Operator: mutation.ArithmeticBase, To: token.SUB, Status: mutation.Lived, Engine: mutation.EngineSchemata,
+			TestsRun: []string{"TestAdd"}, Gap: mutation.GapAssertion, Hint: "TestAdd changed this value and passed", InfectedBy: []string{"TestAdd"}},
+		{StableID: "p/p.go:Less:CONDITIONALS_BOUNDARY#1", Site: less, Operator: mutation.ConditionalsBoundary, To: token.LEQ, Status: mutation.Lived, Engine: mutation.EngineSchemata,
+			TestsRun: []string{"TestLess"}, Gap: mutation.GapInput, Hint: "no test runs this with `a` equal to `b`"},
+		{StableID: "p/p.go:Less:CONDITIONALS_NEGATION#1", Site: less, Operator: mutation.ConditionalsNegation, To: token.GEQ, Status: mutation.Lived, Engine: mutation.EngineClassic,
+			TestsRun: []string{"TestLess"}, Gap: mutation.GapUnknown, Hint: "the classic engine judged it"},
+		{StableID: "p/p.go:Add:INVERT_NEGATIVES#1", Site: add, Operator: mutation.InvertNegatives, To: token.ADD, Status: mutation.Killed, Engine: mutation.EngineSchemata, KilledBy: "TestAdd"},
+	}
+	return &engine.Report{Mutants: mutants, Reached: map[string][]string{}}
+}
+
+func TestTextGaps(t *testing.T) {
+	var b strings.Builder
+	report.Text(&b, gapReport(t))
+	got := b.String()
+	for _, want := range []string{
+		"LIVED       p/p.go:3:35 ARITHMETIC_BASE\n            id: p/p.go:Add:ARITHMETIC_BASE#1\n            - func Add(a, b int) int { return a + b }\n            + func Add(a, b int) int { return a - b }\n            reached by TestAdd\n            assertion gap: TestAdd changed this value and passed\n",
+		"            input gap: no test runs this with `a` equal to `b`\n",
+		"            unknown gap: the classic engine judged it\n",
+		"Lived by gap:\n  ARITHMETIC_BASE          assertion 1\n  CONDITIONALS_BOUNDARY    input 1\n  CONDITIONALS_NEGATION    unknown 1\nEngines:",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing:\n%s\nin:\n%s", want, got)
+		}
+	}
+	if strings.Count(got, " gap: ") != 3 {
+		t.Errorf("want a gap line for each LIVED mutant only:\n%s", got)
+	}
+}
+
+func TestJSONGaps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	if err := report.JSON(path, gapReport(t)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Gaps    map[string]map[string]int `json:"gaps"`
+		Mutants []struct {
+			ID         string   `json:"id"`
+			Gap        string   `json:"gap"`
+			Hint       string   `json:"hint"`
+			InfectedBy []string `json:"infected_by"`
+		} `json:"mutants"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	wantGaps := map[string]map[string]int{
+		"ARITHMETIC_BASE":       {"assertion": 1},
+		"CONDITIONALS_BOUNDARY": {"input": 1},
+		"CONDITIONALS_NEGATION": {"unknown": 1},
+	}
+	if !reflect.DeepEqual(got.Gaps, wantGaps) {
+		t.Errorf("gaps: got %v, want %v", got.Gaps, wantGaps)
+	}
+	byID := map[string]int{}
+	for i, m := range got.Mutants {
+		byID[m.ID] = i
+	}
+	add := got.Mutants[byID["p/p.go:Add:ARITHMETIC_BASE#1"]]
+	if add.Gap != "assertion" || add.Hint != "TestAdd changed this value and passed" || !slices.Equal(add.InfectedBy, []string{"TestAdd"}) {
+		t.Errorf("assertion mutant: got %+v", add)
+	}
+	if b := got.Mutants[byID["p/p.go:Less:CONDITIONALS_BOUNDARY#1"]]; b.Gap != "input" || b.InfectedBy != nil {
+		t.Errorf("input mutant: got %+v", b)
+	}
+	if k := got.Mutants[byID["p/p.go:Add:INVERT_NEGATIVES#1"]]; k.Gap != "" || k.Hint != "" {
+		t.Errorf("killed mutant has a gap: %+v", k)
+	}
+	if !strings.Contains(string(data), `"infected_by": [`) {
+		t.Errorf("no infected_by field:\n%s", data)
+	}
+}

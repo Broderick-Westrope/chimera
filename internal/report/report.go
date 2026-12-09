@@ -215,6 +215,12 @@ func JSON(path string, r *engine.Report) error {
 		Gaps:           map[string]map[string]int{},
 		Disagreements:  []string{},
 	}
+	for op, gaps := range gapCounts(r.Mutants) {
+		out.Gaps[op] = map[string]int{}
+		for g, n := range gaps {
+			out.Gaps[op][string(g)] = n
+		}
+	}
 	for _, p := range r.Phases {
 		out.Phases = append(out.Phases, jsonPhase{Name: p.Name, Seconds: p.Duration.Seconds()})
 	}
@@ -224,13 +230,6 @@ func JSON(path string, r *engine.Report) error {
 	for _, m := range sorted(r.Mutants, func(*mutation.Mutant) bool { return true }) {
 		pos := m.Site.Position()
 		out.Counts[m.Status.String()]++
-		if m.Status == mutation.Lived && m.Gap != "" {
-			op := m.Operator.String()
-			if out.Gaps[op] == nil {
-				out.Gaps[op] = map[string]int{}
-			}
-			out.Gaps[op][string(m.Gap)]++
-		}
 		out.Mutants = append(out.Mutants, jsonMutant{
 			ID:              m.StableID,
 			Status:          m.Status.String(),
