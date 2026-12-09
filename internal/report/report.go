@@ -83,7 +83,7 @@ func Text(w io.Writer, r *engine.Report) {
 		sort.Strings(ops)
 		for _, op := range ops {
 			var parts []string
-			for _, g := range []mutation.Gap{mutation.GapInput, mutation.GapAssertion, mutation.GapUnknown} {
+			for _, g := range []mutation.Gap{mutation.GapInput, mutation.GapPropagation, mutation.GapUnknown} {
 				if n := gaps[op][g]; n > 0 {
 					parts = append(parts, fmt.Sprintf("%s %d", g, n))
 				}

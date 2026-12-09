@@ -167,9 +167,9 @@ type Mutant struct {
 type Gap string
 
 const (
-	GapInput     Gap = "input"
-	GapAssertion Gap = "assertion"
-	GapUnknown   Gap = "unknown"
+	GapInput       Gap = "input"
+	GapPropagation Gap = "propagation"
+	GapUnknown     Gap = "unknown"
 )
 
 // Original is the source line holding the mutant's operator.

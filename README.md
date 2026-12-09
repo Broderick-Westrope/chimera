@@ -33,12 +33,12 @@ LIVED       gaps/gaps.go:9:37 ARITHMETIC_BASE
             - func Scale(a, b int) int { return a + b }
             + func Scale(a, b int) int { return a - b }
             reached by TestScale
-            assertion gap: TestScale changed this value and passed: assert on what it affects, or the code is redundant
+            propagation gap: TestScale changed this value, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)
 ```
 
-- **input:** no test feeds the site a value the mutant would change (for a negated condition: the condition only ever went one way). Add a case with the input the hint names.
-- **assertion:** a test did change the value, or ran the condition both ways, and still passed. Check what that value affects in the named tests.
-- **unknown:** the trace couldn't tell, and the hint says why: `&&` short-circuited before the code the mutant would have run, the mutant skips an operand with side effects, the site is a statement whose operands the guard can't see, a float result was a signed zero or NaN, or the classic engine judged it.
+- **input:** no test feeds the site a value the mutant would change (for a negated condition: the condition only ever went one way where it decides the result). Add a case with the input the hint names. Runs where `&&` or `||` short-circuited can't be told apart and are left out, since on Anvil's own survivors the fix was the missing combination every time.
+- **propagation:** a test did change the value, or ran the condition both ways, and nothing it checks noticed. The fix is a case where the change reaches a result the test checks, or an assertion on what it affects. On Anvil's own survivors it was usually the first.
+- **unknown:** the trace couldn't tell, and the hint says why: the mutant skips an operand with side effects, the site is a statement whose operands the guard can't see, a float result was a signed zero or NaN, or the classic engine judged it.
 
 An equivalent mutant can land in either gap, which is why every hint ends by allowing that the code is redundant or behaves the same. The trace learns this for free: each helper already holds its operands, so while tracing it also compares the original and mutated results (the infection step of the reach, infect, propagate, reveal model). The JSON report has `gap`, `hint` and `infected_by` per mutant and gap counts per operator.
 

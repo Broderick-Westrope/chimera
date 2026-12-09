@@ -16,7 +16,6 @@ import (
 // Hints end by allowing that the mutant may be equivalent to the original.
 const (
 	addOne      = ": add one, or the code behaves the same there"
-	assertOnIt  = ": assert on what it affects, or the code is redundant"
 	behavesSame = ", or the code behaves the same there"
 )
 
@@ -36,9 +35,9 @@ func (e *engine) classifyGaps() {
 					continue
 				}
 				classify(m, pr.reach[m.ID], pr.facts[m.ID], logical)
-				if m.Gap == mutation.GapAssertion && fromSetup(m, pr.setupReach[m.ID], pr.setup[m.ID]) {
+				if m.Gap == mutation.GapPropagation && fromSetup(m, pr.setupReach[m.ID], pr.setup[m.ID]) {
 					m.InfectedBy = nil
-					m.Hint = "changed during package setup (init or TestMain), which every test runs; tests may also change it" + assertOnIt
+					m.Hint = "changed during package setup (init or TestMain), which every test runs; tests may also change it" + unseen(2)
 				}
 			}
 		}
@@ -162,7 +161,7 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		}
 		missing := fmt.Sprintf("`%s` %s and `%s` %s", source(site.File, n.X), left, source(site.File, n.Y), right)
 		if infected := with(factInfected); len(infected) > 0 {
-			setAssertion(m, infected, decidingSiblings(site))
+			setPropagation(m, infected, decidingSiblings(site))
 			return
 		}
 		if !seen(factUndecidable) {
@@ -174,13 +173,16 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 			m.Hint = fmt.Sprintf("the mutant skips `%s`, whose side effects the trace can't see: assert on them, or add a case with %s", source(site.File, n.Y), missing)
 			return
 		}
-		m.Hint = fmt.Sprintf("where `%s` short-circuited %s the trace can't tell whether %s differs, and no other run changed the value: add a case with %s", source(site.File, n.X), n.Op, m.To, missing) + behavesSame
+		// Short-circuited runs can't be told apart, but in the replay of
+		// Anvil's survivors the fix was always the missing combination.
+		m.Gap = mutation.GapInput
+		m.Hint = "no test runs this with " + missing + addOne
 		return
 
 	case alwaysInfects(m):
-		m.Gap = mutation.GapAssertion
+		m.Gap = mutation.GapPropagation
 		m.InfectedBy = slices.Sorted(slices.Values(reached))
-		m.Hint = fmt.Sprintf("%s ran this and passed with `%s` in effect", names(m.InfectedBy), m.To) + assertOnIt
+		m.Hint = fmt.Sprintf("%s ran this with `%s` in effect", names(m.InfectedBy), m.To) + unseen(len(m.InfectedBy))
 		return
 
 	case m.Form == "stmt-if":
@@ -193,7 +195,7 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		if m.Operator == mutation.ConditionalsBoundary {
 			siblings = decidingSiblings(site)
 		}
-		setAssertion(m, infected, siblings)
+		setPropagation(m, infected, siblings)
 		return
 	}
 	if seen(factUndecidable) {
@@ -204,17 +206,29 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 	m.Hint = "no test runs this " + inputCondition(m) + addOne
 }
 
-// setAssertion gives m the assertion gap from the tests that changed its
+// unseen ends a propagation hint: the change happened, nothing checked it.
+func unseen(tests int) string {
+	return ", but nothing " + checks(tests) + " saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)"
+}
+
+func checks(tests int) string {
+	if tests == 1 {
+		return "it checks"
+	}
+	return "they check"
+}
+
+// setPropagation gives m the assertion gap from the tests that changed its
 // value. siblings, when set, are the operands of enclosing && and || that
 // must let the change through.
-func setAssertion(m *mutation.Mutant, infected []string, siblings string) {
-	m.Gap = mutation.GapAssertion
+func setPropagation(m *mutation.Mutant, infected []string, siblings string) {
+	m.Gap = mutation.GapPropagation
 	m.InfectedBy = infected
 	if siblings != "" {
-		m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, add a case with %s, or the code is redundant", names(infected), siblings)
+		m.Hint = fmt.Sprintf("%s changed this value, but nothing %s saw the difference: add a case with %s so the change reaches a result, or assert on what it affects (or the code is redundant)", names(infected), checks(len(infected)), siblings)
 		return
 	}
-	m.Hint = names(infected) + " changed this value and passed" + assertOnIt
+	m.Hint = names(infected) + " changed this value" + unseen(len(infected))
 }
 
 // classifyNegation gives a negation mutant its gap from which ways its
@@ -224,12 +238,16 @@ func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts)
 	cond := source(site.File, site.Node)
 	trueFact := factTrue
 	falseFact := factFalse
-	undecidable := false
 	sibling := ""
 	switch site.Logical {
 	case mutation.LogicalNested:
-		m.Hint = "it is nested inside another && or ||, so the trace can't tell when flipping it decides the result"
-		return
+		// Which runs it decided can't be seen, but its raw outcomes and
+		// the siblings that must let it through still name the case.
+		sibling = decidingSiblings(site)
+		if seen(factTrue) && seen(factFalse) {
+			m.Hint = "it is nested inside another && or ||, and went both ways, so the trace can't tell whether any run let a flip decide the result"
+			return
+		}
 	case mutation.LogicalLeft:
 		if _, ok := logical[site.LogicalParent]; !ok {
 			m.Hint = fmt.Sprintf("the %s it is an operand of isn't rewritten, so the trace can't tell when flipping it decides the result", site.LogicalParent.Op)
@@ -240,15 +258,14 @@ func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts)
 		if site.LogicalInverted {
 			trueFact, falseFact = falseFact, trueFact
 		}
-		undecidable = seen(factUndecidable)
 		sibling = decidingSiblings(site)
 	}
 	sawTrue := seen(trueFact)
 	sawFalse := seen(falseFact)
 	if sawTrue && sawFalse {
-		m.Gap = mutation.GapAssertion
+		m.Gap = mutation.GapPropagation
 		m.InfectedBy = slices.Sorted(slices.Values(reached))
-		m.Hint = fmt.Sprintf("%s ran this with `%s` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", names(m.InfectedBy), cond)
+		m.Hint = fmt.Sprintf("%s ran this with `%s` both true and false and passed with it flipped, so nothing they check depends on which way it goes: add a case where it does, or assert on what each way does (or the code is redundant)", names(m.InfectedBy), cond)
 		return
 	}
 	want := sibling
@@ -263,10 +280,8 @@ func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts)
 	if (sawTrue || sawFalse) && sibling != "" {
 		want += " and " + sibling
 	}
-	if undecidable {
-		m.Hint = fmt.Sprintf("where `%s` let %s skip `%s`, or an operand was NaN, the trace can't tell whether flipping it decides the result: add a case with %s", cond, site.LogicalParent.Op, source(site.File, site.LogicalParent.Y), want)
-		return
-	}
+	// Undecidable runs (a short-circuit, or a NaN operand) are left out:
+	// in the replay of Anvil's survivors the fix was the missing case.
 	m.Gap = mutation.GapInput
 	if sawTrue {
 		m.InfectedBy = with(trueFact)

@@ -32,7 +32,7 @@ func gapReport(t *testing.T) *engine.Report {
 	less := site("Less", token.LSS, "< b")
 	mutants := []*mutation.Mutant{
 		{StableID: "p/p.go:Add:ARITHMETIC_BASE#1", Site: add, Operator: mutation.ArithmeticBase, To: token.SUB, Status: mutation.Lived, Engine: mutation.EngineSchemata,
-			TestsRun: []string{"TestAdd"}, Gap: mutation.GapAssertion, Hint: "TestAdd changed this value and passed", InfectedBy: []string{"TestAdd"}},
+			TestsRun: []string{"TestAdd"}, Gap: mutation.GapPropagation, Hint: "TestAdd changed this value and passed", InfectedBy: []string{"TestAdd"}},
 		{StableID: "p/p.go:Less:CONDITIONALS_BOUNDARY#1", Site: less, Operator: mutation.ConditionalsBoundary, To: token.LEQ, Status: mutation.Lived, Engine: mutation.EngineSchemata,
 			TestsRun: []string{"TestLess"}, Gap: mutation.GapInput, Hint: "no test runs this with `a` equal to `b`"},
 		{StableID: "p/p.go:Less:CONDITIONALS_NEGATION#1", Site: less, Operator: mutation.ConditionalsNegation, To: token.GEQ, Status: mutation.Lived, Engine: mutation.EngineClassic,
@@ -47,10 +47,10 @@ func TestTextGaps(t *testing.T) {
 	report.Text(&b, gapReport(t))
 	got := b.String()
 	for _, want := range []string{
-		"LIVED       p/p.go:3:35 ARITHMETIC_BASE\n            id: p/p.go:Add:ARITHMETIC_BASE#1\n            - func Add(a, b int) int { return a + b }\n            + func Add(a, b int) int { return a - b }\n            reached by TestAdd\n            assertion gap: TestAdd changed this value and passed\n",
+		"LIVED       p/p.go:3:35 ARITHMETIC_BASE\n            id: p/p.go:Add:ARITHMETIC_BASE#1\n            - func Add(a, b int) int { return a + b }\n            + func Add(a, b int) int { return a - b }\n            reached by TestAdd\n            propagation gap: TestAdd changed this value and passed\n",
 		"            input gap: no test runs this with `a` equal to `b`\n",
 		"            unknown gap: the classic engine judged it\n",
-		"Lived by gap:\n  ARITHMETIC_BASE          assertion 1\n  CONDITIONALS_BOUNDARY    input 1\n  CONDITIONALS_NEGATION    unknown 1\nEngines:",
+		"Lived by gap:\n  ARITHMETIC_BASE          propagation 1\n  CONDITIONALS_BOUNDARY    input 1\n  CONDITIONALS_NEGATION    unknown 1\nEngines:",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing:\n%s\nin:\n%s", want, got)
@@ -83,7 +83,7 @@ func TestJSONGaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantGaps := map[string]map[string]int{
-		"ARITHMETIC_BASE":       {"assertion": 1},
+		"ARITHMETIC_BASE":       {"propagation": 1},
 		"CONDITIONALS_BOUNDARY": {"input": 1},
 		"CONDITIONALS_NEGATION": {"unknown": 1},
 	}
@@ -95,8 +95,8 @@ func TestJSONGaps(t *testing.T) {
 		byID[m.ID] = i
 	}
 	add := got.Mutants[byID["p/p.go:Add:ARITHMETIC_BASE#1"]]
-	if add.Gap != "assertion" || add.Hint != "TestAdd changed this value and passed" || !slices.Equal(add.InfectedBy, []string{"TestAdd"}) {
-		t.Errorf("assertion mutant: got %+v", add)
+	if add.Gap != "propagation" || add.Hint != "TestAdd changed this value and passed" || !slices.Equal(add.InfectedBy, []string{"TestAdd"}) {
+		t.Errorf("propagation mutant: got %+v", add)
 	}
 	if b := got.Mutants[byID["p/p.go:Less:CONDITIONALS_BOUNDARY#1"]]; b.Gap != "input" || b.InfectedBy != nil {
 		t.Errorf("input mutant: got %+v", b)
