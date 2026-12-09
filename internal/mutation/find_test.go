@@ -271,6 +271,29 @@ func TestIncludeAdmitsMutantsOutsideTheLines(t *testing.T) {
 	}
 }
 
+func TestIncludeAdmitsGoOperatorMutantsOutsideTheLines(t *testing.T) {
+	src := "package p\n\nimport \"errors\"\n\nfunc Run(f func()) error {\n\tdefer f()\n\tf()\n\treturn errors.New(\"x\")\n}\n"
+	want := []string{"p/p.go:Run:NIL_ERROR#1", "p/p.go:Run:REMOVE_DEFER#1", "p/p.go:Run:ZERO_BODY#1"}
+	include := map[string]struct{}{}
+	for _, id := range want {
+		include[id] = struct{}{}
+	}
+	got := findWith(t, src, mutation.FindConfig{
+		Operators:  map[mutation.Operator]bool{mutation.NilError: true, mutation.ZeroBody: true, mutation.RemoveDefer: true},
+		Lines:      func(string, int) bool { return false },
+		IncludeIDs: include,
+	})
+	ids := slices.Sorted(maps.Keys(got))
+	if !slices.Equal(ids, want) {
+		t.Errorf("mutants = %v, want %v", ids, want)
+	}
+	for _, m := range got {
+		if !m.IncludedOnly {
+			t.Errorf("%s isn't marked IncludedOnly", m.StableID)
+		}
+	}
+}
+
 func TestTokenSwapIsOneEdit(t *testing.T) {
 	src := "package p\n\nfunc Inc(x int) int {\n\treturn x+1\n}\n"
 	m := findAll(t, src)["p/p.go:Inc:ARITHMETIC_BASE#1"]
