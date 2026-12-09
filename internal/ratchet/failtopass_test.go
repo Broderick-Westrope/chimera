@@ -2,14 +2,20 @@ package ratchet_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
+	"github.com/Broderick-Westrope/chimera/internal/mutation"
 	"github.com/Broderick-Westrope/chimera/internal/ratchet"
 )
 
@@ -356,6 +362,83 @@ func TestFailToPassChecksCatchACopyThatDiffers(t *testing.T) {
 				t.Fatalf("error = %v, want one naming %s", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestFailToPassWaitsForTheCopysLock holds the lock a ratchet on the same
+// module would, and checks the fail-to-pass check waits for it rather than
+// moving the copy under it.
+func TestFailToPassWaitsForTheCopysLock(t *testing.T) {
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	commit(t, repo)
+	cacheDir := t.TempDir()
+	moduleDir, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(moduleDir))
+	lockPath := filepath.Join(cacheDir, "chimera", hex.EncodeToString(sum[:8]), "lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = ratchet.FailToPass(ctx, engine.Config{Dir: repo, Diff: "main"}, cacheDir, &engine.Report{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want the check to wait for the lock until its context ends", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(lockPath), "base")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the copy was written while another run held the lock (%v)", err)
+	}
+}
+
+// TestRatchetAndFailToPassShareTheCopy runs the ratchet and then the
+// fail-to-pass check on one cache directory, so the one copy goes from the
+// base's tests to the old code and back, and checks both still judge right.
+func TestRatchetAndFailToPassShareTheCopy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice and a module copy twice")
+	}
+	repo := newModule(t, map[string]string{
+		"clamp/clamp.go":      clampGo,
+		"clamp/clamp_test.go": clampTest,
+		"add/add.go":          "package add\n\n// Add adds.\nfunc Add(a, b int) int { return a + b }\n",
+		"add/add_test.go":     "package add\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Error(\"Add(2, 3) != 5\")\n\t}\n}\n",
+	})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	replace(t, repo, "add/add_test.go", "if Add(2, 3) != 5 {\n\t\tt.Error(\"Add(2, 3) != 5\")\n\t}", "_ = Add(2, 3)")
+	commit(t, repo)
+	cacheDir := t.TempDir()
+	cfg := engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}
+	rep, err := ratchet.Run(context.Background(), cfg, cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ratchet.FailToPass(context.Background(), cfg, cacheDir, rep); err != nil {
+		t.Fatal(err)
+	}
+	if m := mutant(t, rep, "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
+		t.Errorf("Add's mutant is %s, want WEAKENED", m.Status)
+	}
+	if got := regressionTests(rep.FailToPass, "example.com/f2p/clamp"); !slices.Equal(got, []string{"TestLarge"}) {
+		t.Errorf("regression tests = %v, want [TestLarge]", got)
+	}
+	again, err := ratchet.Run(context.Background(), cfg, cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := mutant(t, again, "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
+		t.Errorf("after the fail-to-pass check, Add's mutant is %s, want WEAKENED", m.Status)
 	}
 }
 
