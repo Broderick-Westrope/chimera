@@ -165,7 +165,7 @@ func (e *engine) traceTest(ctx context.Context, pr *pkgRun, test string, n int) 
 		res.Passed = false
 		res.Err = fmt.Errorf("test %s ran nothing", test)
 	}
-	ids, facts := readTrace(file)
+	ids, facts := e.readTraceOf(pr, test, file)
 	return traceResult{res: res, ids: ids, facts: facts}
 }
 
@@ -186,7 +186,7 @@ func (e *engine) traceSetup(ctx context.Context, pr *pkgRun, n int) (map[int]boo
 	case !res.Passed:
 		e.warn("%s: package setup failed while tracing, so gaps may credit tests with what it does:\n%s", pr.pkg.Path, tail(res.Output, 10))
 	}
-	ids, facts := readTrace(file)
+	ids, facts := e.readTraceOf(pr, "package setup", file)
 	reach := map[int]bool{}
 	for _, id := range ids {
 		reach[id] = true
@@ -195,28 +195,47 @@ func (e *engine) traceSetup(ctx context.Context, pr *pkgRun, n int) (map[int]boo
 }
 
 // readTrace reads a trace file: a bare ID for each mutant reached, and
-// "<kind> <id>" for each other fact.
-func readTrace(path string) ([]int, map[int]testFacts) {
+// "<kind> <id>" for each other fact. It counts the lines it couldn't read,
+// such as one cut short when the process was killed.
+func readTrace(path string) ([]int, map[int]testFacts, int) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil
+		return nil, nil, 0
 	}
 	defer f.Close()
 	var ids []int
 	facts := map[int]testFacts{}
+	malformed := 0
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		kind, rest, isFact := strings.Cut(line, " ")
 		if !isFact {
-			if id, err := strconv.Atoi(line); err == nil {
-				ids = append(ids, id)
+			id, err := strconv.Atoi(line)
+			if err != nil {
+				malformed++
+				continue
 			}
+			ids = append(ids, id)
 			continue
 		}
-		if id, err := strconv.Atoi(rest); err == nil {
-			facts[id] |= parseFacts(kind)
+		id, err := strconv.Atoi(rest)
+		fact := parseFacts(kind)
+		if err != nil || fact == 0 {
+			malformed++
+			continue
 		}
+		facts[id] |= fact
+	}
+	return ids, facts, malformed
+}
+
+// readTraceOf reads the trace file of one process, warning about lines it
+// couldn't read.
+func (e *engine) readTraceOf(pr *pkgRun, what, path string) ([]int, map[int]testFacts) {
+	ids, facts, malformed := readTrace(path)
+	if malformed > 0 {
+		e.warn("%s: %d unreadable lines in the trace of %s, so its reach and gaps may be incomplete", pr.pkg.Path, malformed, what)
 	}
 	return ids, facts
 }
