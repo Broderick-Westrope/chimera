@@ -17,12 +17,33 @@ chimera run --diff origin/main --verify 200 --json report.json ./...
 
 It exits 1 when any mutant is LIVED, NOT COVERED or FLAKY, so it can gate CI. `chimera run -h` lists every flag.
 
+## Why a mutant lived
+
+Every LIVED mutant says what its tests are missing, so the fix is a decision rather than a guess:
+
+```text
+LIVED       gaps/gaps.go:6:41 CONDITIONALS_BOUNDARY
+            - func Over(x, limit int) bool { return x > limit }
+            + func Over(x, limit int) bool { return x >= limit }
+            input gap: no test runs this with `x` equal to `limit`: add one, or the code behaves the same there
+LIVED       gaps/gaps.go:9:37 ARITHMETIC_BASE
+            - func Scale(a, b int) int { return a + b }
+            + func Scale(a, b int) int { return a - b }
+            assertion gap: TestScale changed this value and passed: assert on what it affects, or the code is redundant
+```
+
+- **input:** no test feeds the site a value the mutant would change (for a negated condition: the condition only ever went one way). Add a case with the input the hint names.
+- **assertion:** a test did change the value, or ran the condition both ways, and still passed. Check what that value affects in the named tests.
+- **unknown:** the trace couldn't tell, for example because `&&` short-circuited before the code the mutant would have run.
+
+An equivalent mutant can land in either gap, which is why both hints end with "or the code is redundant". The trace learns this for free: each helper already holds its operands, so while tracing it also compares the original and mutated results (the infection step of the reach, infect, propagate, reveal model). The JSON report has `gap`, `hint` and `infected_by` per mutant and gap counts per operator.
+
 ## How it works
 
 1. **Find mutants.** The same eleven operators, meanings, stable IDs (`path:decl:OPERATOR#n`) and statuses as [gremlins](https://github.com/go-gremlins/gremlins), so results compare one to one. Replacements that wouldn't compile (`-` on strings, integer division by a constant zero) are NOT VIABLE without building anything.
 2. **Rewrite.** Each operator becomes a call to a small generic helper, or a one-line `if` for statements, that does the original thing unless its mutant is the active one. Every operand is evaluated exactly as often as before, `&&` and `||` keep short-circuiting, and no newlines are added, so line numbers in test output don't move. The rewrite goes to an `-overlay`; your files are never touched.
 3. **Type-check, then build once.** The rewritten package is type-checked in process. A site that doesn't check, or that the compiler later rejects, falls back to the classic engine.
-4. **Trace.** Each test runs alone against the rewritten binary and records the exact mutants it reaches. That's per mutant, not per line, and it reaches switch cases Go's coverage can't.
+4. **Trace.** Each test runs alone against the rewritten binary and records the exact mutants it reaches, whether each mutant would have changed the value at its site, and which way each condition went. That's per mutant, not per line, and it reaches switch cases Go's coverage can't. Package setup (`init`, `TestMain`) is traced once on its own.
 5. **Judge.** A mutant tries its 3 cheapest reaching tests, then the next 12, then the rest, where cheap means fast and good at killing so far. A failure only counts once the failing test fails again alone with the mutant on; tests that only fail together are split up, and a stuck mutant is told apart from a busy machine by its CPU time.
 6. **Check itself.** `--verify N` re-judges a stratified sample by rebuilding the package with each mutant applied plainly, the way gremlins does, and fails the run on any disagreement.
 
