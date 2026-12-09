@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -54,7 +55,14 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	summary := &engine.Ratchet{}
 	killed := map[string]*mutation.Mutant{}
 	var root string
+	unlock := func() {}
+	defer func() { unlock() }()
 	if len(plan.pkgs) > 0 {
+		release, err := lock(ctx, plan.copyDir(cacheDir), log)
+		if err != nil {
+			return nil, err
+		}
+		unlock = release
 		root, err = plan.copyBase(cacheDir)
 		if err != nil {
 			return nil, err
@@ -113,6 +121,8 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 			}
 		}
 	}
+	unlock()
+	unlock = func() {}
 	summary.BaseTime = time.Since(start)
 
 	cfg.Include = map[string]bool{}
@@ -313,12 +323,51 @@ func (p *plan) hadTests(dir string) (bool, error) {
 	return false, nil
 }
 
+// copyDir holds the module's base copy and its lock.
+func (p *plan) copyDir(cacheDir string) string {
+	sum := sha256.Sum256([]byte(p.moduleDir))
+	return filepath.Join(cacheDir, "chimera", hex.EncodeToString(sum[:8]))
+}
+
+// lock takes the exclusive lock on a copy directory, waiting for another
+// run on the same module to finish with the copy, so neither resyncs it
+// while the other checks or runs it.
+func lock(ctx context.Context, dir string, log io.Writer) (func(), error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create %s: %w", dir, err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open the base copy's lock: %w", err)
+	}
+	waiting := false
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			f.Close()
+			return nil, fmt.Errorf("lock the base copy: %w", err)
+		}
+		if !waiting {
+			waiting = true
+			fmt.Fprintf(log, "chimera: ratchet: waiting for another run on this module to finish with %s\n", dir)
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
 // copyBase syncs a copy of the toplevel, at a path that stays the same
 // across runs so the build cache stays warm, and gives the changed test
 // files and testdata their base state. It returns the copy's root.
 func (p *plan) copyBase(cacheDir string) (string, error) {
-	sum := sha256.Sum256([]byte(p.moduleDir))
-	root := filepath.Join(cacheDir, "chimera", hex.EncodeToString(sum[:8]), "base")
+	root := filepath.Join(p.copyDir(cacheDir), "base")
 	files, err := p.branch.Files()
 	if err != nil {
 		return "", err

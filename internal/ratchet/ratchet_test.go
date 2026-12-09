@@ -2,14 +2,19 @@ package ratchet_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
@@ -337,6 +342,41 @@ func TestTestdataOutsideAnyComparedPackageWarns(t *testing.T) {
 	want := "ratchet: testdata/shared.txt changed, but no compared package owns it, so tests in other packages that read it are compared only when their own tests or testdata changed"
 	if !slices.Contains(rep.Warnings, want) {
 		t.Errorf("warnings = %q, want %q", rep.Warnings, want)
+	}
+}
+
+// TestRunWaitsForTheCopysLock holds the lock another run on the same
+// module would, and checks this run waits rather than resyncing the copy
+// under it.
+func TestRunWaitsForTheCopysLock(t *testing.T) {
+	repo := newRepo(t)
+	replace(t, repo, "add/add_test.go", "got != 5", "got > 5")
+	cacheDir := t.TempDir()
+	moduleDir, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(moduleDir))
+	lockPath := filepath.Join(cacheDir, "chimera", hex.EncodeToString(sum[:8]), "lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = ratchet.Run(ctx, engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}, cacheDir)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want the run to wait for the lock until its context ends", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(lockPath), "base")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the copy was written while another run held the lock (%v)", err)
 	}
 }
 
