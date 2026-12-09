@@ -1,21 +1,21 @@
 # Test Ratchet Design Doc
 
-**TL;DR:** `chimera run --diff <ref> --ratchet` also checks that the branch didn't weaken the tests: every mutant the base branch's tests kill must still be killed by the branch's tests. Chimera runs the branch's code twice, once against the base's test files (through `-overlay`) and once against the branch's, and reports any mutant only the base's tests caught as WEAKENED, naming the base test that used to kill it. Schemata makes the two whole-package runs cheap enough to do on every push.
+**TL;DR:** `chimera run --diff <ref> --ratchet` also checks that the branch didn't weaken the tests: every mutant the base branch's tests kill must still be killed by the branch's tests. Chimera copies the module to a temporary directory, puts the base's test files and testdata back into the copy, runs the branch's code there against them, and then reports any mutant only the base's tests caught as WEAKENED, naming the base test that used to kill it. Schemata makes whole-package runs cheap enough to do on every push.
 
-**Problem:** A mutation gate on changed lines can be passed by weakening tests elsewhere. An agent stuck on a red check can loosen an assertion, delete a table case or remove a test, and `--diff` never looks at mutants on unchanged lines, so nothing notices. Absolute mutation scores hide it too, since a few lost kills barely move a percentage. Anvil's merge gates rely on agents keeping tests honest without anything checking it.
+**Problem:** A mutation gate on changed lines can be passed by weakening tests elsewhere. An agent stuck on a red check can loosen an assertion, delete a table case, skip a test or regenerate a golden file, and `--diff` never looks at mutants on unchanged lines, so nothing notices. Absolute mutation scores hide it too, since a few lost kills barely move a percentage. Anvil's merge gates rely on agents keeping tests honest without anything checking it.
 
-**Goal:** A branch that changes or deletes test files gets a list of every mutant in those packages that the base's tests killed and the branch's don't, each with the base test that killed it, and the run fails. A branch that only adds tests, or changes none, pays nothing.
+**Goal:** A branch that changes test files or testdata gets a list of every mutant in those packages that the base's tests killed and the branch's don't, each with the base test that killed it, and the run fails. It also lists the base tests that fail against the branch's code (changed expectations) and the base test files that no longer compile, so a reviewer sees every test the comparison couldn't cover. A branch that changes no tests pays nothing.
 
 **Scope:**
-- In: `--ratchet` (needs `--diff`); finding packages whose test files the branch modified or deleted; building those packages against the base's test files; a WEAKENED status in the text and JSON reports; the exit code.
-- Out: weakening through non-test code (a test helper in a non-test file, testdata files, build tags). Those change behaviour as well as tests, so the ratchet can't tell weakening from a real change. Testdata is the most likely gap; add it when it's seen.
-- Out: packages whose base tests don't compile against the branch's code. They're reported as skipped, not compared.
-- Out: caching the base run across pushes. The base tests only change when the base does, so a cache keyed by base commit and package hash is a natural follow-up once run time matters.
+- In: `--ratchet` (needs `--diff`); finding packages whose `_test.go` files or `testdata` the branch changed (added, modified, deleted, renamed); the base copy; one branch run that judges both the `--diff` mutants and the base's kills; WEAKENED in the text and JSON reports; the exit code.
+- Out: test helpers in non-test files, including test-only packages such as `internal/testutil`. Their base versions would change the code under test for other packages too. If weakened helpers show up, the copy can take base versions of packages only tests import.
+- Out: subtest granularity. A base test that fails against the branch is dropped whole, so a table test with one changed row loses every row's comparison. The report names the test, which is the review signal; skipping single rows with `-test.skip` is the follow-up if it hides real weakening.
+- Out: caching the base run across pushes, keyed by base commit and package hash, until run time matters.
 
 **Constraints:**
-- The branch's code is the same in both runs, so stable IDs (which depend only on non-test source) match one to one between them.
-- The working tree is never written to. Base test files go in through the same `-overlay` the rewrite uses; files the branch added are hidden from the base run with an empty overlay entry, which `go` treats as deleted.
-- A normal `--diff` run without `--ratchet` behaves exactly as today.
+- The branch's non-test code is byte-identical in the copy, and stable IDs are module-relative, so mutants match one to one between the copy and the working tree.
+- The working tree is never written to. The copy holds `git ls-files --cached --others --exclude-standard` (so uncommitted work is included, as in a normal run) and lives in Chimera's temporary directory.
+- A normal run without `--ratchet` behaves exactly as today.
 
 **Design:**
 
@@ -23,56 +23,60 @@
 sequenceDiagram
     participant C as chimera run --ratchet
     participant G as git
-    participant A as engine (base tests)
-    participant B as engine (branch tests)
-    C->>G: test files modified or deleted since merge-base
-    G-->>C: packages P, base contents
-    C->>A: all mutants in P, base test overlay, skip failing tests
-    A-->>C: K = mutants KILLED or TIMED OUT, with killing test
-    C->>B: only mutants in K, branch tests
-    B-->>C: LIVED or NOT COVERED in K means WEAKENED
+    participant A as engine in base copy
+    participant B as engine in working tree
+    C->>G: test files and testdata changed since merge-base
+    G-->>C: packages P
+    C->>C: copy module, restore base tests and testdata in P
+    C->>A: all mutants in P, skip failing tests, no cache, no verify
+    A-->>C: K = KILLED or TIMED OUT, with killing test
+    C->>B: --diff mutants plus K
+    B-->>C: K mutants LIVED or NOT COVERED are WEAKENED
 ```
 
-1. **Which packages.** `git diff --merge-base <ref> --name-status -- '*_test.go'` lists test files. Only modified (`M`), deleted (`D`) and renamed (`R`) files can weaken; a package whose test files were only added is skipped. The packages are the directories of those files that are among the run's patterns.
-2. **Base run.** The engine gets a test overlay: each modified or deleted test file maps to its content at the merge base (`git show <base>:<path>`), and each test file the branch added maps to empty. It runs every mutant in those packages (no `--diff` line filter) with `SkipFailingTests`, since base tests that check behaviour the branch deliberately changed will fail against the new code; each dropped test is a warning naming it. A package whose base tests don't compile against the branch is skipped with a warning. The killed set K is every KILLED or TIMED OUT mutant, with its killing test.
-3. **Branch run.** The engine runs only the mutants in K (a stable-ID filter) with the branch's own test files. Any mutant there that is LIVED or NOT COVERED is WEAKENED. Its report entry names the base test that killed it ("killed on the base by TestFoo; the branch's tests don't catch it"), and its RIPR gap and hint come from the branch run, so the agent sees both what was lost and what's missing now.
-4. **Report.** WEAKENED mutants are listed with the other mutants that need attention and fail the run like LIVED. The summary gives the packages compared, the packages skipped and why, and the two runs' times. The JSON mutant gains `killed_on_base_by`.
+1. **Which packages.** `git diff --merge-base <ref> --name-status` filtered to `*_test.go` and paths under a `testdata` directory. Any status counts, including additions: a new test file's `init` can flip a package variable for every test. A package is in P when one of its directories' test files or its `testdata` changed and it had tests at the base.
+2. **Base copy.** Copy the module's files into `<tmp>/base`. For every changed path in P, write its content at the merge base (`git show <base>:<path>`), delete paths the branch added, and for renames put the old path back and delete the new one. The copy keeps the module path, so the engine runs there unchanged with `Dir` set to the copy; every `go` call it makes, including triage, the classic engine and package loading, sees the base tests with no overlay plumbing. A self-check fails the ratchet with an error when the copy's `go test -list` for a package lacks a test that only the base defines, so a broken copy can't pass silently.
+3. **Base run.** In the copy: every mutant in P (no line filter), `SkipFailingTests`, `NoCache`, no `--verify` or `--overhead`. When a package's tests don't compile, the files named in the compile errors get their branch versions back and the build is retried, up to five rounds; those files are listed as not compared. Each base test dropped for failing is listed by name. K is every KILLED or TIMED OUT mutant, with its killing test.
+4. **Branch run.** The normal run in the working tree, with the stable IDs in K added to the `--diff` line filter, so one build and one trace cover both. A mutant in K that comes out LIVED or NOT COVERED is WEAKENED: "killed on the base by TestFoo; the branch's tests don't catch it", with its RIPR gap and hint from the branch run.
+5. **Report and exit.** WEAKENED mutants are listed with the others that need attention and fail the run like LIVED. Below them, the report lists base tests that fail against the branch and base test files that don't compile against it, which don't fail the run: both are normal when behaviour or APIs change, and failing on them would leave a gate with no way to pass. `--no-fail` remains the accept path for an intended weakening. The JSON mutant gains `killed_on_base_by`, and the summary gains `ratchet` with packages compared, tests dropped, files not compared and the base run's time.
 
 **Decisions:**
 
 ### How are the base's tests run against the branch's code?
 
-**Through the build overlay, with the branch's code unchanged.** Checking out the base would change the code too and make stable IDs incomparable; the overlay keeps the code fixed so the only variable is the tests.
+**In a temporary copy of the module with base test files and testdata restored.** The first draft overlaid base test files with `-overlay`; review found that triage, the classic engine and `--verify` each make their own `go` calls, that an empty overlay entry is a compile error, that a mis-spelled overlay key (`/var` against `/private/var`) is silently ignored, and that `-overlay` can't reach testdata read at run time. A copy fixes all four at the cost of copying the module once per run.
 
 | Option | Pros | Cons | Verdict |
 |---|---|---|---|
-| Overlay base test files onto the branch | Same code, same mutant IDs; no checkout | Base tests may not compile or may fail on new behaviour | **Yes** |
+| Temporary module copy with base tests and testdata | Every `go` call sees the base; testdata works; same mutant IDs | Copies the module (Anvil is small enough to copy in seconds) | **Yes** |
+| Overlay base test files onto the branch | No copy | Every `go` call needs the overlay; silent key mismatches; no testdata | No |
 | Run Chimera at the merge base and compare | Base tests always compile | Different code, so mutants don't line up | No |
-| Compare per-test pass/fail only (no mutants) | Cheap | Misses weakened assertions that still pass | No |
 
 ### Why all mutants in the package, not only changed lines?
 
-**Because weakening shows on unchanged code.** A loosened assertion stops killing mutants in code the branch never touched, which is exactly what `--diff` can't see. Schemata judges a killed mutant in about a tenth of a second, so a whole package is minutes, not hours.
+**Because weakening shows on unchanged code.** A loosened assertion stops killing mutants in code the branch never touched, which is exactly what `--diff` can't see.
 
-### Why skip base tests that fail rather than stop?
+### Why do dropped tests and uncompiled files warn rather than fail?
 
-**Because a branch that changes behaviour legitimately breaks the old tests of that behaviour.** Their kills can't be compared, and the warning names them so a reviewer can check the change was intended.
+**Because they are what legitimate behaviour and API changes look like.** A renamed function breaks the base's tests of it, and a changed result breaks the base's assertion on it; failing the run there would make every refactor red with no fix available. Listing them by name puts the decision in front of a reviewer, and WEAKENED still catches weakening in every test that does compile and pass.
 
 **Risks and Tradeoffs:**
-- **Slow on big packages.** Two whole-package runs of `internal/agent` (about 3,000 mutants). If that's over 5 minutes on the Mac, the follow-up is caching the base run by base commit.
-- **False WEAKENED from flaky kills.** A base kill that was a timeout under load could look lost. Kills are already confirmed by a rerun; TIMED OUT in the base run only counts if it spun, as the engine already decides.
-- **Moved tests.** A test moved to a new file is a deletion plus an addition, which is fine: the base run sees the old file, the branch run sees the new one.
+- **Slow on big packages.** A whole-package base run of `internal/agent` is about 3,000 mutants. Measure `chimera run ./internal/agent` without `--diff` before building; if the ratchet adds more than 5 minutes on the Mac, cache the base run by base commit.
+- **False WEAKENED.** A test moved to another package looks like a lost kill, and a flaky base kill could too. Each WEAKENED mutant is re-judged once in the copy before it's reported, which is cheap because there are few.
+- **Table tests with a changed row** hide the other rows from the comparison (Scope).
 
 **Success Criteria:**
-- [ ] A fixture branch that deletes an assertion from a test gets the mutant it used to kill reported as WEAKENED, naming the base test, and the run exits 1.
-- [ ] A fixture branch that only adds a test file reports no packages compared and runs no extra build.
-- [ ] A fixture branch whose base test fails against the branch's code warns with that test's name and still compares the rest.
-- [ ] A fixture branch whose base tests don't compile against the branch skips that package with a warning.
-- [ ] On an Anvil commit that changed `internal/agent` tests, `--ratchet` finishes within 5 minutes of the plain `--diff` run on the Mac, and its WEAKENED list is read and explained in the build note.
+- [ ] Attack fixtures, each a branch of a fixture module whose base kills a mutant: a deleted assertion, a deleted table row, an added `t.Skip`, a deleted test file, a test file given a build tag that excludes it, and regenerated testdata. Each reports the mutant WEAKENED, naming the base test, and exits 1.
+- [ ] A fixture branch with no test or testdata changes runs no base copy.
+- [ ] A fixture branch whose modified base test fails against the branch lists that test as dropped and still compares the rest; one whose base test file doesn't compile lists the file as not compared and still compares the package's other test files.
+- [ ] A test of the self-check: a copy missing a base-only test fails the ratchet with an error.
+- [ ] On the Anvil test-changing commits in anvil#218 and anvil#220, WEAKENED reports are counted and each is checked by hand against the commit; honest commits give none, and any that appear are explained in the build note.
+- [ ] `--ratchet` on an Anvil commit that changed `internal/agent` tests adds at most 5 minutes on the Mac.
 
 **Context Files:**
-- `internal/engine/engine.go`: `Config`, `Run`, `rebuild`, where the test overlay joins the rewrite overlay.
-- `internal/engine/classic.go`: the classic engine's overlay, which must include the test overlay too.
-- `internal/diff/diff.go`: the git plumbing to extend with test-file status.
-- `cmd/chimera/main.go`: flags and the two-run driver.
-- `internal/report/report.go`: WEAKENED in the text and JSON reports.
+- `internal/engine/engine.go`: `Config`, `Run`; the stable-ID filter joins `findSites`.
+- `internal/mutation/find.go`: stable IDs are assigned before the line filter, so the filter can admit IDs in K.
+- `internal/engine/trace.go`: `triageFailures` and `SkipFailingTests`, which the base run relies on.
+- `internal/diff/diff.go`: the git plumbing to extend with name-status and base contents.
+- `cmd/chimera/main.go`: the flag and the two-run driver.
+- `internal/report/report.go`: WEAKENED and the ratchet summary.
