@@ -107,8 +107,9 @@ type Ratchet struct {
 	// PackagesNotCompared are packages whose base tests don't compile
 	// against the branch's code even without the files the build named.
 	PackagesNotCompared []string
-	// TestsDropped are base tests that fail against the branch's code, as
-	// "<import path> <test>".
+	// TestsDropped are base tests that failed in the base copy, as
+	// "<import path> <test>": a changed expectation, or a test that needs
+	// files the copy doesn't have.
 	TestsDropped []string
 	// FilesNotCompared are base test files, relative to the module, that
 	// don't compile against the branch's code, so the branch's versions

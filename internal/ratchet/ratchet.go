@@ -104,7 +104,7 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 		for _, importPath := range slices.Sorted(maps.Keys(base.LeftOut)) {
 			for _, test := range base.LeftOut[importPath] {
 				summary.TestsDropped = append(summary.TestsDropped, importPath+" "+test)
-				plan.warnings = append(plan.warnings, fmt.Sprintf("ratchet: the base's %s in %s fails against the branch's code, so it wasn't compared", test, importPath))
+				plan.warnings = append(plan.warnings, fmt.Sprintf("ratchet: the base's %s in %s failed in the base copy, so it wasn't compared: its expectation may have changed, or it may need files the copy doesn't have (.git, gitignored files)", test, importPath))
 			}
 		}
 		for _, m := range base.Mutants {

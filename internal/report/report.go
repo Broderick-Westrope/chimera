@@ -70,7 +70,7 @@ func Text(w io.Writer, r *engine.Report) {
 			title string
 			items []string
 		}{
-			{"Base tests that fail against the branch, so weren't compared:", r.Ratchet.TestsDropped},
+			{"Base tests that failed in the base copy, so weren't compared (a changed expectation, or files the copy doesn't have):", r.Ratchet.TestsDropped},
 			{"Base test files that don't compile against the branch, so weren't compared:", r.Ratchet.FilesNotCompared},
 			{"Packages whose base tests don't compile against the branch, so weren't compared:", r.Ratchet.PackagesNotCompared},
 		} {

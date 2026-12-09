@@ -151,7 +151,7 @@ func TestFailingBaseTestIsDropped(t *testing.T) {
 	if want := []string{"example.com/ratchet/pair TestInc"}; !slices.Equal(rep.Ratchet.TestsDropped, want) {
 		t.Errorf("tests dropped = %v, want %v", rep.Ratchet.TestsDropped, want)
 	}
-	wantWarning(t, rep, "the base's TestInc in example.com/ratchet/pair")
+	wantWarning(t, rep, "ratchet: the base's TestInc in example.com/ratchet/pair failed in the base copy, so it wasn't compared: its expectation may have changed, or it may need files the copy doesn't have (.git, gitignored files)")
 	if m := mutant(t, rep, "pair/pair.go:Dbl:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
 		t.Errorf("Dbl's mutant is %s, want WEAKENED", m.Status)
 	}
@@ -160,7 +160,7 @@ func TestFailingBaseTestIsDropped(t *testing.T) {
 	}
 	var text strings.Builder
 	report.Text(&text, rep)
-	if want := "Base tests that fail against the branch, so weren't compared:\n  example.com/ratchet/pair TestInc\n"; !strings.Contains(text.String(), want) {
+	if want := "Base tests that failed in the base copy, so weren't compared (a changed expectation, or files the copy doesn't have):\n  example.com/ratchet/pair TestInc\n"; !strings.Contains(text.String(), want) {
 		t.Errorf("the report doesn't list the dropped test:\n%s", text.String())
 	}
 	if want := "Ratchet: compared the base's tests of 1 packages with the branch's"; !strings.Contains(text.String(), want) {
