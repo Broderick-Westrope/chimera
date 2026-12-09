@@ -265,6 +265,71 @@ func TestRefactorFails(t *testing.T) {
 	}
 }
 
+// TestFailToPassChecksCatchACopyThatDiffers checks that the fail-to-pass
+// check refuses a copy that isn't the state it meant to run, in either
+// state, which could otherwise report tests that never ran on the old code.
+func TestFailToPassChecksCatchACopyThatDiffers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a module copy")
+	}
+	tests := map[string]struct {
+		old     bool
+		corrupt func(t *testing.T, root string)
+		wantErr string
+	}{
+		"old as intended": {old: true, corrupt: func(*testing.T, string) {}},
+		"new as intended": {corrupt: func(*testing.T, string) {}},
+		"old restored file differs from the base": {
+			old:     true,
+			corrupt: func(t *testing.T, root string) { replace(t, root, "clamp/clamp.go", "return x", "return x + 0") },
+			wantErr: "clamp/clamp.go",
+		},
+		"old test file differs from the working tree": {
+			old:     true,
+			corrupt: func(t *testing.T, root string) { replace(t, root, "clamp/large_test.go", "got != 10", "got < 0") },
+			wantErr: "clamp/large_test.go",
+		},
+		"old left-out test file is back": {
+			old:     true,
+			corrupt: func(t *testing.T, root string) { write(t, root, "clamp/export_test.go", "package clamp\n") },
+			wantErr: "clamp/export_test.go",
+		},
+		"old testdata differs from the working tree": {
+			old:     true,
+			corrupt: func(t *testing.T, root string) { write(t, root, "clamp/testdata/cases.txt", "1\n") },
+			wantErr: "clamp/testdata/cases.txt",
+		},
+		"new restored file differs from the working tree": {
+			corrupt: func(t *testing.T, root string) { replace(t, root, "clamp/clamp.go", "return x", "return x + 0") },
+			wantErr: "clamp/clamp.go",
+		},
+		"new test file differs from the working tree": {
+			corrupt: func(t *testing.T, root string) { remove(t, root, "clamp/export_test.go") },
+			wantErr: "clamp/export_test.go",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+			replace(t, repo, "clamp/clamp.go", "func Clamp", "const limit = 10\n\nfunc Clamp")
+			replace(t, repo, "clamp/clamp.go", "if x > 10 {\n\t\treturn 11", "if x > limit {\n\t\treturn limit")
+			write(t, repo, "clamp/export_test.go", "package clamp\n\nvar Limit = limit\n")
+			write(t, repo, "clamp/large_test.go", largeTest)
+			write(t, repo, "clamp/testdata/cases.txt", "20\n")
+			commit(t, repo)
+			err := ratchet.PrepareFailToPassCopy(engine.Config{Dir: repo, Diff: "main"}, t.TempDir(), tc.old, func(root string) {
+				tc.corrupt(t, root)
+			})
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("error = %v, want one naming %s", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // newModule writes a go.mod for example.com/f2p and files into a git
 // repository whose main branch is the base, and checks out a feature branch.
 func newModule(t *testing.T, files map[string]string) string {

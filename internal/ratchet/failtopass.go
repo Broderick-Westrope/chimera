@@ -326,6 +326,9 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 			return err
 		}
 	}
+	if err := fp.checkOld(root); err != nil {
+		return err
+	}
 	budget := func(pk *failPkg) time.Duration {
 		coefficient := cfg.TimeoutCoefficient
 		if coefficient <= 0 {
@@ -351,6 +354,9 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 	}
 
 	if _, err := fp.syncCopy(cacheDir); err != nil {
+		return err
+	}
+	if err := fp.checkNew(root); err != nil {
 		return err
 	}
 	for _, pk := range fp.pkgs {
@@ -532,4 +538,92 @@ func declared(dir, tags string) ([]string, error) {
 	}
 	slices.Sort(tests)
 	return tests, nil
+}
+
+// checkOld makes sure the copy is the old state the check meant to run:
+// every restored path as the merge base has it, and the changed tests and
+// testdata and every test file of the packages run as the working tree has
+// them, less those left out. A copy that silently kept the branch's code
+// would report no regression test, and one that lost a test could hide one.
+func (fp *failPlan) checkOld(root string) error {
+	if err := fp.checkRestored(root); err != nil {
+		return err
+	}
+	return fp.checkTests(root, true)
+}
+
+// checkNew makes sure the copy is back in the branch's state: every
+// restored path and test file as the working tree has it.
+func (fp *failPlan) checkNew(root string) error {
+	for _, c := range fp.restore {
+		if err := fp.matchesTree(root, c.Path); err != nil {
+			return err
+		}
+	}
+	return fp.checkTests(root, false)
+}
+
+// checkTests checks the changed tests and testdata, and every test file of
+// the packages run, match the working tree, or with leftOut are missing
+// from the copy when the old build left them out.
+func (fp *failPlan) checkTests(root string, leftOut bool) error {
+	paths := slices.Clone(fp.tests)
+	dropped := map[string]struct{}{}
+	for _, pk := range fp.pkgs {
+		if leftOut {
+			for _, rel := range pk.dropped {
+				dropped[rel] = struct{}{}
+			}
+		}
+		for _, dir := range []string{root, fp.branch.Root} {
+			entries, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(pk.dir)))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("list %s: %w", pk.dir, err)
+			}
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), "_test.go") {
+					paths = append(paths, path.Join(pk.dir, e.Name()))
+				}
+			}
+		}
+	}
+	for _, rel := range paths {
+		if _, ok := dropped[rel]; ok {
+			inCopy, err := copyPath(root, rel)
+			if err != nil {
+				return err
+			}
+			if _, exists, err := readEntry(inCopy); err != nil {
+				return err
+			} else if exists {
+				return fmt.Errorf("fail-to-pass: the copy has %s, which the old build left out", rel)
+			}
+			continue
+		}
+		if err := fp.matchesTree(root, rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// matchesTree checks rel is in the copy at root as the working tree has it,
+// or missing from both.
+func (fp *failPlan) matchesTree(root, rel string) error {
+	inCopy, err := copyPath(root, rel)
+	if err != nil {
+		return err
+	}
+	got, exists, err := readEntry(inCopy)
+	if err != nil {
+		return err
+	}
+	want, inTree, err := readEntry(filepath.Join(fp.branch.Root, filepath.FromSlash(rel)))
+	if err != nil {
+		return err
+	}
+	if exists != inTree || !bytes.Equal(got, want) {
+		return fmt.Errorf("fail-to-pass: the copy's %s differs from the working tree's", rel)
+	}
+	return nil
 }
