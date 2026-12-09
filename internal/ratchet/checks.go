@@ -24,7 +24,7 @@ import (
 // one outside the toplevel, or one named by GOWORK, which would make the
 // copy's go commands load the working tree's packages.
 func (p *plan) checkWorkspace(dir string) error {
-	out, err := goCmd(dir, "env", "GOWORK")
+	out, err := p.goCmd(dir, "env", "GOWORK")
 	if err != nil {
 		return err
 	}
@@ -47,7 +47,7 @@ func (p *plan) checkWorkspace(dir string) error {
 // which the copy can't take along, so the copy's build would read the
 // working tree's or fail.
 func (p *plan) checkReplaces() error {
-	out, err := goCmd(p.moduleDir, "mod", "edit", "-json")
+	out, err := p.goCmd(p.moduleDir, "mod", "edit", "-json")
 	if err != nil {
 		return err
 	}

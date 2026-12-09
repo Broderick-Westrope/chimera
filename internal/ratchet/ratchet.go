@@ -39,7 +39,18 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	}
 	start := time.Now()
 	prune(cacheDir, log)
-	plan, err := newPlan(cfg)
+	var goEnv []string
+	if cfg.CacheProg != "" {
+		tmp, err := os.MkdirTemp("", "chimera-ratchet-")
+		if err != nil {
+			return nil, fmt.Errorf("create temporary directory: %w", err)
+		}
+		defer os.RemoveAll(tmp)
+		// When this fails, the engine's runs warn that builds will add to
+		// the user's cache, which covers the ratchet's own builds too.
+		goEnv, _ = engine.CacheEnv(cfg.CacheProg, tmp)
+	}
+	plan, err := newPlan(cfg, goEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -106,17 +117,6 @@ func (p *plan) compareBase(ctx context.Context, cfg engine.Config, cacheDir stri
 	root, err := p.copyBase(cacheDir)
 	if err != nil {
 		return nil, nil, err
-	}
-	if cfg.CacheProg != "" {
-		tmp, err := os.MkdirTemp("", "chimera-ratchet-")
-		if err != nil {
-			return nil, nil, fmt.Errorf("create temporary directory: %w", err)
-		}
-		defer os.RemoveAll(tmp)
-		p.goEnv, err = engine.CacheEnv(cfg.CacheProg, tmp)
-		if err != nil {
-			p.warnings = append(p.warnings, fmt.Sprintf("ratchet: building the base's tests will add to your Go build cache: %v", err))
-		}
 	}
 	compiled, err := p.compileBase(ctx, root, cfg.Tags)
 	if err != nil {
@@ -219,8 +219,8 @@ type plan struct {
 	// returned are restored paths that got their branch versions back
 	// because the base's didn't compile.
 	returned map[string]bool
-	// goEnv is added to the environment of the go commands that build
-	// the copy's tests.
+	// goEnv is added to the environment of the go commands the ratchet
+	// starts itself.
 	goEnv []string
 }
 
@@ -230,7 +230,10 @@ type pkg struct {
 	importPath string
 }
 
-func newPlan(cfg engine.Config) (*plan, error) {
+// newPlan works out what the ratchet compares. goEnv is added to the
+// environment of every go command the ratchet starts itself.
+func newPlan(cfg engine.Config, goEnv []string) (*plan, error) {
+	p := &plan{goEnv: goEnv}
 	patterns := cfg.Patterns
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
@@ -239,11 +242,10 @@ func newPlan(cfg engine.Config) (*plan, error) {
 	if cfg.Tags != "" {
 		args = append(args, "-tags", cfg.Tags)
 	}
-	out, err := goCmd(cfg.Dir, append(args, patterns...)...)
+	out, err := p.goCmd(cfg.Dir, append(args, patterns...)...)
 	if err != nil {
 		return nil, err
 	}
-	p := &plan{}
 	p.branch, err = diff.Compare(cfg.Dir, cfg.Diff)
 	if err != nil {
 		return nil, err
@@ -347,9 +349,10 @@ func (p *plan) hadTests(dir string) (bool, error) {
 	return false, nil
 }
 
-func goCmd(dir string, args ...string) ([]byte, error) {
+func (p *plan) goCmd(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), p.goEnv...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

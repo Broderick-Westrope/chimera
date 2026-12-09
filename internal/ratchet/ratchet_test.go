@@ -686,6 +686,45 @@ func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	}
 }
 
+// TestCacheProgLeavesAnEmptyUserCacheEmpty runs a ratchet that builds a
+// base copy through the cache program against an empty user cache, and
+// checks none of its go commands added to it.
+func TestCacheProgLeavesAnEmptyUserCacheEmpty(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the standard library from an empty cache")
+	}
+	exe := filepath.Join(t.TempDir(), "chimera")
+	out, err := exec.Command("go", "build", "-o", exe, "../../cmd/chimera").CombinedOutput()
+	if err != nil {
+		t.Fatalf("build chimera: %v\n%s", err, out)
+	}
+	userCache := t.TempDir()
+	t.Setenv("GOCACHE", userCache)
+	t.Setenv("GOCACHEPROG", "")
+	repo := newRepo(t)
+	replace(t, repo, "add/add_test.go", "got != 5", "got > 5")
+	commit(t, repo)
+	cfg := engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2, CacheProg: "'" + exe + "' cacheprog"}
+	rep, err := ratchet.Run(context.Background(), cfg, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := mutant(t, rep, "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
+		t.Errorf("Add's mutant is %s, want WEAKENED", m.Status)
+	}
+	err = filepath.WalkDir(userCache, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() == "README" || d.Name() == "trim.txt" {
+			return err
+		}
+		rel, _ := filepath.Rel(userCache, path)
+		t.Errorf("a go command added %s to the user's cache", rel)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // newRepo copies the fixture module into a git repository whose main
 // branch is the base, and checks out a feature branch.
 func newRepo(t *testing.T) string {

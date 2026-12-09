@@ -78,9 +78,7 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 			}
 			cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
 			cmd.Dir = dir
-			if len(p.goEnv) > 0 {
-				cmd.Env = append(os.Environ(), p.goEnv...)
-			}
+			cmd.Env = append(os.Environ(), p.goEnv...)
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				compiled[pk.dir] = true
