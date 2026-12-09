@@ -165,6 +165,10 @@ type Mutant struct {
 	InfectedBy []string
 	// KilledOnBaseBy names the base test that killed a WEAKENED mutant.
 	KilledOnBaseBy string
+	// KillerFileUnchanged is true for a WEAKENED mutant whose killing base
+	// test is in a file the branch didn't change, so what weakened it is
+	// shared test code.
+	KillerFileUnchanged bool
 	// IncludedOnly is true for a mutant FindConfig.IncludeIDs admitted on
 	// a line the line filter left out.
 	IncludedOnly bool

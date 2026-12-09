@@ -438,19 +438,19 @@ func TestBaseRunJudgesOnlyWithChangedTests(t *testing.T) {
 			repo := newRepo(t)
 			write(t, repo, "most/most.go", "package most\n\n// Big mixes its inputs.\nfunc Big(a, b, c int) int {\n\tx := a + b\n\ty := b * c\n\tz := a - c\n\tif x > y {\n\t\tz += x\n\t}\n\treturn z % 7\n}\n\n// Small adds one.\nfunc Small(x int) int { return x + 1 }\n")
 			write(t, repo, "most/big_test.go", "package most\n\nimport \"testing\"\n\nfunc TestBig(t *testing.T) {\n\tfor _, c := range [][4]int{{1, 2, 3, -2}, {5, 1, 1, 3}, {9, 0, 2, 2}} {\n\t\tif got := Big(c[0], c[1], c[2]); got != c[3] {\n\t\t\tt.Errorf(\"Big(%d, %d, %d) = %d, want %d\", c[0], c[1], c[2], got, c[3])\n\t\t}\n\t}\n}\n")
-			write(t, repo, "most/small_test.go", "package most\n\nimport \"testing\"\n\nfunc TestSmall(t *testing.T) {\n\tif got := Small(2); got != 3 {\n\t\tt.Errorf(\"Small(2) = %d, want 3\", got)\n\t}\n}\n")
+			write(t, repo, "most/small_test.go", "package most\n\nimport \"testing\"\n\n"+tc.helper+"func TestSmall(t *testing.T) {\n\tif got := Small(2); got != 3 {\n\t\tt.Errorf(\"Small(2) = %d, want 3\", got)\n\t}\n}\n")
 			commit(t, repo)
 			git(t, repo, "branch", "-f", "main")
 			replace(t, repo, "most/small_test.go", "if got := Small(2); got != 3 {\n\t\tt.Errorf(\"Small(2) = %d, want 3\", got)\n\t}", "_ = Small(2)")
-			replace(t, repo, "most/small_test.go", "func TestSmall(", tc.helper+"func TestSmall(")
 			commit(t, repo)
 			var log syncBuilder
 			rep, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2, Log: &log}, t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if m := mutant(t, rep, "most/most.go:Small:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened || m.KilledOnBaseBy != "TestSmall" {
-				t.Errorf("Small's mutant is %s killed on the base by %q, want WEAKENED by TestSmall", m.Status, m.KilledOnBaseBy)
+			m := mutant(t, rep, "most/most.go:Small:ARITHMETIC_BASE#1")
+			if m.Status != mutation.Weakened || m.KilledOnBaseBy != "TestSmall" || m.KillerFileUnchanged {
+				t.Errorf("Small's mutant is %s killed on the base by %q, killer's file unchanged %v; want WEAKENED by TestSmall in a changed file", m.Status, m.KilledOnBaseBy, m.KillerFileUnchanged)
 			}
 			got := log.String()
 			if tc.want != "" && !strings.Contains(got, tc.want) {
@@ -503,6 +503,33 @@ func TestBaseClassicKillsAreNotCompared(t *testing.T) {
 		}
 	}
 	wantWarning(t, rep, "ratchet: 1 mutant the base judged with the classic engine, so whether the branch still kills it wasn't compared: "+id)
+}
+
+// TestWeakenedByASharedHelperSaysSo weakens a helper the killing test
+// calls, in a file of its own, and checks the WEAKENED mutant records that
+// the killer's file is unchanged.
+func TestWeakenedByASharedHelperSaysSo(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	repo := newRepo(t)
+	write(t, repo, "helped/helped.go", "package helped\n\n// Inc adds one.\nfunc Inc(x int) int { return x + 1 }\n")
+	write(t, repo, "helped/helped_test.go", "package helped\n\nimport \"testing\"\n\nfunc TestInc(t *testing.T) {\n\tcheck(t, Inc(2), 3)\n}\n")
+	write(t, repo, "helped/check_test.go", "package helped\n\nimport \"testing\"\n\nfunc check(t *testing.T, got, want int) {\n\tt.Helper()\n\tif got != want {\n\t\tt.Errorf(\"got %d, want %d\", got, want)\n\t}\n}\n")
+	commit(t, repo)
+	git(t, repo, "branch", "-f", "main")
+	replace(t, repo, "helped/check_test.go", "if got != want {", "if got != got {")
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	m := mutant(t, rep, "helped/helped.go:Inc:ARITHMETIC_BASE#1")
+	if m.Status != mutation.Weakened || m.KilledOnBaseBy != "TestInc" || !m.KillerFileUnchanged {
+		t.Errorf("got %s killed on the base by %q, killer's file unchanged %v; want WEAKENED by TestInc, unchanged", m.Status, m.KilledOnBaseBy, m.KillerFileUnchanged)
+	}
+	var text strings.Builder
+	report.Text(&text, rep)
+	if want := "its file is unchanged, so what changed is shared test code: helpers, TestMain or testdata"; !strings.Contains(text.String(), want) {
+		t.Errorf("the report doesn't say %q:\n%s", want, text.String())
+	}
 }
 
 // TestSurvivalIsConfirmedAlone makes the base's killing test pass only

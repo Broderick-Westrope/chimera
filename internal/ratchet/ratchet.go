@@ -83,12 +83,18 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 			return nil, fmt.Errorf("ratchet: the base's tests killed %s, but the branch run has no such mutant, so the copy's code differs from the working tree's", id)
 		}
 	}
+	changed, err := plan.changedFileTests()
+	if err != nil {
+		return nil, err
+	}
 	kept := rep.Mutants[:0]
 	for _, m := range rep.Mutants {
 		b := killed[m.StableID]
 		if b != nil && (m.Status == mutation.Lived || m.Status == mutation.NotCovered) {
 			m.Status = mutation.Weakened
 			m.KilledOnBaseBy = b.KilledBy
+			_, inChangedFile := changed[m.Site.File.Pkg.Path][b.KilledBy]
+			m.KillerFileUnchanged = !inChangedFile
 		}
 		// The base's kills that still hold are only there to be checked;
 		// a --diff report never had them.

@@ -226,6 +226,31 @@ func (p *plan) changedTests() (map[string][]string, error) {
 	return out, nil
 }
 
+// changedFileTests are, by import path, the tests and examples the
+// modified, deleted or renamed base test files of each compared package
+// declare.
+func (p *plan) changedFileTests() (map[string]map[string]struct{}, error) {
+	out := map[string]map[string]struct{}{}
+	for _, pk := range p.pkgs {
+		names := map[string]struct{}{}
+		for _, c := range p.restore {
+			if c.Added || path.Dir(c.Path) != pk.dir || !strings.HasSuffix(c.Path, "_test.go") {
+				continue
+			}
+			base, err := p.branch.BaseFile(c.Path)
+			if err != nil {
+				return nil, err
+			}
+			declared, _ := testDecls(c.Path, base.Data)
+			for _, name := range declared {
+				names[name] = struct{}{}
+			}
+		}
+		out[pk.importPath] = names
+	}
+	return out, nil
+}
+
 // testDecls are the Test, Fuzz and Example functions a test file declares,
 // and whether it declares nothing else but imports and benchmarks. A file
 // that doesn't parse, such as a symlink's target, declares something else.
@@ -235,23 +260,24 @@ func testDecls(name string, src []byte) ([]string, bool) {
 		return nil, false
 	}
 	var names []string
+	onlyTests := true
 	for _, decl := range f.Decls {
 		switch d := decl.(type) {
 		case *ast.GenDecl:
 			if d.Tok != token.IMPORT {
-				return nil, false
+				onlyTests = false
 			}
 		case *ast.FuncDecl:
 			kind := testKind(d.Name.Name)
-			if d.Recv != nil || kind == "" || d.Name.Name == "TestMain" {
-				return nil, false
-			}
-			if kind != "Benchmark" {
+			switch {
+			case d.Recv != nil || kind == "" || d.Name.Name == "TestMain":
+				onlyTests = false
+			case kind != "Benchmark":
 				names = append(names, d.Name.Name)
 			}
 		}
 	}
-	return names, true
+	return names, onlyTests
 }
 
 // testKind is the go test prefix a function name has (Test, Fuzz, Example

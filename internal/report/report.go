@@ -2,10 +2,13 @@
 package report
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -38,7 +41,7 @@ func Text(w io.Writer, r *engine.Report) {
 		}
 		return false
 	})
-	for _, m := range attention {
+	writeMutant := func(m *mutation.Mutant) {
 		pos := m.Site.Position()
 		fmt.Fprintf(w, "%-11s %s:%d:%d %s\n", m.Status, m.Site.File.Rel, pos.Line, pos.Column, m.Operator)
 		fmt.Fprintf(w, "            id: %s\n", m.StableID)
@@ -56,6 +59,41 @@ func Text(w io.Writer, r *engine.Report) {
 		}
 		if m.Reason != "" && m.Status != mutation.NotCovered {
 			fmt.Fprintf(w, "            %s\n", m.Reason)
+		}
+	}
+	type killer struct {
+		pkg, test string
+	}
+	weakened := map[killer][]*mutation.Mutant{}
+	for _, m := range attention {
+		if m.Status != mutation.Weakened {
+			writeMutant(m)
+			continue
+		}
+		k := killer{pkg: m.Site.File.Pkg.Path, test: m.KilledOnBaseBy}
+		weakened[k] = append(weakened[k], m)
+	}
+	// One header per base test whose kills were lost, the most first: many
+	// losses to one test usually share one cause.
+	killers := slices.SortedFunc(maps.Keys(weakened), func(a, b killer) int {
+		if n := len(weakened[b]) - len(weakened[a]); n != 0 {
+			return n
+		}
+		return cmp.Or(strings.Compare(a.test, b.test), strings.Compare(a.pkg, b.pkg))
+	})
+	for _, k := range killers {
+		ms := weakened[k]
+		noun := "mutants"
+		if len(ms) == 1 {
+			noun = "mutant"
+		}
+		fmt.Fprintf(w, "Killed on the base by %s (%s), %d %s", k.test, k.pkg, len(ms), noun)
+		if ms[0].KillerFileUnchanged {
+			fmt.Fprint(w, "; its file is unchanged, so what changed is shared test code: helpers, TestMain or testdata")
+		}
+		fmt.Fprintln(w, ":")
+		for _, m := range ms {
+			writeMutant(m)
 		}
 	}
 	if len(attention) > 0 {
@@ -226,27 +264,28 @@ type jsonStageOne struct {
 }
 
 type jsonMutant struct {
-	ID              string   `json:"id"`
-	Status          string   `json:"status"`
-	Type            string   `json:"type"`
-	Package         string   `json:"package"`
-	File            string   `json:"file"`
-	Function        string   `json:"function"`
-	Line            int      `json:"line"`
-	Column          int      `json:"column"`
-	Original        string   `json:"original"`
-	Mutated         string   `json:"mutated"`
-	Engine          string   `json:"engine,omitempty"`
-	Form            string   `json:"form,omitempty"`
-	TestsReached    []string `json:"tests_reached,omitempty"`
-	TestsRun        []string `json:"tests_run,omitempty"`
-	KilledBy        string   `json:"killed_by,omitempty"`
-	Reason          string   `json:"reason,omitempty"`
-	DurationSeconds float64  `json:"duration_seconds,omitempty"`
-	Gap             string   `json:"gap,omitempty"`
-	Hint            string   `json:"hint,omitempty"`
-	InfectedBy      []string `json:"infected_by,omitempty"`
-	KilledOnBaseBy  string   `json:"killed_on_base_by,omitempty"`
+	ID                  string   `json:"id"`
+	Status              string   `json:"status"`
+	Type                string   `json:"type"`
+	Package             string   `json:"package"`
+	File                string   `json:"file"`
+	Function            string   `json:"function"`
+	Line                int      `json:"line"`
+	Column              int      `json:"column"`
+	Original            string   `json:"original"`
+	Mutated             string   `json:"mutated"`
+	Engine              string   `json:"engine,omitempty"`
+	Form                string   `json:"form,omitempty"`
+	TestsReached        []string `json:"tests_reached,omitempty"`
+	TestsRun            []string `json:"tests_run,omitempty"`
+	KilledBy            string   `json:"killed_by,omitempty"`
+	Reason              string   `json:"reason,omitempty"`
+	DurationSeconds     float64  `json:"duration_seconds,omitempty"`
+	Gap                 string   `json:"gap,omitempty"`
+	Hint                string   `json:"hint,omitempty"`
+	InfectedBy          []string `json:"infected_by,omitempty"`
+	KilledOnBaseBy      string   `json:"killed_on_base_by,omitempty"`
+	KillerFileUnchanged bool     `json:"killer_file_unchanged,omitempty"`
 }
 
 // JSON writes every mutant, for agents and scripts.
@@ -288,27 +327,28 @@ func JSON(path string, r *engine.Report) error {
 		pos := m.Site.Position()
 		out.Counts[m.Status.String()]++
 		out.Mutants = append(out.Mutants, jsonMutant{
-			ID:              m.StableID,
-			Status:          m.Status.String(),
-			Type:            m.Operator.String(),
-			Package:         m.Site.File.Pkg.Path,
-			File:            m.Site.File.Rel,
-			Function:        m.Site.Func,
-			Line:            pos.Line,
-			Column:          pos.Column,
-			Original:        m.Original(),
-			Mutated:         m.Mutated(),
-			Engine:          string(m.Engine),
-			Form:            m.Form,
-			TestsReached:    r.Reached[m.StableID],
-			TestsRun:        m.TestsRun,
-			KilledBy:        m.KilledBy,
-			Reason:          m.Reason,
-			DurationSeconds: m.Duration.Seconds(),
-			Gap:             string(m.Gap),
-			Hint:            m.Hint,
-			InfectedBy:      m.InfectedBy,
-			KilledOnBaseBy:  m.KilledOnBaseBy,
+			ID:                  m.StableID,
+			Status:              m.Status.String(),
+			Type:                m.Operator.String(),
+			Package:             m.Site.File.Pkg.Path,
+			File:                m.Site.File.Rel,
+			Function:            m.Site.Func,
+			Line:                pos.Line,
+			Column:              pos.Column,
+			Original:            m.Original(),
+			Mutated:             m.Mutated(),
+			Engine:              string(m.Engine),
+			Form:                m.Form,
+			TestsReached:        r.Reached[m.StableID],
+			TestsRun:            m.TestsRun,
+			KilledBy:            m.KilledBy,
+			Reason:              m.Reason,
+			DurationSeconds:     m.Duration.Seconds(),
+			Gap:                 string(m.Gap),
+			Hint:                m.Hint,
+			InfectedBy:          m.InfectedBy,
+			KilledOnBaseBy:      m.KilledOnBaseBy,
+			KillerFileUnchanged: m.KillerFileUnchanged,
 		})
 	}
 	data, err := json.MarshalIndent(out, "", "  ")

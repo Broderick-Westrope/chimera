@@ -124,3 +124,29 @@ func TestWeakenedCountsAsASurvivor(t *testing.T) {
 		}
 	}
 }
+
+// TestWeakenedIsGroupedByKiller checks WEAKENED mutants are listed under
+// one header per base test that killed them, the largest group first, and
+// that a header says when the killer's own file is unchanged.
+func TestWeakenedIsGroupedByKiller(t *testing.T) {
+	rep := gapReport(t)
+	rep.Ratchet = &engine.Ratchet{}
+	for i, killer := range []string{"TestShared", "TestLess", "TestShared"} {
+		m := rep.Mutants[i]
+		m.Status = mutation.Weakened
+		m.KilledOnBaseBy = killer
+		m.KillerFileUnchanged = killer == "TestShared"
+	}
+	var b strings.Builder
+	report.Text(&b, rep)
+	got := b.String()
+	shared := strings.Index(got, "Killed on the base by TestShared (example.com/m/p), 2 mutants; its file is unchanged, so what changed is shared test code: helpers, TestMain or testdata:\n")
+	less := strings.Index(got, "Killed on the base by TestLess (example.com/m/p), 1 mutant:\n")
+	if shared < 0 || less < 0 || shared > less {
+		t.Fatalf("want the TestShared group, then the TestLess one:\n%s", got)
+	}
+	group := got[shared:less]
+	if strings.Count(group, "\nWEAKENED ") != 2 || !strings.Contains(group, "p/p.go:Add:ARITHMETIC_BASE#1") || !strings.Contains(group, "p/p.go:Less:CONDITIONALS_NEGATION#1") {
+		t.Errorf("the TestShared group doesn't hold its two mutants:\n%s", group)
+	}
+}
