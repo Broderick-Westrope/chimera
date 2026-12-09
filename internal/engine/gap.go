@@ -14,16 +14,7 @@ import (
 // the trace saw of it.
 func (e *engine) classifyGaps() {
 	for _, pr := range e.runs {
-		// logical holds the && and || the schemata rewrote, whose helpers
-		// record what the comparison on their left decided.
-		logical := map[ast.Node]bool{}
-		for _, s := range pr.sites {
-			for _, m := range s.Mutants {
-				if m.Form == "logical" && m.Engine == mutation.EngineSchemata {
-					logical[s.Node] = true
-				}
-			}
-		}
+		logical := logicalSites(pr)
 		for _, s := range pr.sites {
 			for _, m := range s.Mutants {
 				if m.Status != mutation.Lived {
@@ -34,7 +25,7 @@ func (e *engine) classifyGaps() {
 					continue
 				}
 				classify(m, pr.reach[m.ID], pr.facts[m.ID], logical)
-				if m.Gap == mutation.GapAssertion && fromSetup(m, pr.setup[m.ID]) {
+				if m.Gap == mutation.GapAssertion && fromSetup(m, pr.setup[m.ID], logical) {
 					m.Hint = "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant"
 				}
 			}
@@ -43,11 +34,30 @@ func (e *engine) classifyGaps() {
 	e.logUncatchableKills()
 }
 
+// logicalSites are the && and || the schemata rewrote, whose helpers record
+// what the comparison on their left decided.
+func logicalSites(pr *pkgRun) map[ast.Node]bool {
+	out := map[ast.Node]bool{}
+	for _, s := range pr.sites {
+		for _, m := range s.Mutants {
+			if m.Form == "logical" && m.Engine == mutation.EngineSchemata {
+				out[s.Node] = true
+			}
+		}
+	}
+	return out
+}
+
 // fromSetup reports whether package setup alone already made the
 // difference the gap's hint would credit to tests.
-func fromSetup(m *mutation.Mutant, setup testFacts) bool {
+func fromSetup(m *mutation.Mutant, setup testFacts, logical map[ast.Node]bool) bool {
 	if m.Operator == mutation.ConditionalsNegation {
-		return setup&(factTrue|factFalse|factDecidedTrue|factDecidedFalse) != 0
+		if m.Site.Logical == mutation.LogicalLeft {
+			// The comparison helper's own outcomes mean nothing here; only
+			// the && or || saw what it decided.
+			return setup&(factDecidedTrue|factDecidedFalse) != 0
+		}
+		return setup&(factTrue|factFalse) != 0
 	}
 	return setup&factInfected != 0
 }
@@ -60,9 +70,10 @@ func fromSetup(m *mutation.Mutant, setup testFacts) bool {
 func (e *engine) logUncatchableKills() {
 	var ids []string
 	for _, pr := range e.runs {
+		logical := logicalSites(pr)
 		for _, s := range pr.sites {
 			for _, m := range s.Mutants {
-				if m.Status != mutation.Killed || m.Engine != mutation.EngineSchemata || !uncatchable(m, pr.reach[m.ID], pr.facts[m.ID]) {
+				if m.Status != mutation.Killed || m.Engine != mutation.EngineSchemata || !uncatchable(m, pr.reach[m.ID], pr.facts[m.ID], logical) {
 					continue
 				}
 				ids = append(ids, m.StableID)
@@ -78,7 +89,7 @@ func (e *engine) logUncatchableKills() {
 }
 
 // uncatchable reports whether the trace saw nothing that could kill m.
-func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFacts) bool {
+func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFacts, logical map[ast.Node]bool) bool {
 	var all testFacts
 	for _, t := range reached {
 		all |= facts[t]
@@ -87,7 +98,7 @@ func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFact
 	case m.Operator == mutation.ConditionalsNegation:
 		// A flip always changes the decision unless the right operand of
 		// an && or || hid it every time.
-		return m.Site.Logical == mutation.LogicalLeft && all&(factDecidedTrue|factDecidedFalse|factUndecidable) == 0
+		return m.Site.Logical == mutation.LogicalLeft && logical[m.Site.LogicalParent] && all&(factDecidedTrue|factDecidedFalse|factUndecidable) == 0
 	case m.Form == "branch", m.Form == "stmt-if":
 		return false
 	}

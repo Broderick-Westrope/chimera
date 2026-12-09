@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
@@ -92,20 +93,25 @@ func TestFixtureEnginesAgree(t *testing.T) {
 // TestFixtureGaps checks what the trace says let each surviving mutant
 // live.
 func TestFixtureGaps(t *testing.T) {
+	var log strings.Builder
 	dir, err := filepath.Abs("../../testdata/fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
 	rep, err := engine.Run(context.Background(), engine.Config{
 		Dir:      dir,
-		Patterns: []string{"./gaps", "./setup"},
+		Patterns: []string{"./gaps", "./setup", "./setupmain"},
 		NoCache:  true,
+		Log:      &log,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rep.Warnings) > 0 {
 		t.Errorf("warnings: %v", rep.Warnings)
+	}
+	if !strings.Contains(log.String(), "chimera: 0 killed mutants had no traced execution that could kill them\n") {
+		t.Errorf("the trace missed a kill:\n%s", log.String())
 	}
 	type want struct {
 		status     mutation.Status
@@ -114,21 +120,33 @@ func TestFixtureGaps(t *testing.T) {
 		infectedBy []string
 	}
 	cases := map[string]want{
-		"gaps/gaps.go:Over:CONDITIONALS_BOUNDARY#1":    {mutation.Lived, mutation.GapInput, "no test runs this with `x` equal to `limit`: add one, or the code behaves the same there", nil},
-		"gaps/gaps.go:Over:CONDITIONALS_NEGATION#1":    {mutation.Killed, "", "", nil},
-		"gaps/gaps.go:Scale:ARITHMETIC_BASE#1":         {mutation.Lived, mutation.GapAssertion, "TestScale changed this value and passed: assert on what it affects, or the code is redundant", []string{"TestScale"}},
-		"gaps/gaps.go:Name:CONDITIONALS_NEGATION#1":    {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` true: add one, or the code behaves the same there", nil},
-		"gaps/gaps.go:Sign:CONDITIONALS_NEGATION#1":    {mutation.Lived, mutation.GapAssertion, "TestSign ran this with `x == 0` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", []string{"TestSign"}},
-		"gaps/gaps.go:Flip:INVERT_NEGATIVES#1":         {mutation.Lived, mutation.GapUnknown, "", nil},
-		"gaps/gaps.go:Times:ARITHMETIC_BASE#1":         {mutation.Killed, "", "", nil},
-		"setup/setup.go:build:ARITHMETIC_BASE#1":       {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", []string{"TestTable"}},
-		"gaps/gaps.go:Guard:CONDITIONALS_NEGATION#1":   {mutation.Lived, mutation.GapInput, "no test runs this with `ok` true: add one, or the code behaves the same there", nil},
-		"gaps/gaps.go:Guard:INVERT_LOGICAL#1":          {mutation.Killed, "", "", nil},
-		"gaps/gaps.go:Pair:INVERT_LOGICAL#1":           {mutation.Lived, mutation.GapUnknown, "no test runs this with `a` true and `b` false: add one, or the code behaves the same there", nil},
-		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#1":   {mutation.Lived, mutation.GapUnknown, "", nil},
-		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#2":   {mutation.Lived, mutation.GapUnknown, "", nil},
-		"gaps/gaps.go:Inverse:CONDITIONALS_NEGATION#1": {mutation.Lived, mutation.GapInput, "no test runs this with `a == b` true and `ok` true: add one, or the code behaves the same there", nil},
-		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#3":   {mutation.Lived, mutation.GapInput, "no test runs this with `c > 0` false: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Over:CONDITIONALS_BOUNDARY#1":        {mutation.Lived, mutation.GapInput, "no test runs this with `x` equal to `limit`: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Over:CONDITIONALS_NEGATION#1":        {mutation.Killed, "", "", nil},
+		"gaps/gaps.go:Scale:ARITHMETIC_BASE#1":             {mutation.Lived, mutation.GapAssertion, "TestScale changed this value and passed: assert on what it affects, or the code is redundant", []string{"TestScale"}},
+		"gaps/gaps.go:Name:CONDITIONALS_NEGATION#1":        {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` true: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Sign:CONDITIONALS_NEGATION#1":        {mutation.Lived, mutation.GapAssertion, "TestSign ran this with `x == 0` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", []string{"TestSign"}},
+		"gaps/gaps.go:Flip:INVERT_NEGATIVES#1":             {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Times:ARITHMETIC_BASE#1":             {mutation.Killed, "", "", nil},
+		"setup/setup.go:build:ARITHMETIC_BASE#1":           {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", []string{"TestTable"}},
+		"gaps/gaps.go:Any:CONDITIONALS_NEGATION#1":         {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` true and `ok` false: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Any:INVERT_LOGICAL#1":                {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` false and `ok` true: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Gate:CONDITIONALS_NEGATION#1":        {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Both3:INVERT_LOGICAL#1":              {mutation.Lived, mutation.GapAssertion, "TestBoth3 changed this value and passed: assert on what it affects, or the code is redundant", []string{"TestBoth3"}},
+		"gaps/gaps.go:Loop:INVERT_LOOPCTRL#1":              {mutation.Lived, mutation.GapAssertion, "TestLoop ran this and passed with `continue` in effect: assert on what it affects, or the code is redundant", []string{"TestLoop"}},
+		"gaps/gaps.go:Loop:INCREMENT_DECREMENT#1":          {mutation.Lived, mutation.GapAssertion, "TestLoop ran this and passed with `--` in effect: assert on what it affects, or the code is redundant", []string{"TestLoop"}},
+		"gaps/gaps.go:Bump:INCREMENT_DECREMENT#1":          {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Acc:INVERT_ASSIGNMENTS#1":            {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Acc:REMOVE_SELF_ASSIGNMENTS#1":       {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Mask2:INVERT_BITWISE#1":              {mutation.Lived, mutation.GapInput, "no test runs this where `a & b` and `a | b` give different values: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Sh:INVERT_BITWISE#1":                 {mutation.Lived, mutation.GapInput, "no test runs this where `x << n` and `x >> n` give different values: add one, or the code behaves the same there", nil},
+		"setupmain/setupmain.go:Prepare:ARITHMETIC_BASE#1": {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", []string{"TestNothing"}},
+		"gaps/gaps.go:Guard:CONDITIONALS_NEGATION#1":       {mutation.Lived, mutation.GapInput, "no test runs this with `ok` true: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Guard:INVERT_LOGICAL#1":              {mutation.Killed, "", "", nil},
+		"gaps/gaps.go:Pair:INVERT_LOGICAL#1":               {mutation.Lived, mutation.GapUnknown, "no test runs this with `a` true and `b` false: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#1":       {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#2":       {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Inverse:CONDITIONALS_NEGATION#1":     {mutation.Lived, mutation.GapInput, "no test runs this with `a == b` true and `ok` true: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Chain:CONDITIONALS_NEGATION#3":       {mutation.Lived, mutation.GapInput, "no test runs this with `c > 0` false: add one, or the code behaves the same there", nil},
 	}
 	byID := map[string]*mutation.Mutant{}
 	for _, m := range rep.Mutants {

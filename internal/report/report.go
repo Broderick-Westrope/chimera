@@ -44,10 +44,11 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "            id: %s\n", m.StableID)
 		fmt.Fprintf(w, "            - %s\n", strings.TrimSpace(m.Original()))
 		fmt.Fprintf(w, "            + %s\n", strings.TrimSpace(m.Mutated()))
+		if len(m.TestsRun) > 0 && m.Status == mutation.Lived {
+			fmt.Fprintf(w, "            reached by %s\n", summarise(m.TestsRun, 5))
+		}
 		if m.Status == mutation.Lived && m.Hint != "" {
 			fmt.Fprintf(w, "            %s gap: %s\n", m.Gap, m.Hint)
-		} else if len(m.TestsRun) > 0 && m.Status == mutation.Lived {
-			fmt.Fprintf(w, "            reached by %s\n", summarise(m.TestsRun, 5))
 		}
 		if m.Reason != "" && m.Status != mutation.NotCovered {
 			fmt.Fprintf(w, "            %s\n", m.Reason)
@@ -74,13 +75,21 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "Mutator coverage: %.2f%%\n", 100*float64(judged)/float64(runnable))
 	}
 	if gaps := gapCounts(r.Mutants); len(gaps) > 0 {
-		var parts []string
-		for _, g := range []mutation.Gap{mutation.GapInput, mutation.GapAssertion, mutation.GapUnknown} {
-			if n := gaps[g]; n > 0 {
-				parts = append(parts, fmt.Sprintf("%s %d", g, n))
-			}
+		fmt.Fprintln(w, "Lived by gap:")
+		ops := make([]string, 0, len(gaps))
+		for op := range gaps {
+			ops = append(ops, op)
 		}
-		fmt.Fprintf(w, "Lived by gap: %s\n", strings.Join(parts, ", "))
+		sort.Strings(ops)
+		for _, op := range ops {
+			var parts []string
+			for _, g := range []mutation.Gap{mutation.GapInput, mutation.GapAssertion, mutation.GapUnknown} {
+				if n := gaps[op][g]; n > 0 {
+					parts = append(parts, fmt.Sprintf("%s %d", g, n))
+				}
+			}
+			fmt.Fprintf(w, "  %-24s %s\n", op, strings.Join(parts, ", "))
+		}
 	}
 	fmt.Fprintf(w, "Engines: %d schemata, %d classic\n", engines[mutation.EngineSchemata], engines[mutation.EngineClassic])
 	if r.StageOneTried > 0 {
@@ -100,13 +109,18 @@ func Text(w io.Writer, r *engine.Report) {
 	fmt.Fprintf(w, "Time: %s on %d workers (%s)\n", r.Total.Round(time.Millisecond), r.Workers, strings.Join(phases, ", "))
 }
 
-// gapCounts counts LIVED mutants by gap.
-func gapCounts(ms []*mutation.Mutant) map[mutation.Gap]int {
-	out := map[mutation.Gap]int{}
+// gapCounts counts LIVED mutants by operator and gap.
+func gapCounts(ms []*mutation.Mutant) map[string]map[mutation.Gap]int {
+	out := map[string]map[mutation.Gap]int{}
 	for _, m := range ms {
-		if m.Status == mutation.Lived && m.Gap != "" {
-			out[m.Gap]++
+		if m.Status != mutation.Lived || m.Gap == "" {
+			continue
 		}
+		op := m.Operator.String()
+		if out[op] == nil {
+			out[op] = map[mutation.Gap]int{}
+		}
+		out[op][m.Gap]++
 	}
 	return out
 }

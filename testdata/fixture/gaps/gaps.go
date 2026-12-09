@@ -41,3 +41,45 @@ func Chain(a, b, c int) bool { return a > 0 && b > 0 && c > 0 }
 
 // Inverse's comparison sits under a ! on the left of &&.
 func Inverse(a, b int, ok bool) bool { return !(a == b) && ok }
+
+// Any's comparison on the left of || only decides when ok is false.
+func Any(p *int, ok bool) bool { return p == nil || ok }
+
+// Gate's tests decide its comparison once and short-circuit it once.
+func Gate(a, b int, ok bool) bool { return a == b && ok }
+
+// Both3's test changes the result of && to || and ignores it.
+func Both3(a, b bool) bool { return a && b }
+
+// Loop's break and increment run in a test that checks nothing.
+func Loop(xs []int) int {
+	n := 0
+	for _, x := range xs {
+		if x > 5 {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// Bump increments a float in a statement the guard can't see into.
+func Bump(f float64) float64 {
+	f++
+	return f
+}
+
+// Acc's += is a statement the guard can't see into.
+func Acc(xs []int) int {
+	t := 0
+	for _, x := range xs {
+		t += x
+	}
+	return t
+}
+
+// Mask2 is only tested with equal operands, where & and | agree.
+func Mask2(a, b uint8) uint8 { return a & b }
+
+// Sh is only tested shifting zero.
+func Sh(x, n uint) uint { return x << n }

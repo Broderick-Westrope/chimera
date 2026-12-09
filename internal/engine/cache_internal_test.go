@@ -26,6 +26,7 @@ func TestReachFor(t *testing.T) {
 			Tests:     []string{"TestA", "TestB"},
 			Durations: map[string]int64{"TestA": 5, "TestB": 7},
 			Reached:   map[string][]string{"m": {"TestA"}},
+			Facts:     map[string]map[string]string{"m": {"TestA": "it"}},
 		}}}
 		return pkg, lr
 	}
@@ -33,7 +34,7 @@ func TestReachFor(t *testing.T) {
 	t.Run("unchanged reuses reach", func(t *testing.T) {
 		pkg, lr := setup(t)
 		got, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB"})
-		if !ok || got.reached["TestA"] != 5*time.Millisecond || len(got.retrace) != 0 {
+		if !ok || got.reached["TestA"] != 5*time.Millisecond || len(got.retrace) != 0 || got.facts["TestA"] != factInfected|factTrue {
 			t.Fatalf("got %+v, %v", got, ok)
 		}
 	})
@@ -63,6 +64,13 @@ func TestReachFor(t *testing.T) {
 		pkg, lr := setup(t)
 		if _, ok := lr.reachFor(pkg, "other", []string{"TestA", "TestB"}); ok {
 			t.Fatal("answered for a mutant the last run didn't judge")
+		}
+	})
+	t.Run("a cache from before facts can't explain survivors", func(t *testing.T) {
+		pkg, lr := setup(t)
+		lr.Packages[pkg.Path].Facts = nil
+		if _, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB"}); ok {
+			t.Fatal("reused reach with no facts to classify it by")
 		}
 	})
 }

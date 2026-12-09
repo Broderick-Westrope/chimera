@@ -120,7 +120,8 @@ func _chimeraFact(kind, id int) {
 		return
 	}
 	bit := uint32(1) << (uint(id) % 32)
-	if _chimeraatomic.OrUint32(&_chimeraFacts[kind][id/32], bit)&bit != 0 {
+	word := &_chimeraFacts[kind][id/32]
+	if _chimeraatomic.LoadUint32(word)&bit != 0 || _chimeraatomic.OrUint32(word, bit)&bit != 0 {
 		return
 	}
 	line := append(make([]byte, 0, 14), "iutfTF"[kind], ' ')

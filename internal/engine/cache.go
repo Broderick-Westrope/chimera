@@ -35,7 +35,8 @@ type cachedPackage struct {
 	Reached map[string][]string `json:"reached"`
 	// Facts are what each reaching test's trace saw of a mutant besides
 	// reach, in the runtime's letters (schemata.FactKinds).
-	Facts map[string]map[string]string `json:"facts,omitempty"`
+	// A cache written before facts existed has none, and can't answer.
+	Facts map[string]map[string]string `json:"facts"`
 }
 
 func cachePath(moduleDir string) (string, error) {
@@ -128,7 +129,7 @@ func (lr *lastRun) reachFor(pkg *mutation.Package, stableID string, current []st
 		return cachedReach{}, false
 	}
 	reached, known := cp.Reached[stableID]
-	if !known {
+	if !known || cp.Facts == nil {
 		return cachedReach{}, false
 	}
 	now := hashFiles(pkg.Dir)
