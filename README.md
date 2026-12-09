@@ -30,4 +30,5 @@ It exits 1 when any mutant is LIVED, NOT COVERED or FLAKY, so it can gate CI. `c
 
 - Tests that start child processes pass their environment on; a child given a fresh `cmd.Env` runs unmutated code.
 - Chimera must be built with a Go toolchain at least as new as the module it tests.
+- `--diff` reads `git diff`, so files git doesn't track yet aren't in scope.
 - Unix only (process groups).
