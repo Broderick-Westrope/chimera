@@ -34,9 +34,64 @@ func (e *engine) classifyGaps() {
 					continue
 				}
 				classify(m, pr.reach[m.ID], pr.facts[m.ID], logical)
+				if m.Gap == mutation.GapAssertion && fromSetup(m, pr.setup[m.ID]) {
+					m.Hint = "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant"
+				}
 			}
 		}
 	}
+	e.logUncatchableKills()
+}
+
+// fromSetup reports whether package setup alone already made the
+// difference the gap's hint would credit to tests.
+func fromSetup(m *mutation.Mutant, setup testFacts) bool {
+	if m.Operator == mutation.ConditionalsNegation {
+		return setup&(factTrue|factFalse|factDecidedTrue|factDecidedFalse) != 0
+	}
+	return setup&factInfected != 0
+}
+
+// logUncatchableKills counts KILLED mutants the trace said no test could
+// kill: no execution changed the value, and none was undecidable. A count
+// above zero means the trace missed executions judging saw, such as tests
+// sharing state when run together, so skipping such mutants would be
+// unsound.
+func (e *engine) logUncatchableKills() {
+	var ids []string
+	for _, pr := range e.runs {
+		for _, s := range pr.sites {
+			for _, m := range s.Mutants {
+				if m.Status != mutation.Killed || m.Engine != mutation.EngineSchemata || !uncatchable(m, pr.reach[m.ID], pr.facts[m.ID]) {
+					continue
+				}
+				ids = append(ids, m.StableID)
+			}
+		}
+	}
+	slices.Sort(ids)
+	fmt.Fprintf(e.log, "chimera: %d killed mutants had no traced execution that could kill them", len(ids))
+	if len(ids) > 0 {
+		fmt.Fprintf(e.log, ": %s", tests(ids))
+	}
+	fmt.Fprintln(e.log)
+}
+
+// uncatchable reports whether the trace saw nothing that could kill m.
+func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFacts) bool {
+	var all testFacts
+	for _, t := range reached {
+		all |= facts[t]
+	}
+	switch {
+	case m.Operator == mutation.ConditionalsNegation:
+		// A flip always changes the decision unless the right operand of
+		// an && or || hid it every time.
+		return m.Site.Logical == mutation.LogicalLeft && all&(factDecidedTrue|factDecidedFalse|factUndecidable) == 0
+	case m.Form == "branch", m.Form == "stmt-if":
+		return false
+	}
+	return all&(factInfected|factUndecidable) == 0
 }
 
 // classify sets m's gap, hint and infecting tests from the tests that

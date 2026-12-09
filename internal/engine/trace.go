@@ -79,6 +79,7 @@ func (e *engine) trace(ctx context.Context) error {
 		pr.duration = map[string]time.Duration{}
 		pr.traced = map[string]bool{}
 		pr.facts = map[int]map[string]testFacts{}
+		pr.setup = map[int]testFacts{}
 		if !pr.hasTests {
 			continue
 		}
@@ -95,6 +96,17 @@ func (e *engine) trace(ctx context.Context) error {
 
 	var mu sync.Mutex
 	var fns []func()
+	for i, pr := range e.runs {
+		if !pr.hasTests {
+			continue
+		}
+		fns = append(fns, func() {
+			facts := e.traceSetup(ctx, pr, i)
+			mu.Lock()
+			defer mu.Unlock()
+			pr.setup = facts
+		})
+	}
 	for i, j := range jobs {
 		fns = append(fns, func() {
 			tr := e.traceTest(ctx, j.pr, j.test, i)
@@ -153,6 +165,18 @@ func (e *engine) traceTest(ctx context.Context, pr *pkgRun, test string, n int) 
 	}
 	ids, facts := readTrace(file)
 	return traceResult{res: res, ids: ids, facts: facts}
+}
+
+// traceSetup runs the package's setup, init and TestMain, with no tests,
+// to learn which facts every test's trace inherits from it. The binary warns
+// that it ran no tests, which here is the point, so the result is ignored.
+func (e *engine) traceSetup(ctx context.Context, pr *pkgRun, n int) map[int]testFacts {
+	file := filepath.Join(e.tmp, fmt.Sprintf("setup-%d-%d", n, time.Now().UnixNano()))
+	defer os.Remove(file)
+	env := append([]string{schemata.EnvTrace + "=" + file}, e.procEnv...)
+	gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, env, pr.bin, "-test.run=^$", "-test.count=1")
+	_, facts := readTrace(file)
+	return facts
 }
 
 // readTrace reads a trace file: a bare ID for each mutant reached, and

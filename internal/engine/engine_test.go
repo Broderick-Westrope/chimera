@@ -98,7 +98,7 @@ func TestFixtureGaps(t *testing.T) {
 	}
 	rep, err := engine.Run(context.Background(), engine.Config{
 		Dir:      dir,
-		Patterns: []string{"./gaps"},
+		Patterns: []string{"./gaps", "./setup"},
 		NoCache:  true,
 	})
 	if err != nil {
@@ -121,6 +121,7 @@ func TestFixtureGaps(t *testing.T) {
 		"gaps/gaps.go:Sign:CONDITIONALS_NEGATION#1":    {mutation.Lived, mutation.GapAssertion, "TestSign ran this with `x == 0` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", []string{"TestSign"}},
 		"gaps/gaps.go:Flip:INVERT_NEGATIVES#1":         {mutation.Lived, mutation.GapUnknown, "", nil},
 		"gaps/gaps.go:Times:ARITHMETIC_BASE#1":         {mutation.Killed, "", "", nil},
+		"setup/setup.go:build:ARITHMETIC_BASE#1":       {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", []string{"TestTable"}},
 		"gaps/gaps.go:Guard:CONDITIONALS_NEGATION#1":   {mutation.Lived, mutation.GapInput, "no test runs this with `ok` true: add one, or the code behaves the same there", nil},
 		"gaps/gaps.go:Guard:INVERT_LOGICAL#1":          {mutation.Killed, "", "", nil},
 		"gaps/gaps.go:Pair:INVERT_LOGICAL#1":           {mutation.Lived, mutation.GapUnknown, "no test runs this with `a` true and `b` false: add one, or the code behaves the same there", nil},
