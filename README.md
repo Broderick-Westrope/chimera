@@ -47,6 +47,8 @@ An equivalent mutant can land in either gap, which is why every hint ends by all
 
 ## Catching weakened tests
 
+`--ratchet` is experimental. On Anvil's `internal/agent` it took over an hour on a branch that changed shared test helpers, since every base test then counts as changed, and on a UI branch whose base tests no longer compiled against the branch it compared nothing.
+
 A `--diff` gate only looks at mutants on changed lines, so it can be passed by loosening a test somewhere else: deleting an assertion or a table row, adding `t.Skip`, tagging a test file out of the build, or truncating a golden file. `--ratchet` checks that the branch's tests still kill every mutant the base's tests kill:
 
 ```text
