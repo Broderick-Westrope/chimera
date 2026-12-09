@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -478,6 +480,50 @@ func TestRatchetAndFailToPassShareTheCopy(t *testing.T) {
 	}
 	if m := mutant(t, again, "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened {
 		t.Errorf("after the fail-to-pass check, Add's mutant is %s, want WEAKENED", m.Status)
+	}
+}
+
+// TestFailToPassCacheProgLeavesAnEmptyUserCacheEmpty runs the check
+// through the cache program against an empty user cache, and checks none of
+// its go commands or test processes added to it.
+func TestFailToPassCacheProgLeavesAnEmptyUserCacheEmpty(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the standard library from an empty cache")
+	}
+	exe := filepath.Join(t.TempDir(), "chimera")
+	out, err := exec.Command("go", "build", "-o", exe, "../../cmd/chimera").CombinedOutput()
+	if err != nil {
+		t.Fatalf("build chimera: %v\n%s", err, out)
+	}
+	userCache := t.TempDir()
+	t.Setenv("GOCACHE", userCache)
+	t.Setenv("GOCACHEPROG", "")
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/large_test.go", largeTest)
+	write(t, repo, "integration/clamp_test.go", "package integration_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/f2p/clamp\"\n)\n\nfunc TestClampsLarge(t *testing.T) {\n\tif got := clamp.Clamp(20); got != 10 {\n\t\tt.Errorf(\"Clamp(20) = %d, want 10\", got)\n\t}\n}\n")
+	commit(t, repo)
+	cfg := engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2, CacheProg: "'" + exe + "' cacheprog"}
+	rep, err := engine.Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep); err != nil {
+		t.Fatal(err)
+	}
+	if got := regressionTests(rep.FailToPass, "example.com/f2p/clamp"); !slices.Equal(got, []string{"TestLarge"}) {
+		t.Errorf("regression tests = %v, want [TestLarge]", got)
+	}
+	err = filepath.WalkDir(userCache, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() == "README" || d.Name() == "trim.txt" {
+			return err
+		}
+		rel, _ := filepath.Rel(userCache, path)
+		t.Errorf("a go command added %s to the user's cache", rel)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
