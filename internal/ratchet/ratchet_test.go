@@ -482,6 +482,47 @@ func TestGivenBackFileGetsTheBranchsHelpers(t *testing.T) {
 	}
 }
 
+// TestPackageThatNeverCompilesIsNotCompared moves a function the base's
+// unchanged test uses into a test file the branch adds, which the copy
+// doesn't have, so no give-back can make the base's tests compile.
+func TestPackageThatNeverCompilesIsNotCompared(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine")
+	}
+	repo := newRepo(t)
+	replace(t, repo, "moved/moved.go", "// Helper returns two.\nfunc Helper() int { return 2 }\n\n", "")
+	write(t, repo, "moved/helpers_test.go", "package moved\n\nfunc Helper() int { return 2 }\n")
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	if want := []string{"example.com/ratchet/moved"}; !slices.Equal(rep.Ratchet.PackagesNotCompared, want) {
+		t.Errorf("packages not compared = %v, want %v", rep.Ratchet.PackagesNotCompared, want)
+	}
+	if len(rep.Ratchet.Packages) > 0 {
+		t.Errorf("packages compared = %v, want none", rep.Ratchet.Packages)
+	}
+	wantWarning(t, rep, "ratchet: the base's tests of example.com/ratchet/moved don't compile against the branch's code, so none were compared")
+	var text strings.Builder
+	report.Text(&text, rep)
+	if want := "Packages whose base tests don't compile against the branch, so weren't compared:\n  example.com/ratchet/moved\n"; !strings.Contains(text.String(), want) {
+		t.Errorf("the report doesn't list the package:\n%s", text.String())
+	}
+}
+
+// TestNestedModuleIsCompared puts the module below the git toplevel.
+func TestNestedModuleIsCompared(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	top := newRepoIn(t, "tools/mod")
+	repo := filepath.Join(top, "tools", "mod")
+	replace(t, repo, "add/add_test.go", "got != 5", "got > 5")
+	commit(t, top)
+	rep := run(t, repo, t.TempDir())
+	if m := mutant(t, rep, "add/add.go:Add:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened || m.KilledOnBaseBy != "TestAdd" {
+		t.Errorf("Add's mutant is %s killed on the base by %q, want WEAKENED by TestAdd", m.Status, m.KilledOnBaseBy)
+	}
+}
+
 func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	repo := newRepo(t)
 	replace(t, repo, "add/add.go", "func Add(a, b int) int { return a + b }\n", "func Add(a, b int) int { return a + b }\n\n// Twice returns x doubled.\nfunc Twice(x int) int { return x * 2 }\n")
@@ -503,7 +544,15 @@ func TestNoTestChangeRunsNoCopy(t *testing.T) {
 // branch is the base, and checks out a feature branch.
 func newRepo(t *testing.T) string {
 	t.Helper()
+	return newRepoIn(t, "")
+}
+
+// newRepoIn is newRepo with the module in sub, below the toplevel it
+// returns.
+func newRepoIn(t *testing.T, sub string) string {
+	t.Helper()
 	repo := filepath.Join(t.TempDir(), "repo")
+	moduleDir := filepath.Join(repo, filepath.FromSlash(sub))
 	err := filepath.WalkDir("testdata/fixture", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -513,13 +562,13 @@ func newRepo(t *testing.T) string {
 			return err
 		}
 		if d.IsDir() {
-			return os.MkdirAll(filepath.Join(repo, rel), 0o755)
+			return os.MkdirAll(filepath.Join(moduleDir, rel), 0o755)
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(filepath.Join(repo, rel), data, 0o644)
+		return os.WriteFile(filepath.Join(moduleDir, rel), data, 0o644)
 	})
 	if err != nil {
 		t.Fatal(err)
