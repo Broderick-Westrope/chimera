@@ -158,6 +158,12 @@ func (p *plan) compareBase(ctx context.Context, cfg engine.Config, cacheDir stri
 	baseCfg.NoCache = true
 	baseCfg.Verify = 0
 	baseCfg.Overhead = false
+	// A kill by an unchanged test still happens on the branch, whose code
+	// is the same, so only the changed tests' kills can be lost.
+	baseCfg.JudgeTests, err = p.changedTests()
+	if err != nil {
+		return nil, nil, err
+	}
 	fmt.Fprintf(log, "chimera: ratchet: running the base's tests of %d packages in %s\n", len(summary.Packages), baseCfg.Dir)
 	base, err := engine.Run(ctx, baseCfg)
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -411,6 +412,73 @@ func TestRunWaitsForTheCopysLock(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(lockPath), "base")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the copy was written while another run held the lock (%v)", err)
 	}
+}
+
+// TestBaseRunJudgesOnlyWithChangedTests weakens the test of a small
+// function in a package whose unchanged test reaches most of its mutants,
+// and checks the base run judges only what the changed test reaches, unless
+// the changed file declares something unchanged tests could use.
+func TestBaseRunJudgesOnlyWithChangedTests(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice per case")
+	}
+	tests := map[string]struct {
+		helper string
+		want   string
+	}{
+		"only tests changed": {
+			want: "chimera: example.com/ratchet/most: judging with 1 of its 2 tests, which reach 1 of its 9 mutants\n",
+		},
+		"a helper in the changed file": {
+			helper: "// shared is a package-level helper.\nvar shared = 1\n\n",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			repo := newRepo(t)
+			write(t, repo, "most/most.go", "package most\n\n// Big mixes its inputs.\nfunc Big(a, b, c int) int {\n\tx := a + b\n\ty := b * c\n\tz := a - c\n\tif x > y {\n\t\tz += x\n\t}\n\treturn z % 7\n}\n\n// Small adds one.\nfunc Small(x int) int { return x + 1 }\n")
+			write(t, repo, "most/big_test.go", "package most\n\nimport \"testing\"\n\nfunc TestBig(t *testing.T) {\n\tfor _, c := range [][4]int{{1, 2, 3, -2}, {5, 1, 1, 3}, {9, 0, 2, 2}} {\n\t\tif got := Big(c[0], c[1], c[2]); got != c[3] {\n\t\t\tt.Errorf(\"Big(%d, %d, %d) = %d, want %d\", c[0], c[1], c[2], got, c[3])\n\t\t}\n\t}\n}\n")
+			write(t, repo, "most/small_test.go", "package most\n\nimport \"testing\"\n\nfunc TestSmall(t *testing.T) {\n\tif got := Small(2); got != 3 {\n\t\tt.Errorf(\"Small(2) = %d, want 3\", got)\n\t}\n}\n")
+			commit(t, repo)
+			git(t, repo, "branch", "-f", "main")
+			replace(t, repo, "most/small_test.go", "if got := Small(2); got != 3 {\n\t\tt.Errorf(\"Small(2) = %d, want 3\", got)\n\t}", "_ = Small(2)")
+			replace(t, repo, "most/small_test.go", "func TestSmall(", tc.helper+"func TestSmall(")
+			commit(t, repo)
+			var log syncBuilder
+			rep, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2, Log: &log}, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m := mutant(t, rep, "most/most.go:Small:ARITHMETIC_BASE#1"); m.Status != mutation.Weakened || m.KilledOnBaseBy != "TestSmall" {
+				t.Errorf("Small's mutant is %s killed on the base by %q, want WEAKENED by TestSmall", m.Status, m.KilledOnBaseBy)
+			}
+			got := log.String()
+			if tc.want != "" && !strings.Contains(got, tc.want) {
+				t.Errorf("the log doesn't say %q:\n%s", tc.want, got)
+			}
+			if tc.want == "" && strings.Contains(got, "most: judging with") {
+				t.Errorf("the base run was restricted though the changed file declares a helper:\n%s", got)
+			}
+		})
+	}
+}
+
+// syncBuilder is a strings.Builder a run's goroutines can share as its log.
+type syncBuilder struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuilder) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuilder) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 // TestSurvivalIsConfirmedAlone makes the base's killing test pass only

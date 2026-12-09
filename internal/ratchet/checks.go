@@ -174,6 +174,103 @@ func (p *plan) checkTests(root, tags string, base *engine.Report) error {
 	return nil
 }
 
+// changedTests are, by import path, the tests the base run judges each
+// package with: those its modified, deleted or renamed base test files
+// declare, less files given back. A package is left out, so every test of it
+// counts as changed, when its testdata changed or a changed test file, in
+// its base or branch version, declares TestMain, init or anything but tests,
+// since those can change what an unchanged test does.
+func (p *plan) changedTests() (map[string][]string, error) {
+	out := map[string][]string{}
+	for _, pk := range p.pkgs {
+		tests := []string{}
+		every := false
+		for _, c := range p.restore {
+			dir, testdata, ok := owner(c.Path)
+			if !ok || dir != pk.dir {
+				continue
+			}
+			if testdata {
+				every = true
+				break
+			}
+			if !c.Added {
+				base, err := p.branch.BaseFile(c.Path)
+				if err != nil {
+					return nil, err
+				}
+				names, onlyTests := testDecls(c.Path, base.Data)
+				if !onlyTests {
+					every = true
+					break
+				}
+				if !p.givenBack(c.Path) {
+					tests = append(tests, names...)
+				}
+			}
+			branch, exists, err := readEntry(filepath.Join(p.branch.Root, filepath.FromSlash(c.Path)))
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				if _, onlyTests := testDecls(c.Path, branch); !onlyTests {
+					every = true
+					break
+				}
+			}
+		}
+		if !every {
+			out[pk.importPath] = tests
+		}
+	}
+	return out, nil
+}
+
+// testDecls are the Test, Fuzz and Example functions a test file declares,
+// and whether it declares nothing else but imports and benchmarks. A file
+// that doesn't parse, such as a symlink's target, declares something else.
+func testDecls(name string, src []byte) ([]string, bool) {
+	f, err := parser.ParseFile(token.NewFileSet(), name, src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, false
+	}
+	var names []string
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.IMPORT {
+				return nil, false
+			}
+		case *ast.FuncDecl:
+			kind := testKind(d.Name.Name)
+			if d.Recv != nil || kind == "" || d.Name.Name == "TestMain" {
+				return nil, false
+			}
+			if kind != "Benchmark" {
+				names = append(names, d.Name.Name)
+			}
+		}
+	}
+	return names, true
+}
+
+// testKind is the go test prefix a function name has (Test, Fuzz, Example
+// or Benchmark, followed by something other than a lower-case letter), or ""
+// for a function go test doesn't run.
+func testKind(name string) string {
+	for _, prefix := range []string{"Test", "Fuzz", "Example", "Benchmark"} {
+		rest, ok := strings.CutPrefix(name, prefix)
+		if !ok {
+			continue
+		}
+		r, _ := utf8.DecodeRuneInString(rest)
+		if rest == "" || !unicode.IsLower(r) {
+			return prefix
+		}
+	}
+	return ""
+}
+
 // declaredTests are the tests and fuzz targets a test file declares.
 // Examples are left out, since only those with output comments run.
 func declaredTests(file string) ([]string, error) {
@@ -187,15 +284,9 @@ func declaredTests(file string) ([]string, error) {
 		if !ok || fn.Recv != nil || fn.Name.Name == "TestMain" {
 			continue
 		}
-		for _, prefix := range []string{"Test", "Fuzz"} {
-			rest, ok := strings.CutPrefix(fn.Name.Name, prefix)
-			if !ok {
-				continue
-			}
-			r, _ := utf8.DecodeRuneInString(rest)
-			if rest == "" || !unicode.IsLower(r) {
-				names = append(names, fn.Name.Name)
-			}
+		switch testKind(fn.Name.Name) {
+		case "Test", "Fuzz":
+			names = append(names, fn.Name.Name)
 		}
 	}
 	return names, nil
