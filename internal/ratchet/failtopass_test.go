@@ -349,7 +349,10 @@ func TestParallelSuiteBudgetIsItsWallTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 45*time.Second {
+	// Summed durations would budget each of the deadlock's two old runs
+	// over 100s; the suite's wall time keeps them to a few seconds, with
+	// room for a loaded machine.
+	if took := time.Since(start); took > 100*time.Second {
 		t.Errorf("the check took %s, want the deadlock cut off by a budget of about 5x the suite's 1s", took)
 	}
 	if p := pkgResult(t, f, "example.com/f2p/counter"); !slices.Equal(p.RegressionTests, []string{"TestIncTwice"}) {
@@ -372,7 +375,9 @@ func TestTestSlowOnlyInTheCopyGetsTheWorkingTreesBudget(t *testing.T) {
 	commit(t, repo)
 	start := time.Now()
 	rep := failToPassWith(t, repo, ratchet.FailToPassOptions{RunAllowance: 2 * time.Second})
-	if took := time.Since(start); took > 45*time.Second {
+	// Timed in the copy, TestRepo's 20s would set budgets that let each of
+	// its four runs finish; timed in the working tree, each stops in 2s.
+	if took := time.Since(start); took > 70*time.Second {
 		t.Errorf("the run took %s, want TestRepo cut off by budgets from its time in the working tree", took)
 	}
 	p := pkgResult(t, rep.FailToPass, "example.com/f2p/clamp")
