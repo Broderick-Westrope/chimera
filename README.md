@@ -15,6 +15,7 @@ chimera run --extended --diff origin/main ./...   # add the Go operators
 chimera run --mutant 'internal/agent/chief.go:coordinator.isChief:INVERT_LOGICAL#2'
 chimera run --diff origin/main --verify 200 --json report.json ./...
 chimera run --diff origin/main --ratchet ./...   # also fail on weakened tests
+chimera run --diff origin/main --fail-to-pass ./...   # also fail on a change no test needs
 ```
 
 `--html report.html` writes a page that shows every mutant on its source line, in [Stryker's mutation-testing-elements](https://github.com/stryker-mutator/mutation-testing-elements) viewer (the viewer's script loads from unpkg). `--mte report.json` writes the same data in that schema, which the Stryker Dashboard accepts as an upload. Either takes `-` for stdout, like `--json`, and the text report then goes to stderr.
@@ -67,6 +68,27 @@ When the branch changed any `_test.go` file or `testdata` (untracked files count
 Base tests that fail in the copy (a changed expectation, or a test that needs files the copy doesn't have, such as `.git` or gitignored files) and base test files that no longer compile against it (a renamed API) are listed under the mutants, not failed on, since that is what legitimate changes look like; review them. To accept an intended weakening, rerun without `--ratchet`. The JSON report gains `killed_on_base_by` per mutant and a `ratchet` summary.
 
 Before trusting the copy, Chimera checks that every restored file matches the merge base, that each package's non-test code matches the working tree, that the base's test binary lists every test the restored files declare, and that every base kill has a branch mutant; any mismatch is an error. It refuses a `go.work` outside the repository, or one named by `GOWORK`, and a `replace` pointing outside it, and a copy whose build fails anywhere but in a test file is an error rather than a package not compared. Not covered: test helpers in non-test files, single rows of a table test whose other rows fail against the branch (the whole test is dropped), and golden files regenerated because the output changed (their base test is dropped, not compared).
+
+## Checking the change is tested
+
+Mutation testing on changed lines checks that the tests notice small edits to the new code, not that the change itself is tested: a fix that changes a literal or adds a call can have no test of its own while every mutant around it is killed. `--fail-to-pass` asks what SWE-bench asks of every fix, whether the branch's tests fail on the code from before the change:
+
+```text
+UNTESTED    no test fails when this change is undone
+            changed: clamp/clamp.go
+
+Fail-to-pass example.com/demo/clamp:
+  no test fails on the old code and passes on the branch's
+```
+
+Chimera puts the merge base's version of every non-test file the branch changed in the module back into the ratchet's copy (embedded assets and `.c`, `.s` and `.syso` files included), keeps the branch's tests, testdata, `go.mod`, `go.sum` and `vendor/`, and runs the tests of each package in the run's patterns whose code or tests changed, so a regression test in an integration package counts. A test that fails there and passes again once the branch's code is back is a regression test, and the run passes when there's at least one anywhere. With none, it's UNTESTED and the run fails. To accept an intended untested change, such as a refactor, rerun without the flag.
+
+- A test file that needs the branch's code to build (an `export_test.go` exposing a new internal) is left out of the old run and listed, and the package's other tests still run. A package none of whose test files build without the new code is **tested by compilation**, which passes, with the errors listed.
+- The old run's timeout is five times the branch's traced duration for the package's tests plus 30 s (`--timeout-coefficient` sets the five), so old code that deadlocks times out quickly; a timeout counts as failing. Packages the engine didn't trace, having no mutants, are timed on the branch's code in the copy first. A suite that fails without naming a test, such as a `TestMain` that exits early, counts every test as failing.
+- Tests that fail on both are listed as failing for other reasons: the copy has no `.git` and no gitignored files.
+- Changed files this platform doesn't compile (`_linux.go` on a Mac) are listed as not checked here; a branch with nothing else to undo passes.
+
+The copy and its lock are the ratchet's, moved between states in turn, and every file it restores or keeps is checked against the merge base or the working tree before its tests are trusted. The JSON report gains `fail_to_pass`.
 
 ## Go operators
 
