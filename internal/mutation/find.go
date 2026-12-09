@@ -6,7 +6,6 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
-	"slices"
 	"strings"
 )
 
@@ -25,11 +24,22 @@ type FindConfig struct {
 // Find returns the sites in the program's packages, in source order, with
 // their mutants numbered from 1 across the whole program.
 func Find(prog *Program, cfg FindConfig) []*Site {
+	ops := map[Operator]struct{}{}
+	if cfg.Operators == nil {
+		for _, op := range DefaultOperators() {
+			ops[op] = struct{}{}
+		}
+	}
+	for op, on := range cfg.Operators {
+		if on {
+			ops[op] = struct{}{}
+		}
+	}
 	var sites []*Site
 	nextID := 1
 	for _, pkg := range prog.Packages {
 		for _, file := range pkg.Files {
-			f := &finder{file: file, info: pkg.Info, cfg: cfg, ids: map[string]int{}, skip: map[ast.Node]bool{}}
+			f := &finder{file: file, info: pkg.Info, cfg: cfg, ops: ops, ids: map[string]int{}, skip: map[ast.Node]bool{}}
 			f.walk()
 			for _, s := range f.sites {
 				for _, m := range s.Mutants {
@@ -47,9 +57,11 @@ func Find(prog *Program, cfg FindConfig) []*Site {
 }
 
 type finder struct {
-	file  *File
-	info  *types.Info
-	cfg   FindConfig
+	file *File
+	info *types.Info
+	cfg  FindConfig
+	// ops are the enabled operators.
+	ops   map[Operator]struct{}
 	sites []*Site
 	stack []ast.Node
 	// ids counts mutants per decl and operator for stable IDs.
@@ -613,10 +625,8 @@ func (f *finder) classicOnly(n ast.Node) string {
 }
 
 func (f *finder) enabled(op Operator) bool {
-	if f.cfg.Operators == nil {
-		return slices.Contains(DefaultOperators(), op)
-	}
-	return f.cfg.Operators[op]
+	_, ok := f.ops[op]
+	return ok
 }
 
 func (f *finder) isConstant(n ast.Node) bool {
