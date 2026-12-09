@@ -25,7 +25,8 @@ func (e *engine) classifyGaps() {
 					continue
 				}
 				classify(m, pr.reach[m.ID], pr.facts[m.ID], logical)
-				if m.Gap == mutation.GapAssertion && fromSetup(m, pr.setup[m.ID], logical) {
+				if m.Gap == mutation.GapAssertion && fromSetup(m, pr.setupReach[m.ID], pr.setup[m.ID], logical) {
+					m.InfectedBy = nil
 					m.Hint = "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant"
 				}
 			}
@@ -53,7 +54,10 @@ func logicalSites(pr *pkgRun) map[ast.Node]bool {
 
 // fromSetup reports whether package setup alone already made the
 // difference the gap's hint would credit to tests.
-func fromSetup(m *mutation.Mutant, setup testFacts, logical map[ast.Node]bool) bool {
+func fromSetup(m *mutation.Mutant, reached bool, setup testFacts, logical map[ast.Node]bool) bool {
+	if alwaysInfects(m) {
+		return reached
+	}
 	if m.Operator == mutation.ConditionalsNegation {
 		if m.Site.Logical == mutation.LogicalLeft {
 			// The comparison helper's own outcomes mean nothing here; only
@@ -155,12 +159,7 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		}
 		return
 
-	case m.Form == "branch", m.Form == "stmt-if" && m.Site.Kind == mutation.KindIncDec:
-		// Swapping break and continue, or ++ and -- on an integer, always
-		// changes what happens next, so reaching the site infects it.
-		if m.Form == "stmt-if" && !operandClass(m.Site).Integer {
-			return
-		}
+	case alwaysInfects(m):
 		m.Gap = mutation.GapAssertion
 		m.InfectedBy = append([]string{}, reached...)
 		slices.Sort(m.InfectedBy)
@@ -168,8 +167,9 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		return
 
 	case m.Form == "stmt-if":
-		// An assignment written as an if: the guard never sees its
-		// operands, so whether the mutant changed anything is unknown.
+		// An assignment, or a float ++ or --, written as an if: the guard
+		// never sees its operands, so whether the mutant changed anything
+		// is unknown.
 		return
 	}
 
@@ -237,6 +237,18 @@ func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts)
 		return
 	}
 	m.Hint = fmt.Sprintf("no test runs this with `%s` %s: add one, or the code behaves the same there", cond, missing)
+}
+
+// alwaysInfects reports whether reaching m's site changes what happens
+// next: swapping break and continue, or ++ and -- on an integer.
+func alwaysInfects(m *mutation.Mutant) bool {
+	switch {
+	case m.Form == "branch":
+		return true
+	case m.Form == "stmt-if" && m.Site.Kind == mutation.KindIncDec:
+		return operandClass(m.Site).Integer
+	}
+	return false
 }
 
 // decidingSibling is the right operand of the && or || a site is the left

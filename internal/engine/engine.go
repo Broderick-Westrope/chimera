@@ -123,8 +123,10 @@ type pkgRun struct {
 	facts map[int]map[string]testFacts
 	// setup is what package setup (init and TestMain, run with no tests)
 	// saw of each mutant; every test's trace includes it too.
-	setup  map[int]testFacts
-	failed []string
+	setup map[int]testFacts
+	// setupReach is the mutants package setup reached.
+	setupReach map[int]bool
+	failed     []string
 	// kills counts how many mutants each test has killed so far, so later
 	// mutants try proven killers first.
 	kills map[string]int

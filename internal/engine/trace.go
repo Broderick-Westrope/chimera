@@ -80,6 +80,7 @@ func (e *engine) trace(ctx context.Context) error {
 		pr.traced = map[string]bool{}
 		pr.facts = map[int]map[string]testFacts{}
 		pr.setup = map[int]testFacts{}
+		pr.setupReach = map[int]bool{}
 		if !pr.hasTests {
 			continue
 		}
@@ -101,9 +102,10 @@ func (e *engine) trace(ctx context.Context) error {
 			continue
 		}
 		fns = append(fns, func() {
-			facts := e.traceSetup(ctx, pr, i)
+			reach, facts := e.traceSetup(ctx, pr, i)
 			mu.Lock()
 			defer mu.Unlock()
+			pr.setupReach = reach
 			pr.setup = facts
 		})
 	}
@@ -168,15 +170,28 @@ func (e *engine) traceTest(ctx context.Context, pr *pkgRun, test string, n int) 
 }
 
 // traceSetup runs the package's setup, init and TestMain, with no tests,
-// to learn which facts every test's trace inherits from it. The binary warns
-// that it ran no tests, which here is the point, so the result is ignored.
-func (e *engine) traceSetup(ctx context.Context, pr *pkgRun, n int) map[int]testFacts {
+// to learn which mutants and facts every test's trace inherits from it. The
+// binary warns that it ran no tests, which here is the point.
+func (e *engine) traceSetup(ctx context.Context, pr *pkgRun, n int) (map[int]bool, map[int]testFacts) {
 	file := filepath.Join(e.tmp, fmt.Sprintf("setup-%d-%d", n, time.Now().UnixNano()))
 	defer os.Remove(file)
 	env := append([]string{schemata.EnvTrace + "=" + file}, e.procEnv...)
-	gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, env, pr.traceBin, "-test.run=^$", "-test.count=1")
-	_, facts := readTrace(file)
-	return facts
+	res := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, env, pr.traceBin, "-test.run=^$", "-test.count=1")
+	switch {
+	case ctx.Err() != nil:
+	case res.Err != nil:
+		e.warn("%s: package setup could not be traced, so gaps may credit tests with what it does: %v", pr.pkg.Path, res.Err)
+	case res.TimedOut:
+		e.warn("%s: package setup timed out while tracing, so gaps may credit tests with what it does", pr.pkg.Path)
+	case !res.Passed:
+		e.warn("%s: package setup failed while tracing, so gaps may credit tests with what it does:\n%s", pr.pkg.Path, tail(res.Output, 10))
+	}
+	ids, facts := readTrace(file)
+	reach := map[int]bool{}
+	for _, id := range ids {
+		reach[id] = true
+	}
+	return reach, facts
 }
 
 // readTrace reads a trace file: a bare ID for each mutant reached, and

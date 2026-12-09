@@ -128,7 +128,9 @@ func TestFixtureGaps(t *testing.T) {
 		"gaps/gaps.go:Sign:CONDITIONALS_NEGATION#1":        {mutation.Lived, mutation.GapAssertion, "TestSign ran this with `x == 0` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", []string{"TestSign"}},
 		"gaps/gaps.go:Flip:INVERT_NEGATIVES#1":             {mutation.Lived, mutation.GapUnknown, "", nil},
 		"gaps/gaps.go:Times:ARITHMETIC_BASE#1":             {mutation.Killed, "", "", nil},
-		"setup/setup.go:build:ARITHMETIC_BASE#1":           {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", []string{"TestTable"}},
+		"setup/setup.go:build:ARITHMETIC_BASE#1":           {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", nil},
+		"setup/setup.go:first:INVERT_LOOPCTRL#1":           {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", nil},
+		"setup/setup.go:first:INCREMENT_DECREMENT#1":       {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", nil},
 		"gaps/gaps.go:Any:CONDITIONALS_NEGATION#1":         {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` true and `ok` false: add one, or the code behaves the same there", nil},
 		"gaps/gaps.go:Any:INVERT_LOGICAL#1":                {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` false and `ok` true: add one, or the code behaves the same there", nil},
 		"gaps/gaps.go:Gate:CONDITIONALS_NEGATION#1":        {mutation.Lived, mutation.GapUnknown, "", nil},
@@ -140,7 +142,7 @@ func TestFixtureGaps(t *testing.T) {
 		"gaps/gaps.go:Acc:REMOVE_SELF_ASSIGNMENTS#1":       {mutation.Lived, mutation.GapUnknown, "", nil},
 		"gaps/gaps.go:Mask2:INVERT_BITWISE#1":              {mutation.Lived, mutation.GapInput, "no test runs this where `a & b` and `a | b` give different values: add one, or the code behaves the same there", nil},
 		"gaps/gaps.go:Sh:INVERT_BITWISE#1":                 {mutation.Lived, mutation.GapInput, "no test runs this where `x << n` and `x >> n` give different values: add one, or the code behaves the same there", nil},
-		"setupmain/setupmain.go:Prepare:ARITHMETIC_BASE#1": {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", []string{"TestNothing"}},
+		"setupmain/setupmain.go:Prepare:ARITHMETIC_BASE#1": {mutation.Lived, mutation.GapAssertion, "changed during package setup (init or TestMain), which every test runs; tests may also change it: assert on what it affects, or the code is redundant", nil},
 		"gaps/gaps.go:Guard:CONDITIONALS_NEGATION#1":       {mutation.Lived, mutation.GapInput, "no test runs this with `ok` true: add one, or the code behaves the same there", nil},
 		"gaps/gaps.go:Guard:INVERT_LOGICAL#1":              {mutation.Killed, "", "", nil},
 		"gaps/gaps.go:Pair:INVERT_LOGICAL#1":               {mutation.Lived, mutation.GapUnknown, "no test runs this with `a` true and `b` false: add one, or the code behaves the same there", nil},
@@ -236,5 +238,42 @@ func TestMutantKeepsLogicalParent(t *testing.T) {
 	const hint = "no test runs this with `ok` true: add one, or the code behaves the same there"
 	if m.Status != mutation.Lived || m.Gap != mutation.GapInput || m.Hint != hint {
 		t.Errorf("got %s %q %q, want LIVED input %q", m.Status, m.Gap, m.Hint, hint)
+	}
+}
+
+// TestSetupTraceFailureWarns checks a setup trace that fails says so,
+// since gaps then can't tell setup's changes from the tests'.
+func TestSetupTraceFailureWarns(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"p/p.go": "package p\n\nfunc Add(a, b int) int { return a + b }\n",
+		"p/p_test.go": `package p
+
+import (
+	"flag"
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if flag.Lookup("test.run").Value.String() == "^$" {
+		os.Exit(2)
+	}
+	os.Exit(m.Run())
+}
+
+func TestAdd(t *testing.T) {
+	if Add(1, 2) != 3 {
+		t.Fatal("Add")
+	}
+}
+`,
+	})
+	rep, err := engine.Run(context.Background(), engine.Config{Dir: dir, NoCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "package setup failed while tracing") }) {
+		t.Errorf("no warning about the setup trace: %v", rep.Warnings)
 	}
 }
