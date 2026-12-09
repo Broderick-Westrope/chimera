@@ -535,6 +535,35 @@ func TestWeakenedByASharedHelperSaysSo(t *testing.T) {
 	}
 }
 
+// TestGoOperatorsAreRatcheted runs the ratchet with every operator on. A
+// deleted assertion weakens Add's ZERO_BODY mutant, and Abs's ZERO_BODY
+// mutant, which the base also kills, is in the diff only through a changed
+// line of its body, so its kill must stay in the report.
+func TestGoOperatorsAreRatcheted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	repo := newRepo(t)
+	replace(t, repo, "add/add_test.go", "if got := Add(2, 3); got != 5 {\n\t\tt.Errorf(\"Add(2, 3) = %d, want 5\", got)\n\t}", "_ = Add(2, 3)")
+	replace(t, repo, "abs/abs.go", "\t\treturn -x\n", "\t\treturn 0 - x\n")
+	replace(t, repo, "abs/abs_test.go", "func TestAbs(", "// TestAbs checks both signs.\nfunc TestAbs(")
+	commit(t, repo)
+	ops := map[mutation.Operator]bool{}
+	for _, op := range mutation.AllOperators() {
+		ops[op] = true
+	}
+	rep, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2, Operators: ops}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := mutant(t, rep, "add/add.go:Add:ZERO_BODY#1"); m.Status != mutation.Weakened || m.KilledOnBaseBy != "TestAdd" {
+		t.Errorf("Add's ZERO_BODY mutant is %s killed on the base by %q, want WEAKENED by TestAdd", m.Status, m.KilledOnBaseBy)
+	}
+	if m := mutant(t, rep, "abs/abs.go:Abs:ZERO_BODY#1"); m.Status != mutation.Killed {
+		t.Errorf("Abs's ZERO_BODY mutant is %s, want KILLED", m.Status)
+	}
+}
+
 // TestSurvivalIsConfirmedAlone makes the base's killing test pass only
 // when another test runs before it, so the branch's staged run lets the
 // mutant live, and checks the killing test is run alone before the
