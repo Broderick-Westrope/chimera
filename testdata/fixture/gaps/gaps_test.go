@@ -110,3 +110,7 @@ func TestBelow(t *testing.T) {
 func TestBelowOr(t *testing.T) {
 	_ = BelowOr(math.NaN(), 1, false)
 }
+
+func TestNest(t *testing.T) {
+	_ = Nest(true, false, false)
+}

@@ -47,7 +47,7 @@ func Text(w io.Writer, r *engine.Report) {
 		if len(m.TestsRun) > 0 && m.Status == mutation.Lived {
 			fmt.Fprintf(w, "            reached by %s\n", summarise(m.TestsRun, 5))
 		}
-		if m.Status == mutation.Lived && m.Hint != "" {
+		if m.Status == mutation.Lived && m.Gap != "" {
 			fmt.Fprintf(w, "            %s gap: %s\n", m.Gap, m.Hint)
 		}
 		if m.Reason != "" && m.Status != mutation.NotCovered {

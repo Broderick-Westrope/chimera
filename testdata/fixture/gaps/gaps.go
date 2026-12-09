@@ -100,3 +100,7 @@ func Below(x, y float64) bool { return x < y }
 
 // BelowOr's comparison on the left of || is only tested with a NaN.
 func BelowOr(x, y float64, ok bool) bool { return x < y || ok }
+
+// Nest's inner && is an operand of the outer one, so its change only
+// matters where c is true.
+func Nest(a, b, c bool) bool { return a && b && c }

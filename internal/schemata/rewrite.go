@@ -389,7 +389,7 @@ func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span
 			neg = leftNegation(n, children)
 		}
 		right := side + "R"
-		if !e.pure(n.Y) {
+		if HasSideEffects(e.f.Pkg.Info, n.Y) {
 			right += "Impure"
 		}
 		fmt.Fprintf(&e.out, "%sLogic(%d, %s%sL(%d, %d, ", Prefix, id, Prefix, side, id, neg)
@@ -529,20 +529,17 @@ func leftNegation(n *ast.BinaryExpr, children []span) int {
 	return 0
 }
 
-// pure reports whether evaluating x can't change anything but its value:
-// it has no calls besides conversions, len and cap, no receives, and no
-// function literals.
-func (e *emitter) pure(x ast.Expr) bool {
-	info := e.f.Pkg.Info
-	pure := true
+// HasSideEffects reports whether evaluating x might change anything but its
+// value: it has a call other than a conversion, len or cap, a receive, or a
+// function literal.
+func HasSideEffects(info *types.Info, x ast.Expr) bool {
+	effects := false
 	ast.Inspect(x, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.FuncLit:
-			pure = false
+			effects = true
 		case *ast.UnaryExpr:
-			if n.Op == token.ARROW {
-				pure = false
-			}
+			effects = effects || n.Op == token.ARROW
 		case *ast.CallExpr:
 			if tv, ok := info.Types[n.Fun]; ok && tv.IsType() {
 				break
@@ -552,11 +549,11 @@ func (e *emitter) pure(x ast.Expr) bool {
 					break
 				}
 			}
-			pure = false
+			effects = true
 		}
-		return pure
+		return !effects
 	})
-	return pure
+	return effects
 }
 
 // boolConversion returns the opening of a conversion to the comparison's

@@ -7,7 +7,10 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/tools/go/ast/astutil"
+
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/schemata"
 )
 
 // classifyGaps gives every LIVED mutant the gap that let it live, from what
@@ -22,6 +25,7 @@ func (e *engine) classifyGaps() {
 				}
 				if m.Engine != mutation.EngineSchemata {
 					m.Gap = mutation.GapUnknown
+					m.Hint = "the classic engine judged it, which traces nothing to explain it"
 					continue
 				}
 				classify(m, pr.reach[m.ID], pr.facts[m.ID], logical)
@@ -134,29 +138,34 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		return out
 	}
 	m.Gap = mutation.GapUnknown
+	site := m.Site
 
 	switch {
 	case m.Operator == mutation.ConditionalsNegation:
-		classifyNegation(m, reached, seen, logical)
+		classifyNegation(m, reached, seen, with, logical)
 		return
 
 	case m.Operator == mutation.InvertLogical:
-		n := m.Site.Node.(*ast.BinaryExpr)
+		n := site.Node.(*ast.BinaryExpr)
 		a, b := "true", "false"
 		if n.Op == token.LOR {
 			a, b = b, a
 		}
-		hint := fmt.Sprintf("no test runs this with `%s` %s and `%s` %s: add one, or the code behaves the same there", source(m.Site.File, n.X), a, source(m.Site.File, n.Y), b)
+		missing := fmt.Sprintf("`%s` %s and `%s` %s", source(site.File, n.X), a, source(site.File, n.Y), b)
 		if infected := with(factInfected); len(infected) > 0 {
-			m.Gap = mutation.GapAssertion
-			m.InfectedBy = infected
-			m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, or the code is redundant", tests(infected))
+			setAssertion(m, infected, decidingSiblings(site))
 			return
 		}
-		m.Hint = hint
 		if !seen(factUndecidable) {
 			m.Gap = mutation.GapInput
+			m.Hint = fmt.Sprintf("no test runs this with %s: add one, or the code behaves the same there", missing)
+			return
 		}
+		if schemata.HasSideEffects(site.File.Pkg.Info, n.Y) {
+			m.Hint = fmt.Sprintf("the mutant skips `%s`, whose side effects the trace can't see: assert on them, or add a case with %s", source(site.File, n.Y), missing)
+			return
+		}
+		m.Hint = fmt.Sprintf("where `%s` short-circuited %s the trace can't tell whether %s differs, and no other run changed the value: add a case with %s, or the code behaves the same there", source(site.File, n.X), n.Op, m.To, missing)
 		return
 
 	case alwaysInfects(m):
@@ -167,50 +176,66 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		return
 
 	case m.Form == "stmt-if":
-		// An assignment, or a float ++ or --, written as an if: the guard
-		// never sees its operands, so whether the mutant changed anything
-		// is unknown.
+		m.Hint = "the guard can't see into this statement's operands, so the trace can't tell whether the mutant changed anything"
 		return
 	}
 
 	if infected := with(factInfected); len(infected) > 0 {
-		m.Gap = mutation.GapAssertion
-		m.InfectedBy = infected
-		m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, or the code is redundant", tests(infected))
-		if m.Operator == mutation.ConditionalsBoundary && m.Site.Logical == mutation.LogicalLeft {
-			// The comparison's change only matters when the right operand
-			// lets the left decide, which the trace can't see for it.
-			m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, add a case with %s, or the code is redundant", tests(infected), decidingSibling(m.Site))
+		siblings := ""
+		if m.Operator == mutation.ConditionalsBoundary {
+			siblings = decidingSiblings(site)
 		}
+		setAssertion(m, infected, siblings)
 		return
 	}
 	if seen(factUndecidable) {
+		m.Hint = "the trace can't compare float zeros' signs or NaNs, and no other run changed the value: add a case " + inputCondition(m) + ", or the code behaves the same there"
 		return
 	}
 	m.Gap = mutation.GapInput
 	m.Hint = "no test runs this " + inputCondition(m) + ": add one, or the code behaves the same there"
 }
 
+// setAssertion gives m the assertion gap from the tests that changed its
+// value. siblings, when set, are the operands of enclosing && and || that
+// must let the change through.
+func setAssertion(m *mutation.Mutant, infected []string, siblings string) {
+	m.Gap = mutation.GapAssertion
+	m.InfectedBy = infected
+	if siblings != "" {
+		m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, add a case with %s, or the code is redundant", tests(infected), siblings)
+		return
+	}
+	m.Hint = fmt.Sprintf("%s changed this value and passed: assert on what it affects, or the code is redundant", tests(infected))
+}
+
 // classifyNegation gives a negation mutant its gap from which ways its
 // condition went where flipping it could change the decision.
-func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts) bool, logical map[ast.Node]bool) {
+func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts) bool, with func(testFacts) []string, logical map[ast.Node]bool) {
 	site := m.Site
 	cond := source(site.File, site.Node)
-	sawTrue, sawFalse, undecidable := seen(factTrue), seen(factFalse), false
+	trueFact := factTrue
+	falseFact := factFalse
+	undecidable := false
 	sibling := ""
 	switch site.Logical {
 	case mutation.LogicalNested:
+		m.Hint = "it is nested inside another && or ||, so the trace can't tell when flipping it decides the result"
 		return
 	case mutation.LogicalLeft:
 		if !logical[site.LogicalParent] {
+			m.Hint = fmt.Sprintf("the %s it is an operand of isn't rewritten, so the trace can't tell when flipping it decides the result", site.LogicalParent.Op)
 			return
 		}
-		sawTrue, sawFalse, undecidable = seen(factDecidedTrue), seen(factDecidedFalse), seen(factUndecidable)
+		trueFact = factDecidedTrue
+		falseFact = factDecidedFalse
 		if site.LogicalInverted {
-			sawTrue, sawFalse = sawFalse, sawTrue
+			trueFact, falseFact = falseFact, trueFact
 		}
-		sibling = decidingSibling(site)
+		undecidable = seen(factUndecidable)
+		sibling = decidingSiblings(site)
 	}
+	sawTrue, sawFalse := seen(trueFact), seen(falseFact)
 	if sawTrue && sawFalse {
 		m.Gap = mutation.GapAssertion
 		m.InfectedBy = append([]string{}, reached...)
@@ -218,25 +243,68 @@ func classifyNegation(m *mutation.Mutant, reached []string, seen func(testFacts)
 		m.Hint = fmt.Sprintf("%s ran this with `%s` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", tests(m.InfectedBy), cond)
 		return
 	}
+	want := sibling
+	switch {
+	case sawTrue:
+		want = fmt.Sprintf("`%s` false", cond)
+	case sawFalse:
+		want = fmt.Sprintf("`%s` true", cond)
+	case sibling == "":
+		want = fmt.Sprintf("`%s` true or false", cond)
+	}
+	if (sawTrue || sawFalse) && sibling != "" {
+		want += " and " + sibling
+	}
 	if undecidable {
+		m.Hint = fmt.Sprintf("where `%s` let %s skip `%s`, or an operand was NaN, the trace can't tell whether flipping it decides the result: add a case with %s", cond, site.LogicalParent.Op, source(site.File, site.LogicalParent.Y), want)
 		return
 	}
 	m.Gap = mutation.GapInput
-	missing := "true or false"
-	switch {
-	case sawTrue:
-		missing = "false"
-	case sawFalse:
-		missing = "true"
-	case sibling != "":
-		m.Hint = fmt.Sprintf("no test runs this with %s: add one, or the code behaves the same there", sibling)
-		return
+	if sawTrue {
+		m.InfectedBy = with(trueFact)
+	} else if sawFalse {
+		m.InfectedBy = with(falseFact)
 	}
-	if sibling != "" {
-		m.Hint = fmt.Sprintf("no test runs this with `%s` %s and %s: add one, or the code behaves the same there", cond, missing, sibling)
-		return
+	m.Hint = fmt.Sprintf("no test runs this with %s: add one, or the code behaves the same there", want)
+}
+
+// decidingSiblings are the operands of the && and || enclosing a site that
+// must let a change to it through to the result, with the value each needs:
+// the right operand of each one the site is on the left of. It is "" when
+// there are none.
+func decidingSiblings(s *mutation.Site) string {
+	path, _ := astutil.PathEnclosingInterval(s.File.AST, s.Node.Pos(), s.Node.End())
+	i := slices.Index(path, s.Node)
+	if i < 0 {
+		return ""
 	}
-	m.Hint = fmt.Sprintf("no test runs this with `%s` %s: add one, or the code behaves the same there", cond, missing)
+	var siblings []string
+	child := path[i]
+walk:
+	for _, n := range path[i+1:] {
+		switch p := n.(type) {
+		case *ast.ParenExpr:
+		case *ast.UnaryExpr:
+			if p.Op != token.NOT {
+				break walk
+			}
+		case *ast.BinaryExpr:
+			if p.Op != token.LAND && p.Op != token.LOR {
+				break walk
+			}
+			if p.X == child {
+				want := "true"
+				if p.Op == token.LOR {
+					want = "false"
+				}
+				siblings = append(siblings, fmt.Sprintf("`%s` %s", source(s.File, p.Y), want))
+			}
+		default:
+			break walk
+		}
+		child = n
+	}
+	return strings.Join(siblings, " and ")
 }
 
 // alwaysInfects reports whether reaching m's site changes what happens
@@ -251,37 +319,33 @@ func alwaysInfects(m *mutation.Mutant) bool {
 	return false
 }
 
-// decidingSibling is the right operand of the && or || a site is the left
-// operand of, with the value that lets the left decide the result.
-func decidingSibling(s *mutation.Site) string {
-	p := s.LogicalParent
-	want := "true"
-	if p.Op == token.LOR {
-		want = "false"
-	}
-	return fmt.Sprintf("`%s` %s", source(s.File, p.Y), want)
-}
-
 // inputCondition says, in source terms, what input would make the mutant
 // change the value at its site.
 func inputCondition(m *mutation.Mutant) string {
 	f := m.Site.File
+	// Adding and subtracting differ for most nonzero operands, but floats
+	// round and integers overflow, so nonzero is only an example.
+	var nonzero ast.Expr
 	switch n := m.Site.Node.(type) {
 	case *ast.BinaryExpr:
 		if m.Operator == mutation.ConditionalsBoundary {
 			return fmt.Sprintf("with `%s` equal to `%s`", source(f, n.X), source(f, n.Y))
 		}
 		if n.Op == token.ADD || n.Op == token.SUB {
-			return fmt.Sprintf("with `%s` nonzero", source(f, n.Y))
+			nonzero = n.Y
 		}
 	case *ast.UnaryExpr:
-		return fmt.Sprintf("with `%s` nonzero", source(f, n.X))
+		nonzero = n.X
 	case *ast.AssignStmt:
 		if m.Operator == mutation.InvertAssignments && (n.Tok == token.ADD_ASSIGN || n.Tok == token.SUB_ASSIGN) {
-			return fmt.Sprintf("with `%s` nonzero", source(f, n.Rhs[0]))
+			nonzero = n.Rhs[0]
 		}
 	}
-	return fmt.Sprintf("where `%s` and `%s` give different values", source(f, m.Site.Node), mutatedSource(m))
+	differ := fmt.Sprintf("where `%s` and `%s` give different values", source(f, m.Site.Node), mutatedSource(m))
+	if nonzero != nil {
+		differ += fmt.Sprintf(", such as `%s` nonzero", source(f, nonzero))
+	}
+	return differ
 }
 
 // operandClass is the type class of what an inc/dec or assignment changes.
