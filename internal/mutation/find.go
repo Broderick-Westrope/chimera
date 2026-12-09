@@ -145,6 +145,9 @@ func (f *finder) visit(n ast.Node) {
 	case *ast.FuncDecl:
 		f.visitFunc(n)
 		return
+	case *ast.DeferStmt:
+		f.visitDefer(n)
+		return
 	}
 	tok, unary, ok := operatorOf(n)
 	if !ok {
@@ -367,6 +370,74 @@ func (f *finder) endsProgram(call *ast.CallExpr) bool {
 		}
 	}
 	return false
+}
+
+// Removing a defer is written as a constant guard around it, which keeps
+// every variable and import the deferred call uses in use.
+const (
+	removeDeferPrefix = "if false { "
+	removeDeferSuffix = " }"
+)
+
+// cleanupMethods are methods whose deferred calls tests rarely observe.
+var cleanupMethods = map[string]bool{"Close": true, "End": true, "Stop": true}
+
+// logMethods are the method names taken for logging calls, wherever the
+// logger comes from.
+var logMethods = map[string]bool{
+	"Print": true, "Printf": true, "Println": true,
+	"Debug": true, "Debugf": true, "Info": true, "Infof": true,
+	"Warn": true, "Warnf": true, "Error": true, "Errorf": true,
+	"Log": true, "Logf": true,
+}
+
+// visitDefer makes the REMOVE_DEFER mutant of a defer statement, unless
+// it defers a call tests rarely observe.
+func (f *finder) visitDefer(n *ast.DeferStmt) {
+	if !f.enabled(RemoveDefer) || f.unobservedCleanup(n.Call) {
+		return
+	}
+	site := &Site{File: f.file, Kind: KindRemoveDefer, Node: n, OpPos: n.Defer, Func: f.decl}
+	stableID := f.nextStableID(RemoveDefer)
+	inLines := f.inLines(site.Position().Line)
+	_, included := f.cfg.IncludeIDs[stableID]
+	if !inLines && !included {
+		return
+	}
+	fset := f.file.Pkg.Fset
+	start := fset.Position(n.Pos()).Offset
+	end := fset.Position(n.End()).Offset
+	site.Mutants = []*Mutant{{StableID: stableID, Site: site, Operator: RemoveDefer, IncludedOnly: !inLines, Edits: []Edit{
+		{Start: start, End: start, Text: removeDeferPrefix},
+		{Start: end, End: end, Text: removeDeferSuffix},
+	}}}
+	f.sites = append(f.sites, site)
+}
+
+// unobservedCleanup reports whether a deferred call is a Close, End or
+// Stop method, a context.CancelFunc, or a logging call.
+func (f *finder) unobservedCleanup(call *ast.CallExpr) bool {
+	if named, ok := types.Unalias(f.info.TypeOf(call.Fun)).(*types.Named); ok {
+		obj := named.Obj()
+		if obj.Pkg() != nil && obj.Pkg().Path() == "context" && obj.Name() == "CancelFunc" {
+			return true
+		}
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	fn, ok := f.info.Uses[sel.Sel].(*types.Func)
+	if !ok {
+		return false
+	}
+	if fn.Pkg() != nil && (fn.Pkg().Path() == "log" || fn.Pkg().Path() == "log/slog") {
+		return true
+	}
+	if fn.Signature().Recv() == nil {
+		return false
+	}
+	return cleanupMethods[fn.Name()] || logMethods[fn.Name()]
 }
 
 // enclosingResults are the results of the innermost function holding the

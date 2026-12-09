@@ -27,6 +27,8 @@ const (
 	NilError
 	// ZeroBody returns a function's zero results at once.
 	ZeroBody
+	// RemoveDefer skips a defer statement.
+	RemoveDefer
 )
 
 var operatorNames = map[Operator]string{
@@ -43,6 +45,7 @@ var operatorNames = map[Operator]string{
 	RemoveSelfAssignments:    "REMOVE_SELF_ASSIGNMENTS",
 	NilError:                 "NIL_ERROR",
 	ZeroBody:                 "ZERO_BODY",
+	RemoveDefer:              "REMOVE_DEFER",
 }
 
 func (o Operator) String() string {
@@ -61,7 +64,7 @@ func AllOperators() []Operator {
 // GoOperators are the operators aimed at mistakes in Go that token swaps
 // can't express. They're off unless asked for.
 func GoOperators() []Operator {
-	return []Operator{NilError, ZeroBody}
+	return []Operator{NilError, ZeroBody, RemoveDefer}
 }
 
 // DefaultOperators are the operators a run uses unless told otherwise:

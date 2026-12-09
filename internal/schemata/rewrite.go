@@ -360,6 +360,13 @@ func (e *emitter) emitSite(s span, children []span) (string, bool) {
 		e.node(site.Node, children)
 		e.out.WriteString(")")
 		return "nil-error", true
+	case mutation.KindRemoveDefer:
+		// A defer belongs to the function, not the block, so one inside
+		// the if still runs at return.
+		fmt.Fprintf(&e.out, "if %sHit1(%d) != 1 { ", Prefix, onlyID(site))
+		e.node(site.Node, children)
+		e.out.WriteString(" }")
+		return "remove-defer", true
 	}
 	switch n := site.Node.(type) {
 	case *ast.BinaryExpr:

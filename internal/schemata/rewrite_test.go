@@ -55,7 +55,7 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 			}
 		}
 	}
-	for _, form := range []string{"NIL_ERROR/nil-error", "ZERO_BODY/zero-body"} {
+	for _, form := range []string{"NIL_ERROR/nil-error", "ZERO_BODY/zero-body", "REMOVE_DEFER/remove-defer"} {
 		if !forms[form] {
 			t.Errorf("no mutant uses the form %s", form)
 		}

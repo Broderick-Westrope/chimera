@@ -510,3 +510,61 @@ func TestZeroBodyDiffSelectsAnyBodyLine(t *testing.T) {
 		t.Errorf("a change on line %d selected %v, want only Unnamed's ZERO_BODY", body, slices.Collect(maps.Keys(got)))
 	}
 }
+
+func TestRemoveDeferSites(t *testing.T) {
+	src := `package p
+
+import (
+	"context"
+	"io"
+	"log"
+	"log/slog"
+	"os"
+	"sync"
+	"time"
+)
+
+type logger struct{}
+
+func (logger) Infof(string, ...any) {}
+
+type span struct{}
+
+func (span) End() {}
+
+func F(mu *sync.Mutex, c io.Closer, t *time.Timer, l logger, s span) {
+	mu.Lock()
+	defer mu.Unlock()
+	defer c.Close()
+	defer t.Stop()
+	defer s.End()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = ctx
+	defer log.Printf("x")
+	defer slog.Info("x")
+	defer l.Infof("x")
+	defer func() { _ = recover() }()
+	defer os.Remove("x")
+}
+`
+	got := findWith(t, src, only(mutation.RemoveDefer))
+	tests := map[string]string{
+		"p/p.go:F:REMOVE_DEFER#1": "\tif false { defer mu.Unlock() }",
+		"p/p.go:F:REMOVE_DEFER#2": "\tif false { defer func() { _ = recover() }() }",
+		"p/p.go:F:REMOVE_DEFER#3": "\tif false { defer os.Remove(\"x\") }",
+	}
+	for id, mutated := range tests {
+		m := got[id]
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Mutated() != mutated {
+			t.Errorf("%s: mutated\ngot  %q\nwant %q", id, m.Mutated(), mutated)
+		}
+	}
+	if len(got) != len(tests) {
+		t.Errorf("got mutants %v, want only %d", slices.Sorted(maps.Keys(got)), len(tests))
+	}
+}

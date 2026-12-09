@@ -47,6 +47,8 @@ const (
 	// KindZeroBody is a function declaration, mutated at the point after
 	// its body's opening brace.
 	KindZeroBody
+	// KindRemoveDefer is a defer statement.
+	KindRemoveDefer
 )
 
 // Site is one operator in the source that has at least one mutant.

@@ -117,7 +117,7 @@ func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFact
 		// an && or || hid it every time.
 		_, rewritten := logical[m.Site.LogicalParent]
 		return m.Site.Logical == mutation.LogicalLeft && rewritten && all&(factDecidedTrue|factDecidedFalse|factUndecidable) == 0
-	case m.Form == "branch", m.Form == "stmt-if", m.Operator == mutation.ZeroBody:
+	case m.Form == "branch", m.Form == "stmt-if", m.Operator == mutation.ZeroBody, m.Operator == mutation.RemoveDefer:
 		return false
 	}
 	return all&(factInfected|factUndecidable) == 0
@@ -204,6 +204,12 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 			did = "with its body skipped"
 		}
 		m.Hint = fmt.Sprintf("%s called this %s", names(m.InfectedBy), did) + unseen(len(m.InfectedBy))
+		return
+
+	case m.Operator == mutation.RemoveDefer:
+		m.Gap = mutation.GapPropagation
+		m.InfectedBy = slices.Sorted(slices.Values(reached))
+		m.Hint = names(m.InfectedBy) + " ran this without the defer" + unseen(len(m.InfectedBy))
 		return
 
 	case alwaysInfects(m):

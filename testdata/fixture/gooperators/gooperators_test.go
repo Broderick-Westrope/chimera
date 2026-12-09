@@ -90,3 +90,19 @@ func TestWait(t *testing.T) {
 func TestTouch(t *testing.T) {
 	Touch(map[string]int{}, "a")
 }
+
+func TestCounter(t *testing.T) {
+	var c Counter
+	c.Inc()
+	if c.Inc() != 2 {
+		t.Fatal("Inc")
+	}
+}
+
+func TestGauge(t *testing.T) {
+	var g Gauge
+	g.Set(3)
+	if g.v != 3 {
+		t.Fatal("Set")
+	}
+}
