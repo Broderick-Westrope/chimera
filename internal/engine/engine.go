@@ -437,6 +437,12 @@ func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Si
 	if traceErr != nil {
 		return false, traceErr
 	}
+	if ok && traceOK && exclude == nil {
+		// The first run of a new binary can wait on the OS scanning it,
+		// which judging would count against the mutant's budget; the trace
+		// runs only the trace binary, so run the judging one once here.
+		_, _ = gotest.ListTests(ctx, pr.bin, pr.pkg.Dir)
+	}
 	return ok && traceOK, nil
 }
 
