@@ -82,6 +82,18 @@ func run(args []string) int {
 			return 2
 		}
 	}
+	if opts.html != "" {
+		if err := report.HTML(opts.html, rep); err != nil {
+			fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
+			return 2
+		}
+	}
+	if opts.mte != "" {
+		if err := report.MTE(opts.mte, rep); err != nil {
+			fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
+			return 2
+		}
+	}
 	if len(rep.Disagreements) > 0 || (rep.Failed() && !opts.noFail) {
 		return 1
 	}
@@ -101,6 +113,8 @@ type options struct {
 	verifySeed  int64
 	overhead    bool
 	json        string
+	html        string
+	mte         string
 	noFail      bool
 	noCache     bool
 	quiet       bool
@@ -122,6 +136,8 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.Int64Var(&o.verifySeed, "verify-seed", 1, "seed for --verify's sample")
 	fs.BoolVar(&o.overhead, "overhead", false, "time each package's whole suite with and without the rewrite")
 	fs.StringVar(&o.json, "json", "", "write every mutant as JSON to this `file` (- for stdout)")
+	fs.StringVar(&o.html, "html", "", "write an HTML report, viewed with Stryker's mutation-testing-elements, to this `file`")
+	fs.StringVar(&o.mte, "mte", "", "write the mutation-testing-elements JSON (for the Stryker Dashboard) to this `file`")
 	fs.BoolVar(&o.noFail, "no-fail", false, "exit 0 after a complete run even if mutants survive (engine disagreements still fail)")
 	fs.BoolVar(&o.noCache, "no-cache", false, "don't read or write the last-run cache --mutant uses")
 	fs.BoolVar(&o.quiet, "quiet", false, "don't print progress")
