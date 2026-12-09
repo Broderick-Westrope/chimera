@@ -294,7 +294,7 @@ func TestMutantKeepsLogicalParent(t *testing.T) {
 	m := rep.Mutants[0]
 	const hint = "no test runs this with `ok` true: add one, or the code behaves the same there"
 	if m.Status != mutation.Lived || m.Gap != mutation.GapInput || m.Hint != hint {
-		t.Errorf("got %s %q %q, want LIVED input %q", m.Status, m.Gap, m.Hint, hint)
+		t.Errorf("got %s %q %q (%s), want LIVED input %q", m.Status, m.Gap, m.Hint, m.Reason, hint)
 	}
 }
 
