@@ -163,8 +163,7 @@ type Mutant struct {
 	Gap        Gap
 	Hint       string
 	InfectedBy []string
-	// KilledOnBaseBy names the base test that killed a WEAKENED mutant;
-	// it is empty when the mutant timed out on the base.
+	// KilledOnBaseBy names the base test that killed a WEAKENED mutant.
 	KilledOnBaseBy string
 }
 

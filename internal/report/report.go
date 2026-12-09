@@ -45,11 +45,7 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "            - %s\n", strings.TrimSpace(m.Original()))
 		fmt.Fprintf(w, "            + %s\n", strings.TrimSpace(m.Mutated()))
 		if m.Status == mutation.Weakened {
-			if m.KilledOnBaseBy != "" {
-				fmt.Fprintf(w, "            killed on the base by %s; the branch's tests don't catch it\n", m.KilledOnBaseBy)
-			} else {
-				fmt.Fprintf(w, "            timed out on the base; the branch's tests don't catch it\n")
-			}
+			fmt.Fprintf(w, "            killed on the base by %s; the branch's tests don't catch it\n", m.KilledOnBaseBy)
 		}
 		lived := m.Status == mutation.Lived || m.Status == mutation.Weakened
 		if len(m.TestsRun) > 0 && lived {

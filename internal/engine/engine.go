@@ -32,6 +32,10 @@ type Config struct {
 	Diff string
 	// Include adds the mutants with these stable IDs to those Diff admits.
 	Include map[string]bool
+	// Confirm maps a stable ID to a test that killed the mutant elsewhere.
+	// When the mutant survives, that test is run alone against it, and a
+	// confirmed failure there kills it.
+	Confirm map[string]string
 	// Mutant re-judges only the mutant with this stable ID (or a unique
 	// prefix of one).
 	Mutant             string
@@ -262,6 +266,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	e.execute(ctx)
 	e.classic(ctx)
+	e.confirm(ctx)
 	if cfg.Verify > 0 {
 		e.verify(ctx)
 	}

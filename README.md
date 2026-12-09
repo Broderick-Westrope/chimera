@@ -59,7 +59,7 @@ WEAKENED    add/add.go:5:35 ARITHMETIC_BASE
             assertion gap: TestAdd changed this value and passed: assert on what it affects, or the code is redundant
 ```
 
-When the branch changed any `_test.go` file or `testdata` (untracked files count), Chimera copies the git toplevel to the user cache directory, puts the merge base's versions of those files back in the copy, and runs every mutant of the affected packages there against the branch's code. Each mutant those base tests kill is judged again in the normal run, and one the branch's tests don't catch is WEAKENED and fails the run. A branch that changes no tests pays nothing.
+When the branch changed any `_test.go` file or `testdata` (untracked files count), Chimera copies the git toplevel to the user cache directory, puts the merge base's versions of those files back in the copy, and runs every mutant of the affected packages there against the branch's code. Each mutant those base tests kill is judged again in the normal run, and one the branch's tests don't catch, even with the base's killing test run alone against it, is WEAKENED and fails the run. Mutants that only timed out on the base are left out: a timeout on a busy machine is too weak a signal to accuse a branch of. A branch that changes no tests pays nothing.
 
 Base tests that fail in the copy (a changed expectation, or a test that needs files the copy doesn't have, such as `.git` or gitignored files) and base test files that no longer compile against it (a renamed API) are listed under the mutants, not failed on, since that is what legitimate changes look like; review them. To accept an intended weakening, rerun without `--ratchet`. The JSON report gains `killed_on_base_by` per mutant and a `ratchet` summary.
 

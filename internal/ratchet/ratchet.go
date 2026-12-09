@@ -116,7 +116,9 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 			}
 		}
 		for _, m := range base.Mutants {
-			if m.Status.Detected() {
+			// A timeout on a loaded machine is too weak a signal to
+			// accuse the branch of losing a kill.
+			if m.Status == mutation.Killed {
 				killed[m.StableID] = m
 			}
 		}
@@ -126,8 +128,10 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	summary.BaseTime = time.Since(start)
 
 	cfg.Include = map[string]bool{}
-	for id := range killed {
+	cfg.Confirm = map[string]string{}
+	for id, m := range killed {
 		cfg.Include[id] = true
+		cfg.Confirm[id] = m.KilledBy
 	}
 	rep, err := engine.Run(ctx, cfg)
 	if err != nil {

@@ -380,6 +380,62 @@ func TestRunWaitsForTheCopysLock(t *testing.T) {
 	}
 }
 
+// TestSurvivalIsConfirmedAlone makes the base's killing test pass only
+// when another test runs before it, so the branch's staged run lets the
+// mutant live, and checks the killing test is run alone before the
+// branch is accused.
+func TestSurvivalIsConfirmedAlone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice")
+	}
+	repo := newRepo(t)
+	write(t, repo, "order/order_test.go", `package order
+
+import "testing"
+
+var skipCheck bool
+
+func TestFirst(t *testing.T) {
+	_ = Add(0, 0)
+	skipCheck = true
+}
+
+func TestAdd(t *testing.T) {
+	if got := Add(2, 3); !skipCheck && got != 5 {
+		t.Errorf("Add(2, 3) = %d, want 5", got)
+	}
+}
+`)
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	for _, m := range rep.Mutants {
+		if m.Status == mutation.Weakened {
+			t.Errorf("%s is WEAKENED, though TestAdd kills it alone on the branch", m.StableID)
+		}
+	}
+}
+
+// TestBaseTimeoutsAreNotAccused deletes the only test of a function with a
+// mutant that loops forever, and checks only the mutants the base killed
+// outright are WEAKENED: a timeout under load is too weak a signal.
+func TestBaseTimeoutsAreNotAccused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice and waits out a timeout")
+	}
+	repo := newRepo(t)
+	remove(t, repo, "loop/loop_test.go")
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	if m := mutant(t, rep, "loop/loop.go:Count:INVERT_ASSIGNMENTS#1"); m.Status != mutation.Weakened {
+		t.Errorf("the += mutant is %s, want WEAKENED", m.Status)
+	}
+	for _, m := range rep.Mutants {
+		if m.StableID == "loop/loop.go:Count:INCREMENT_DECREMENT#1" {
+			t.Errorf("the mutant that times out on the base is reported %s", m.Status)
+		}
+	}
+}
+
 func TestNoTestChangeRunsNoCopy(t *testing.T) {
 	repo := newRepo(t)
 	replace(t, repo, "add/add.go", "func Add(a, b int) int { return a + b }\n", "func Add(a, b int) int { return a + b }\n\n// Twice returns x doubled.\nfunc Twice(x int) int { return x * 2 }\n")
