@@ -83,7 +83,7 @@ func (e *engine) trace(ctx context.Context) error {
 		if !pr.hasTests {
 			continue
 		}
-		tests, err := gotest.ListTests(ctx, pr.bin, pr.pkg.Dir)
+		tests, err := gotest.ListTests(ctx, pr.traceBin, pr.pkg.Dir)
 		if err != nil {
 			return err
 		}
@@ -157,7 +157,7 @@ func (e *engine) traceTest(ctx context.Context, pr *pkgRun, test string, n int) 
 	defer os.Remove(file)
 	env := append([]string{schemata.EnvTrace + "=" + file}, e.procEnv...)
 	res := gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, env,
-		pr.bin, "-test.run="+gotest.RunPattern([]string{test}), "-test.count=1", "-test.paniconexit0",
+		pr.traceBin, "-test.run="+gotest.RunPattern([]string{test}), "-test.count=1", "-test.paniconexit0",
 		"-test.timeout="+(traceTimeout+time.Minute).String())
 	if res.NoTests {
 		res.Passed = false
@@ -174,7 +174,7 @@ func (e *engine) traceSetup(ctx context.Context, pr *pkgRun, n int) map[int]test
 	file := filepath.Join(e.tmp, fmt.Sprintf("setup-%d-%d", n, time.Now().UnixNano()))
 	defer os.Remove(file)
 	env := append([]string{schemata.EnvTrace + "=" + file}, e.procEnv...)
-	gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, env, pr.bin, "-test.run=^$", "-test.count=1")
+	gotest.Exec(ctx, pr.pkg.Dir, traceTimeout, env, pr.traceBin, "-test.run=^$", "-test.count=1")
 	_, facts := readTrace(file)
 	return facts
 }

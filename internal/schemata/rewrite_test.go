@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
@@ -15,22 +16,9 @@ import (
 )
 
 func TestFixtureRewriteCompiles(t *testing.T) {
-	dir, err := filepath.Abs("../../testdata/fixture")
-	if err != nil {
-		t.Fatal(err)
-	}
-	prog, err := mutation.Load(mutation.LoadConfig{Dir: dir, Patterns: []string{"./..."}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sites := mutation.Find(prog, mutation.FindConfig{})
-	maxID := 0
-	for _, s := range sites {
-		for _, m := range s.Mutants {
-			maxID = max(maxID, m.ID)
-		}
-	}
-	res, err := schemata.Rewrite(prog, prog.Packages[0], sites, nil, maxID)
+	prog, sites := loadFixture(t)
+	dir := prog.ModuleDir
+	res, err := schemata.Rewrite(prog, prog.Packages[0], sites, nil, maxID(sites))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,29 +31,86 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 		}
 		t.Errorf("fell back at %s: %s", s.Position(), reason)
 	}
-	overlay := map[string]map[string]string{"Replace": {}}
-	tmp := t.TempDir()
-	for path, src := range res.Overlay {
-		p := filepath.Join(tmp, filepath.Base(path))
-		if err := os.WriteFile(p, src, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		overlay["Replace"][path] = p
-		if orig, err := os.ReadFile(path); err == nil {
-			checkLines(t, path, orig, src)
-		}
+	overlays := map[string]map[string][]byte{"judge": res.Overlay, "trace": res.TraceOverlay}
+	for name, files := range overlays {
+		t.Run(name, func(t *testing.T) {
+			overlay := map[string]map[string]string{"Replace": {}}
+			tmp := t.TempDir()
+			for path, src := range files {
+				p := filepath.Join(tmp, filepath.Base(path))
+				if err := os.WriteFile(p, src, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				overlay["Replace"][path] = p
+				if orig, err := os.ReadFile(path); err == nil {
+					checkLines(t, path, orig, src)
+				}
+			}
+			data, _ := json.Marshal(overlay)
+			ov := filepath.Join(tmp, "overlay.json")
+			if err := os.WriteFile(ov, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("go", "test", "-count=1", "-overlay", ov, "./...")
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("go test with the overlay: %v\n%s", err, out)
+			}
+		})
 	}
-	data, _ := json.Marshal(overlay)
-	ov := filepath.Join(tmp, "overlay.json")
-	if err := os.WriteFile(ov, data, 0o644); err != nil {
+}
+
+// TestJudgeRuntimeHasNoRecorders keeps the recorders out of the runtime
+// mutants are judged with, so its helpers stay as cheap to inline as they
+// were before tracing recorded facts.
+func TestJudgeRuntimeHasNoRecorders(t *testing.T) {
+	prog, sites := loadFixture(t)
+	res, err := schemata.Rewrite(prog, prog.Packages[0], sites, nil, maxID(sites))
+	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("go", "test", "-count=1", "-overlay", ov, "./...")
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go test with the overlay: %v\n%s", err, out)
+	runtimePath := filepath.Join(prog.Packages[0].Dir, schemata.RuntimeFileName)
+	judge, trace := string(res.Overlay[runtimePath]), string(res.TraceOverlay[runtimePath])
+	if judge == "" || trace == "" {
+		t.Fatal("no runtime in the overlays")
 	}
+	for _, recorder := range []string{"_chimeraRec", "_chimeraFact", "_chimeraLogicFacts"} {
+		if strings.Contains(judge, recorder) {
+			t.Errorf("the judge runtime calls %s", recorder)
+		}
+		if !strings.Contains(trace, recorder) {
+			t.Errorf("the trace runtime doesn't call %s", recorder)
+		}
+	}
+	for path, src := range res.Overlay {
+		if path != runtimePath && string(res.TraceOverlay[path]) != string(src) {
+			t.Errorf("%s differs between the judge and trace overlays", path)
+		}
+	}
+}
+
+func loadFixture(t *testing.T) (*mutation.Program, []*mutation.Site) {
+	t.Helper()
+	dir, err := filepath.Abs("../../testdata/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog, err := mutation.Load(mutation.LoadConfig{Dir: dir, Patterns: []string{"./..."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prog, mutation.Find(prog, mutation.FindConfig{})
+}
+
+func maxID(sites []*mutation.Site) int {
+	n := 0
+	for _, s := range sites {
+		for _, m := range s.Mutants {
+			n = max(n, m.ID)
+		}
+	}
+	return n
 }
 
 // checkLines requires every top-level declaration and statement to report

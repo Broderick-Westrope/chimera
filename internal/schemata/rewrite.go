@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,8 +21,11 @@ import (
 // sites the rewrite couldn't express, which the classic engine judges.
 type Result struct {
 	// Overlay maps absolute file paths to their rewritten contents,
-	// including the runtime file. Empty when nothing was rewritten.
+	// including the runtime file, for judging. Empty when nothing was
+	// rewritten.
 	Overlay map[string][]byte
+	// TraceOverlay is Overlay with the runtime that records trace facts.
+	TraceOverlay map[string][]byte
 	// Fallback maps each site the rewrite gave up on to the reason.
 	Fallback map[*mutation.Site]string
 }
@@ -34,7 +38,7 @@ const maxRounds = 40
 // to leave to the classic engine from the start, such as those a baseline
 // bisection blamed.
 func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Site, exclude map[*mutation.Site]string, maxID int) (*Result, error) {
-	res := &Result{Overlay: map[string][]byte{}, Fallback: map[*mutation.Site]string{}}
+	res := &Result{Overlay: map[string][]byte{}, TraceOverlay: map[string][]byte{}, Fallback: map[*mutation.Site]string{}}
 	for s, reason := range exclude {
 		res.Fallback[s] = reason
 	}
@@ -85,7 +89,7 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 			}
 			files[f] = r
 		}
-		runtime := runtimeSource(pkg.Name, maxID)
+		runtime := runtimeSource(pkg.Name, maxID, true)
 		blamed, err := typeCheck(prog, pkg, files, runtime)
 		if err != nil {
 			return nil, err
@@ -105,7 +109,9 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 				}
 			}
 			if len(res.Overlay) > 0 {
-				res.Overlay[runtimePath] = runtime
+				maps.Copy(res.TraceOverlay, res.Overlay)
+				res.TraceOverlay[runtimePath] = runtime
+				res.Overlay[runtimePath] = runtimeSource(pkg.Name, maxID, false)
 			}
 			return res, nil
 		}

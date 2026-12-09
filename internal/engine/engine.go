@@ -103,7 +103,10 @@ type pkgRun struct {
 	sites    []*mutation.Site
 	fallback map[*mutation.Site]string
 	overlay  map[string][]byte
+	// bin judges mutants; traceBin is the same rewrite with the runtime
+	// that records trace facts.
 	bin      string
+	traceBin string
 	hasTests bool
 	tests    []string
 	duration map[string]time.Duration
@@ -356,6 +359,7 @@ func (e *engine) build(ctx context.Context) error {
 
 func (e *engine) buildPackage(ctx context.Context, pr *pkgRun, name string) error {
 	pr.bin = filepath.Join(e.tmp, name+".test")
+	pr.traceBin = filepath.Join(e.tmp, name+"-trace.test")
 	ok, err := e.rebuild(ctx, pr, nil)
 	if err == nil {
 		pr.hasTests = ok
@@ -389,7 +393,8 @@ func (e *engine) buildPackage(ctx context.Context, pr *pkgRun, name string) erro
 }
 
 // rebuild rewrites the package with the current fallbacks plus exclude
-// left to the classic engine, and compiles its test binary.
+// left to the classic engine, and compiles its judging and trace test
+// binaries.
 func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Site) (bool, error) {
 	excluded := map[*mutation.Site]string{}
 	for s, reason := range pr.fallback {
@@ -408,15 +413,31 @@ func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Si
 		}
 	}
 	pr.overlay = res.Overlay
-	overlay := ""
-	if len(res.Overlay) > 0 {
-		overlay, err = gotest.WriteOverlay(filepath.Join(e.tmp, filepath.Base(pr.bin)+".overlay"), res.Overlay)
-		if err != nil {
-			return false, err
+	build := func(bin string, files map[string][]byte) (bool, error) {
+		overlay := ""
+		if len(files) > 0 {
+			var err error
+			overlay, err = gotest.WriteOverlay(filepath.Join(e.tmp, filepath.Base(bin)+".overlay"), files)
+			if err != nil {
+				return false, err
+			}
 		}
+		_ = os.Remove(bin)
+		return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags)
 	}
-	_ = os.Remove(pr.bin)
-	return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, pr.bin, e.cfg.Tags)
+	var traceOK bool
+	var traceErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { traceOK, traceErr = build(pr.traceBin, res.TraceOverlay) })
+	ok, err := build(pr.bin, res.Overlay)
+	wg.Wait()
+	if err != nil {
+		return false, err
+	}
+	if traceErr != nil {
+		return false, traceErr
+	}
+	return ok && traceOK, nil
 }
 
 // schemataSites are the package's sites currently in the rewrite.
