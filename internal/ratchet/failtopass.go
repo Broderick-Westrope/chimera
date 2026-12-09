@@ -117,6 +117,7 @@ func failToPass(ctx context.Context, cfg engine.Config, opts FailToPassOptions, 
 // failPlan is what a fail-to-pass check undoes and runs.
 type failPlan struct {
 	*plan
+	log io.Writer
 	// testPkgs are the packages whose tests run.
 	testPkgs []*failPkg
 	// changed and notChecked are relative to the module; unmapped and kept
@@ -164,7 +165,7 @@ type listedPkg struct {
 const listFields = "-json=Dir,ImportPath,Module,EmbedFiles,CFiles,CXXFiles,HFiles,MFiles,FFiles,SFiles,SwigFiles,SwigCXXFiles,SysoFiles,EmbedPatterns,TestGoFiles,XTestGoFiles"
 
 func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
-	fp := &failPlan{plan: &plan{goEnv: goEnv}, codeChanged: map[string]struct{}{}}
+	fp := &failPlan{plan: &plan{goEnv: goEnv}, codeChanged: map[string]struct{}{}, log: io.Discard}
 	patterns := cfg.Patterns
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
@@ -461,6 +462,7 @@ func keptFromBranch(modRel string) bool {
 // check runs the plan's packages' tests on the old code and those that
 // fail there on the branch's, holding the copy's lock throughout.
 func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPassOptions, tmp string, rep *engine.Report, log io.Writer) error {
+	fp.log = log
 	cacheDir := opts.CacheDir
 	unlock, err := lock(ctx, fp.copyDir(cacheDir), log)
 	if err != nil {
@@ -473,6 +475,10 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 	}
 	testTime := map[string]map[string]time.Duration{}
 	suiteTime := map[string]time.Duration{}
+	// timedHere are packages timed in one run of their whole suite, where
+	// parallel tests' durations overlap, so their sum can be many times the
+	// suite's wall time.
+	timedHere := map[string]struct{}{}
 	for importPath, times := range rep.TestTime {
 		testTime[importPath] = times
 		for _, d := range times {
@@ -515,6 +521,8 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 		}
 		testTime[pk.importPath] = times
 		suiteTime[pk.importPath] = res.Wall
+		timedHere[pk.importPath] = struct{}{}
+		fmt.Fprintf(log, "chimera: fail-to-pass: %s: its tests took %s on the branch's code\n", pk.importPath, res.Wall.Round(time.Millisecond))
 	}
 	if err := fp.restoreBase(root); err != nil {
 		return err
@@ -528,7 +536,7 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 	}
 	// A run's timeout comes from the traced durations of the tests it runs;
 	// a test with none, when the timing run's output was cut short, counts
-	// the whole suite.
+	// the whole suite, and no run of a package timed here counts more.
 	budget := func(pk *failPkg) func([]string) time.Duration {
 		return func(tests []string) time.Duration {
 			coefficient := cfg.TimeoutCoefficient
@@ -544,6 +552,9 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, opts FailToPas
 			}
 			if unknown {
 				sum += suiteTime[pk.importPath]
+			}
+			if _, ok := timedHere[pk.importPath]; ok {
+				sum = min(sum, suiteTime[pk.importPath])
 			}
 			return time.Duration(coefficient*float64(sum)) + opts.RunAllowance
 		}
@@ -931,6 +942,7 @@ func (fp *failPlan) runTests(ctx context.Context, pk *failPkg, dir string, tests
 		if res.Err != nil {
 			return nil, nil, fmt.Errorf("run the tests in %s: %w", dir, res.Err)
 		}
+		fmt.Fprintf(fp.log, "chimera: fail-to-pass: %s: ran %d tests in %s of a %s budget: %s\n", pk.importPath, len(remaining), res.Wall.Round(time.Millisecond), budget.Round(time.Millisecond), runSummary(res))
 		if res.Truncated {
 			pk.result.OutputTruncated = true
 		}
@@ -969,6 +981,19 @@ func (fp *failPlan) runTests(ctx context.Context, pk *failPkg, dir string, tests
 		remaining = slices.DeleteFunc(remaining, func(t string) bool { return slices.Contains(named, t) })
 	}
 	return failed, timedOut, nil
+}
+
+// runSummary says how a test run ended, for the progress log.
+func runSummary(res gotest.Result) string {
+	switch {
+	case res.Passed:
+		return "passed"
+	case res.TimedOut:
+		return "killed at the timeout"
+	case res.Truncated:
+		return "failed, output cut"
+	}
+	return "failed"
 }
 
 // declared are the tests and fuzz targets the test files in dir declare,

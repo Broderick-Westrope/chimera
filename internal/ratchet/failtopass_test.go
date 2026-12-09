@@ -321,6 +321,42 @@ func TestOldDeadlockTimesOutAndCounts(t *testing.T) {
 	}
 }
 
+// TestParallelSuiteBudgetIsItsWallTime gives a package the engine didn't
+// trace twenty parallel tests of a second each and a test that deadlocks on
+// the old code. Their durations add up to twenty seconds, but the suite
+// takes one, and that is what the deadlock's timeout must come from.
+func TestParallelSuiteBudgetIsItsWallTime(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for a deadlock to time out")
+	}
+	counter := "package counter\n\nimport \"sync\"\n\n// Counter counts.\ntype Counter struct {\n\tmu sync.Mutex\n\tn  int\n}\n\n// Inc adds one.\nfunc (c *Counter) Inc() {\n\tc.mu.Lock()\n\tc.n++\n}\n"
+	repo := newModule(t, map[string]string{"counter/counter.go": counter})
+	replace(t, repo, "counter/counter.go", "c.mu.Lock()\n", "c.mu.Lock()\n\tdefer c.mu.Unlock()\n")
+	var b strings.Builder
+	b.WriteString("package counter\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestIncTwice(t *testing.T) {\n\tvar c Counter\n\tc.Inc()\n\tc.Inc()\n}\n")
+	for i := range 20 {
+		fmt.Fprintf(&b, "\nfunc TestParallel%d(t *testing.T) {\n\tt.Parallel()\n\ttime.Sleep(time.Second)\n}\n", i)
+	}
+	write(t, repo, "counter/counter_test.go", b.String())
+	commit(t, repo)
+	cfg := engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}
+	rep, err := engine.Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	f, err := ratchet.FailToPass(context.Background(), cfg, ratchet.FailToPassOptions{CacheDir: t.TempDir(), RunAllowance: 2 * time.Second}, rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 45*time.Second {
+		t.Errorf("the check took %s, want the deadlock cut off by a budget of about 5x the suite's 1s", took)
+	}
+	if p := pkgResult(t, f, "example.com/f2p/counter"); !slices.Equal(p.RegressionTests, []string{"TestIncTwice"}) {
+		t.Errorf("counter = %+v, want TestIncTwice a regression test", p)
+	}
+}
+
 // TestCheckStopsAtItsDeadline gives old code that deadlocks a run budget
 // longer than the check's own deadline.
 func TestCheckStopsAtItsDeadline(t *testing.T) {
