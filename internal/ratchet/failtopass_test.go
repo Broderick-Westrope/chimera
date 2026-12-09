@@ -278,12 +278,52 @@ func TestOldDeadlockTimesOutAndCounts(t *testing.T) {
 	if err := ratchet.FailToPass(context.Background(), cfg, t.TempDir(), rep); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 30*time.Second {
-		t.Errorf("the check took %s, want the deadlock cut off after a 2s budget", took)
+	if took := time.Since(start); took > 60*time.Second {
+		t.Errorf("the check took %s, want the deadlock cut off twice by the budget", took)
 	}
 	p := pkgResult(t, rep.FailToPass, "example.com/f2p/counter")
 	if !slices.Equal(p.TimedOut, []string{"TestIncTwice"}) || !slices.Equal(p.RegressionTests, []string{"TestIncTwice"}) {
 		t.Errorf("counter = %+v, want TestIncTwice timed out on the old code and a regression test", p)
+	}
+}
+
+// TestOldFailureMustRepeat fails a test once on the old code, through a
+// marker file, and passes it from then on.
+func TestOldFailureMustRepeat(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy")
+	}
+	t.Setenv("F2P_MARKERS", t.TempDir())
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/flaky_test.go", "package clamp\n\nimport (\n\t\"os\"\n\t\"path/filepath\"\n\t\"testing\"\n)\n\nfunc TestFlaky(t *testing.T) {\n\tif Clamp(20) != 11 {\n\t\treturn\n\t}\n\tmarker := filepath.Join(os.Getenv(\"F2P_MARKERS\"), \"old\")\n\tif _, err := os.Stat(marker); err != nil {\n\t\tos.WriteFile(marker, nil, 0o644)\n\t\tt.Fatal(\"first run on the old code\")\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	p := pkgResult(t, f, "example.com/f2p/clamp")
+	if len(p.RegressionTests) > 0 || !slices.Equal(p.FlakyOnOld, []string{"TestFlaky"}) || !f.Untested {
+		t.Errorf("clamp = %+v (untested %v), want TestFlaky flaky on the old code, not a regression test", p, f.Untested)
+	}
+}
+
+// TestPackageStillUnbuiltAfterFiveRoundsIsNotChecked chains test files, each
+// using a helper from the one before, the first of which needs the
+// branch's code, so leaving them out takes more rounds than allowed.
+func TestPackageStillUnbuiltAfterFiveRoundsIsNotChecked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a module copy")
+	}
+	repo := newModule(t, map[string]string{"chain/chain.go": "package chain\n\n// One is one.\nfunc One() int { return 1 }\n"})
+	write(t, repo, "chain/chain.go", "package chain\n\n// One is one.\nfunc One() int { return 1 }\n\n// Two is two.\nfunc Two() int { return 2 }\n")
+	write(t, repo, "chain/h0_test.go", "package chain\n\nfunc h0() int { return Two() }\n")
+	for i := 1; i <= 6; i++ {
+		write(t, repo, fmt.Sprintf("chain/h%d_test.go", i), fmt.Sprintf("package chain\n\nfunc h%d() int { return h%d() }\n", i, i-1))
+	}
+	write(t, repo, "chain/chain_test.go", "package chain\n\nimport \"testing\"\n\nfunc TestChain(t *testing.T) {\n\tif h6() != 2 {\n\t\tt.Error(\"h6() != 2\")\n\t}\n}\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Error(\"One() != 1\")\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	p := pkgResult(t, f, "example.com/f2p/chain")
+	if !p.NotBuilt || p.TestedByCompilation || !f.Untested {
+		t.Errorf("chain = %+v (untested %v), want it not built and not checked", p, f.Untested)
 	}
 }
 

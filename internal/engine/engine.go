@@ -186,6 +186,12 @@ type FailToPassPackage struct {
 	// TimedOut are tests that ran out of time on the old code, which
 	// counts as failing there.
 	TimedOut []string
+	// FlakyOnOld failed on the old code and passed when run again there,
+	// so they count for nothing.
+	FlakyOnOld []string
+	// NotBuilt is true when the package's tests still didn't build on the
+	// old code after the rounds of leaving test files out, so none ran.
+	NotBuilt bool
 	NoTests  bool
 }
 

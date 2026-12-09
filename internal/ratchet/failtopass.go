@@ -482,9 +482,26 @@ func (fp *failPlan) check(ctx context.Context, cfg engine.Config, cacheDir, tmp 
 				return err
 			}
 		}
-		pk.failed, pk.result.TimedOut, err = fp.runTests(ctx, pk.bin, dir, tests, budget(pk))
+		failed, timedOut, err := fp.runTests(ctx, pk.bin, dir, tests, budget(pk))
 		if err != nil {
 			return err
+		}
+		if len(failed) == 0 {
+			continue
+		}
+		again, _, err := fp.runTests(ctx, pk.bin, dir, failed, budget(pk))
+		if err != nil {
+			return err
+		}
+		for _, test := range failed {
+			if !slices.Contains(again, test) {
+				pk.result.FlakyOnOld = append(pk.result.FlakyOnOld, test)
+				continue
+			}
+			pk.failed = append(pk.failed, test)
+			if slices.Contains(timedOut, test) {
+				pk.result.TimedOut = append(pk.result.TimedOut, test)
+			}
 		}
 	}
 
@@ -536,6 +553,7 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 	leftOutDecls := map[string]struct{}{}
 	var direct []string
 	built := false
+	unbuilt := ""
 	for round := range maxRestoreRounds + 1 {
 		out, err := fp.buildTests(ctx, dir, pk.bin, tags)
 		if err == nil {
@@ -606,6 +624,7 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 			}
 		}
 		if len(named) == 0 || round == maxRestoreRounds {
+			unbuilt = string(out)
 			break
 		}
 		for _, rel := range named {
@@ -625,6 +644,13 @@ func (fp *failPlan) buildOld(ctx context.Context, root string, pk *failPkg, tags
 		}
 	} else {
 		pk.bin = ""
+	}
+	if unbuilt != "" {
+		// Leaving out more files could still turn up a test that fails on
+		// the old code, so the package counts for nothing.
+		pk.result.NotBuilt = true
+		pk.result.CompileErrors = unbuilt
+		return nil
 	}
 	newTests, err := fp.newTests(pk, direct)
 	if err != nil {

@@ -135,6 +135,7 @@ func Text(w io.Writer, r *engine.Report) {
 				{"failing for other reasons, on the old code and the branch's", p.FailingForOtherReasons},
 				{"test files left out, since they need the branch's code", p.FilesLeftOut},
 				{"test files left out, since they use one left out", p.FilesLeftOutTransitively},
+				{"failed once on the old code and passed when run again", p.FlakyOnOld},
 			} {
 				if len(list.items) > 0 {
 					fmt.Fprintf(w, "  %s: %s\n", list.title, summarise(list.items, 5))
@@ -150,7 +151,14 @@ func Text(w io.Writer, r *engine.Report) {
 					fmt.Fprintf(w, "    %s\n", line)
 				}
 			}
+			if p.NotBuilt {
+				fmt.Fprintln(w, "  not checked: its tests still don't build on the old code after leaving test files out for five rounds")
+				for _, line := range strings.Split(strings.TrimRight(p.CompileErrors, "\n"), "\n") {
+					fmt.Fprintf(w, "    %s\n", line)
+				}
+			}
 			switch {
+			case p.NotBuilt:
 			case p.NoTests:
 				fmt.Fprintln(w, "  no tests")
 			case len(p.RegressionTests) == 0 && !p.TestedByCompilation:
@@ -353,6 +361,8 @@ type jsonFailToPassPackage struct {
 	FilesLeftOutTransitively []string `json:"files_left_out_transitively"`
 	FailingForOtherReasons   []string `json:"failing_for_other_reasons"`
 	TimedOut                 []string `json:"timed_out"`
+	FlakyOnOld               []string `json:"flaky_on_old"`
+	NotBuilt                 bool     `json:"not_built"`
 	NoTests                  bool     `json:"no_tests"`
 }
 
@@ -453,6 +463,8 @@ func JSON(path string, r *engine.Report) error {
 				FilesLeftOutTransitively: nonNil(p.FilesLeftOutTransitively),
 				FailingForOtherReasons:   nonNil(p.FailingForOtherReasons),
 				TimedOut:                 nonNil(p.TimedOut),
+				FlakyOnOld:               nonNil(p.FlakyOnOld),
+				NotBuilt:                 p.NotBuilt,
 				NoTests:                  p.NoTests,
 			})
 		}
