@@ -263,8 +263,9 @@ func quoteArg(s string) (string, error) {
 	return "", fmt.Errorf("the go command can't quote %s, which holds both kinds of quote", s)
 }
 
-// copyRoot is where the ratchet keeps its base copies: the user cache
-// directory, or the temporary directory when there's none.
+// copyRoot is where the ratchet and the fail-to-pass check keep their copy
+// of the module: the user cache directory, or the temporary directory when
+// there's none.
 func copyRoot() string {
 	dir, err := os.UserCacheDir()
 	if err != nil {

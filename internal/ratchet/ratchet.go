@@ -1,5 +1,7 @@
-// Package ratchet checks that a branch didn't weaken its tests: every
-// mutant the base branch's tests kill must still be killed by the branch's.
+// Package ratchet checks a branch's tests against its merge base in a copy
+// of the module: every mutant the base's tests kill must still be killed by
+// the branch's, and with the fail-to-pass check some branch test must fail
+// on the base's code.
 package ratchet
 
 import (
