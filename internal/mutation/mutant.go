@@ -129,7 +129,23 @@ type Mutant struct {
 	// Form names the schemata rewrite used, for --verify's stratified
 	// sample. Empty when the classic engine judged the mutant.
 	Form string
+	// Gap says what let a LIVED mutant live, Hint says it in words, and
+	// InfectedBy names the tests that changed the value at its site.
+	Gap        Gap
+	Hint       string
+	InfectedBy []string
 }
+
+// Gap is what a surviving mutant's tests are missing: an input that tells
+// the mutant apart from the original, or an assertion on a difference a
+// test already makes.
+type Gap string
+
+const (
+	GapInput     Gap = "input"
+	GapAssertion Gap = "assertion"
+	GapUnknown   Gap = "unknown"
+)
 
 // Original is the source line holding the mutant's operator.
 func (m *Mutant) Original() string {

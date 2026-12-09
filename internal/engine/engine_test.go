@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
@@ -84,6 +85,58 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		}
 		if m.Status != status {
 			t.Errorf("%s: got %s, want %s (%s)", id, m.Status, status, m.Reason)
+		}
+	}
+}
+
+// TestFixtureGaps checks what the trace says let each surviving mutant
+// live.
+func TestFixtureGaps(t *testing.T) {
+	dir, err := filepath.Abs("../../testdata/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := engine.Run(context.Background(), engine.Config{
+		Dir:      dir,
+		Patterns: []string{"./gaps"},
+		NoCache:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Warnings) > 0 {
+		t.Errorf("warnings: %v", rep.Warnings)
+	}
+	type want struct {
+		status     mutation.Status
+		gap        mutation.Gap
+		hint       string
+		infectedBy []string
+	}
+	cases := map[string]want{
+		"gaps/gaps.go:Over:CONDITIONALS_BOUNDARY#1": {mutation.Lived, mutation.GapInput, "no test runs this with `x` equal to `limit`: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Over:CONDITIONALS_NEGATION#1": {mutation.Killed, "", "", nil},
+		"gaps/gaps.go:Scale:ARITHMETIC_BASE#1":      {mutation.Lived, mutation.GapAssertion, "TestScale changed this value and passed: assert on what it affects, or the code is redundant", []string{"TestScale"}},
+		"gaps/gaps.go:Name:CONDITIONALS_NEGATION#1": {mutation.Lived, mutation.GapInput, "no test runs this with `p == nil` true: add one, or the code behaves the same there", nil},
+		"gaps/gaps.go:Sign:CONDITIONALS_NEGATION#1": {mutation.Lived, mutation.GapAssertion, "TestSign ran this with `x == 0` both true and false and passed with it flipped: assert on what each way does, or the code is redundant", []string{"TestSign"}},
+		"gaps/gaps.go:Flip:INVERT_NEGATIVES#1":      {mutation.Lived, mutation.GapUnknown, "", nil},
+		"gaps/gaps.go:Times:ARITHMETIC_BASE#1":      {mutation.Killed, "", "", nil},
+	}
+	byID := map[string]*mutation.Mutant{}
+	for _, m := range rep.Mutants {
+		byID[m.StableID] = m
+	}
+	for id, w := range cases {
+		m := byID[id]
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Engine != mutation.EngineSchemata {
+			t.Errorf("%s: engine %s (%s)", id, m.Engine, m.Reason)
+		}
+		if m.Status != w.status || m.Gap != w.gap || m.Hint != w.hint || !slices.Equal(m.InfectedBy, w.infectedBy) {
+			t.Errorf("%s:\ngot  %s %q %q %v\nwant %s %q %q %v", id, m.Status, m.Gap, m.Hint, m.InfectedBy, w.status, w.gap, w.hint, w.infectedBy)
 		}
 	}
 }

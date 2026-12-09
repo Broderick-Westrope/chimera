@@ -44,7 +44,9 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "            id: %s\n", m.StableID)
 		fmt.Fprintf(w, "            - %s\n", strings.TrimSpace(m.Original()))
 		fmt.Fprintf(w, "            + %s\n", strings.TrimSpace(m.Mutated()))
-		if len(m.TestsRun) > 0 && m.Status == mutation.Lived {
+		if m.Status == mutation.Lived && m.Hint != "" {
+			fmt.Fprintf(w, "            %s gap: %s\n", m.Gap, m.Hint)
+		} else if len(m.TestsRun) > 0 && m.Status == mutation.Lived {
 			fmt.Fprintf(w, "            reached by %s\n", summarise(m.TestsRun, 5))
 		}
 		if m.Reason != "" && m.Status != mutation.NotCovered {
@@ -71,6 +73,15 @@ func Text(w io.Writer, r *engine.Report) {
 	if runnable > 0 {
 		fmt.Fprintf(w, "Mutator coverage: %.2f%%\n", 100*float64(judged)/float64(runnable))
 	}
+	if gaps := gapCounts(r.Mutants); len(gaps) > 0 {
+		var parts []string
+		for _, g := range []mutation.Gap{mutation.GapInput, mutation.GapAssertion, mutation.GapUnknown} {
+			if n := gaps[g]; n > 0 {
+				parts = append(parts, fmt.Sprintf("%s %d", g, n))
+			}
+		}
+		fmt.Fprintf(w, "Lived by gap: %s\n", strings.Join(parts, ", "))
+	}
 	fmt.Fprintf(w, "Engines: %d schemata, %d classic\n", engines[mutation.EngineSchemata], engines[mutation.EngineClassic])
 	if r.StageOneTried > 0 {
 		fmt.Fprintf(w, "Stage one killed %d of %d mutants (%.0f%%)\n", r.StageOneKilled, r.StageOneTried, 100*float64(r.StageOneKilled)/float64(r.StageOneTried))
@@ -87,6 +98,17 @@ func Text(w io.Writer, r *engine.Report) {
 		phases = append(phases, fmt.Sprintf("%s %s", p.Name, p.Duration.Round(time.Millisecond)))
 	}
 	fmt.Fprintf(w, "Time: %s on %d workers (%s)\n", r.Total.Round(time.Millisecond), r.Workers, strings.Join(phases, ", "))
+}
+
+// gapCounts counts LIVED mutants by gap.
+func gapCounts(ms []*mutation.Mutant) map[mutation.Gap]int {
+	out := map[mutation.Gap]int{}
+	for _, m := range ms {
+		if m.Status == mutation.Lived && m.Gap != "" {
+			out[m.Gap]++
+		}
+	}
+	return out
 }
 
 func summarise(items []string, n int) string {
@@ -127,7 +149,9 @@ type jsonReport struct {
 	Disagreements  []string       `json:"disagreements"`
 	Warnings       []string       `json:"warnings"`
 	Counts         map[string]int `json:"counts"`
-	Mutants        []jsonMutant   `json:"mutants"`
+	// Gaps counts LIVED mutants by operator and then gap.
+	Gaps    map[string]map[string]int `json:"gaps"`
+	Mutants []jsonMutant              `json:"mutants"`
 }
 
 type jsonPhase struct {
@@ -158,6 +182,9 @@ type jsonMutant struct {
 	KilledBy        string   `json:"killed_by,omitempty"`
 	Reason          string   `json:"reason,omitempty"`
 	DurationSeconds float64  `json:"duration_seconds,omitempty"`
+	Gap             string   `json:"gap,omitempty"`
+	Hint            string   `json:"hint,omitempty"`
+	InfectedBy      []string `json:"infected_by,omitempty"`
 }
 
 // JSON writes every mutant, for agents and scripts.
@@ -171,6 +198,7 @@ func JSON(path string, r *engine.Report) error {
 		Verified:       r.Verified,
 		Warnings:       r.Warnings,
 		Counts:         map[string]int{},
+		Gaps:           map[string]map[string]int{},
 		Disagreements:  []string{},
 	}
 	for _, p := range r.Phases {
@@ -182,6 +210,13 @@ func JSON(path string, r *engine.Report) error {
 	for _, m := range sorted(r.Mutants, func(*mutation.Mutant) bool { return true }) {
 		pos := m.Site.Position()
 		out.Counts[m.Status.String()]++
+		if m.Status == mutation.Lived && m.Gap != "" {
+			op := m.Operator.String()
+			if out.Gaps[op] == nil {
+				out.Gaps[op] = map[string]int{}
+			}
+			out.Gaps[op][string(m.Gap)]++
+		}
 		out.Mutants = append(out.Mutants, jsonMutant{
 			ID:              m.StableID,
 			Status:          m.Status.String(),
@@ -200,6 +235,9 @@ func JSON(path string, r *engine.Report) error {
 			KilledBy:        m.KilledBy,
 			Reason:          m.Reason,
 			DurationSeconds: m.Duration.Seconds(),
+			Gap:             string(m.Gap),
+			Hint:            m.Hint,
+			InfectedBy:      m.InfectedBy,
 		})
 	}
 	data, err := json.MarshalIndent(out, "", "  ")

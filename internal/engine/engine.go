@@ -111,6 +111,9 @@ type pkgRun struct {
 	reach map[int][]string
 	// traced is the set of tests whose reach is known.
 	traced map[string]bool
+	// facts maps a mutant ID to what each test's trace saw of it besides
+	// reach.
+	facts  map[int]map[string]testFacts
 	failed []string
 	// kills counts how many mutants each test has killed so far, so later
 	// mutants try proven killers first.
@@ -200,6 +203,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		return nil, ctx.Err()
 	}
 
+	e.classifyGaps()
 	e.collectReached()
 	e.report.Total = time.Since(start)
 	if !cfg.NoCache {

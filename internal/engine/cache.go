@@ -33,6 +33,9 @@ type cachedPackage struct {
 	// Reached has an entry, possibly empty, for every mutant the run
 	// judged, so a missing entry means "unknown", not "reached by none".
 	Reached map[string][]string `json:"reached"`
+	// Facts are what each reaching test's trace saw of a mutant besides
+	// reach, in the runtime's letters (schemata.FactKinds).
+	Facts map[string]map[string]string `json:"facts,omitempty"`
 }
 
 func cachePath(moduleDir string) (string, error) {
@@ -70,7 +73,7 @@ func saveLastRun(e *engine) error {
 		if !pr.hasTests {
 			continue
 		}
-		cp := &cachedPackage{Files: hashFiles(pr.pkg.Dir), Tests: pr.tests, Reached: map[string][]string{}, Durations: map[string]int64{}}
+		cp := &cachedPackage{Files: hashFiles(pr.pkg.Dir), Tests: pr.tests, Reached: map[string][]string{}, Durations: map[string]int64{}, Facts: map[string]map[string]string{}}
 		for t, d := range pr.duration {
 			cp.Durations[t] = d.Milliseconds()
 		}
@@ -78,6 +81,12 @@ func saveLastRun(e *engine) error {
 			for _, m := range s.Mutants {
 				if m.Engine == mutation.EngineSchemata {
 					cp.Reached[m.StableID] = append([]string{}, pr.reach[m.ID]...)
+					for t, f := range pr.facts[m.ID] {
+						if cp.Facts[m.StableID] == nil {
+							cp.Facts[m.StableID] = map[string]string{}
+						}
+						cp.Facts[m.StableID][t] = f.String()
+					}
 				}
 			}
 		}
@@ -101,6 +110,9 @@ type cachedReach struct {
 	// reached are tests the last run saw reach the mutant, in unchanged
 	// test files, with their traced durations. They needn't be traced again.
 	reached map[string]time.Duration
+	// facts are what the last run's trace of each reached test saw of the
+	// mutant besides reach.
+	facts map[string]testFacts
 	// retrace are tests that are new or in a changed test file, which
 	// must be traced to learn whether they reach it.
 	retrace []string
@@ -152,7 +164,7 @@ func (lr *lastRun) reachFor(pkg *mutation.Package, stableID string, current []st
 			retrace[t] = true
 		}
 	}
-	out := cachedReach{reached: map[string]time.Duration{}}
+	out := cachedReach{reached: map[string]time.Duration{}, facts: map[string]testFacts{}}
 	for _, t := range reached {
 		if !slices.Contains(current, t) || retrace[t] {
 			continue
@@ -164,6 +176,7 @@ func (lr *lastRun) reachFor(pkg *mutation.Package, stableID string, current []st
 			continue
 		}
 		out.reached[t] = time.Duration(ms) * time.Millisecond
+		out.facts[t] = parseFacts(cp.Facts[stableID][t])
 	}
 	for _, t := range current {
 		if retrace[t] {
