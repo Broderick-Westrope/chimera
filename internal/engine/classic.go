@@ -67,11 +67,11 @@ func (e *engine) classic(ctx context.Context) {
 	parallel(ctx, max(1, e.cfg.Workers/2), fns)
 }
 
-// confirm runs each surviving mutant's Config.Confirm test alone against
+// confirm runs each surviving mutant's Config.ConfirmedBy test alone against
 // it, with the same confirmation as a staged kill, so a kill another run
 // saw isn't called lost just because this run's stages missed it.
 func (e *engine) confirm(ctx context.Context) {
-	if len(e.cfg.Confirm) == 0 {
+	if len(e.cfg.ConfirmedBy) == 0 {
 		return
 	}
 	var fns []func()
@@ -81,7 +81,7 @@ func (e *engine) confirm(ctx context.Context) {
 		}
 		for _, s := range pr.sites {
 			for _, m := range s.Mutants {
-				test := e.cfg.Confirm[m.StableID]
+				test := e.cfg.ConfirmedBy[m.StableID]
 				if test == "" || !slices.Contains(pr.tests, test) || (m.Status != mutation.Lived && m.Status != mutation.NotCovered) {
 					continue
 				}

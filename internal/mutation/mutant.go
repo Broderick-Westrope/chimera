@@ -165,6 +165,9 @@ type Mutant struct {
 	InfectedBy []string
 	// KilledOnBaseBy names the base test that killed a WEAKENED mutant.
 	KilledOnBaseBy string
+	// IncludedOnly is true for a mutant FindConfig.IncludeIDs admitted on
+	// a line the line filter left out.
+	IncludedOnly bool
 }
 
 // Gap is what a surviving mutant's tests are missing: an input that tells

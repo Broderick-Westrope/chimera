@@ -457,6 +457,22 @@ func TestBaseTimeoutsAreNotAccused(t *testing.T) {
 	}
 }
 
+// TestBaseKillTheBranchTimesOutIsReported changes a test so the mutant the
+// base's test killed now hangs it, and checks the mutant stays in the report
+// as TIMED OUT rather than being dropped as a kill that still holds.
+func TestBaseKillTheBranchTimesOutIsReported(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the engine twice and waits out a timeout")
+	}
+	repo := newRepo(t)
+	replace(t, repo, "sign/sign_test.go", "if got := Sign(5); got != 1 {\n\t\tt.Errorf(\"Sign(5) = %d, want 1\", got)\n\t}", "for Sign(5) != 1 {\n\t}")
+	commit(t, repo)
+	rep := run(t, repo, t.TempDir())
+	if m := mutant(t, rep, "sign/sign.go:Sign:CONDITIONALS_NEGATION#1"); m.Status != mutation.TimedOut {
+		t.Errorf("the negation is %s, want TIMED OUT", m.Status)
+	}
+}
+
 // TestGivenBackFileGetsTheBranchsHelpers renames a function and moves a
 // test helper out of its test file into a new one. The base's file then
 // doesn't compile and is given back, and needs the new file to compile.

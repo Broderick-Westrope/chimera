@@ -30,12 +30,14 @@ type Config struct {
 	Patterns []string
 	// Diff limits mutants to lines added since this git ref.
 	Diff string
-	// Include adds the mutants with these stable IDs to those Diff admits.
-	Include map[string]bool
-	// Confirm maps a stable ID to a test that killed the mutant elsewhere.
+	// IncludeIDs adds the mutants with these stable IDs to those Diff
+	// admits.
+	IncludeIDs map[string]struct{}
+	// ConfirmedBy maps a stable ID to a test that killed the mutant
+	// elsewhere.
 	// When the mutant survives, that test is run alone against it, and a
 	// confirmed failure there kills it.
-	Confirm map[string]string
+	ConfirmedBy map[string]string
 	// Mutant re-judges only the mutant with this stable ID (or a unique
 	// prefix of one).
 	Mutant             string
@@ -365,7 +367,7 @@ func (e *engine) warn(format string, args ...any) {
 }
 
 func (e *engine) findSites() error {
-	findCfg := mutation.FindConfig{Operators: e.cfg.Operators, Include: e.cfg.Include}
+	findCfg := mutation.FindConfig{Operators: e.cfg.Operators, IncludeIDs: e.cfg.IncludeIDs}
 	if e.cfg.Diff != "" && e.cfg.Mutant == "" {
 		lines, err := diff.Changed(e.prog.ModuleDir, e.cfg.Diff)
 		if err != nil {

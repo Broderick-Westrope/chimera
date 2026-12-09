@@ -2,6 +2,7 @@ package mutation_test
 
 import (
 	"go/ast"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -241,17 +242,26 @@ func TestIncludeAdmitsMutantsOutsideTheLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got []string
+	got := map[string]*mutation.Mutant{}
 	sites := mutation.Find(prog, mutation.FindConfig{
-		Lines:   func(string, int) bool { return false },
-		Include: map[string]bool{"p/p.go:Less:CONDITIONALS_NEGATION#1": true},
+		Lines:      func(_ string, line int) bool { return line == 3 },
+		IncludeIDs: map[string]struct{}{"p/p.go:Less:CONDITIONALS_NEGATION#1": {}},
 	})
 	for _, s := range sites {
 		for _, m := range s.Mutants {
-			got = append(got, m.StableID)
+			got[m.StableID] = m
 		}
 	}
-	if want := []string{"p/p.go:Less:CONDITIONALS_NEGATION#1"}; !slices.Equal(got, want) {
-		t.Errorf("mutants = %v, want %v", got, want)
+	want := map[string]bool{
+		"p/p.go:Add:ARITHMETIC_BASE#1":        false,
+		"p/p.go:Less:CONDITIONALS_NEGATION#1": true,
+	}
+	if ids := slices.Sorted(maps.Keys(got)); !slices.Equal(ids, slices.Sorted(maps.Keys(want))) {
+		t.Fatalf("mutants = %v, want %v", ids, slices.Sorted(maps.Keys(want)))
+	}
+	for id, includedOnly := range want {
+		if got[id].IncludedOnly != includedOnly {
+			t.Errorf("%s: IncludedOnly = %v, want %v", id, got[id].IncludedOnly, includedOnly)
+		}
 	}
 }

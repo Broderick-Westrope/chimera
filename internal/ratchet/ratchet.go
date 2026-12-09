@@ -53,11 +53,11 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 	}
 	summary.BaseTime = time.Since(start)
 
-	cfg.Include = map[string]bool{}
-	cfg.Confirm = map[string]string{}
+	cfg.IncludeIDs = map[string]struct{}{}
+	cfg.ConfirmedBy = map[string]string{}
 	for id, m := range killed {
-		cfg.Include[id] = true
-		cfg.Confirm[id] = m.KilledBy
+		cfg.IncludeIDs[id] = struct{}{}
+		cfg.ConfirmedBy[id] = m.KilledBy
 	}
 	rep, err := engine.Run(ctx, cfg)
 	if err != nil {
@@ -72,10 +72,6 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 			return nil, fmt.Errorf("ratchet: the base's tests killed %s, but the branch run has no such mutant, so the copy's code differs from the working tree's", id)
 		}
 	}
-	lines, err := diff.Changed(plan.moduleDir, cfg.Diff)
-	if err != nil {
-		return nil, err
-	}
 	kept := rep.Mutants[:0]
 	for _, m := range rep.Mutants {
 		b := killed[m.StableID]
@@ -85,7 +81,7 @@ func Run(ctx context.Context, cfg engine.Config, cacheDir string) (*engine.Repor
 		}
 		// The base's kills that still hold are only there to be checked;
 		// a --diff report never had them.
-		if m.Status == mutation.Weakened || b == nil || lines.Contains(resolve(m.Site.File.Path), m.Site.Position().Line) {
+		if !m.IncludedOnly || m.Status != mutation.Killed {
 			kept = append(kept, m)
 		}
 	}
@@ -156,7 +152,7 @@ func (p *plan) compareBase(ctx context.Context, cfg engine.Config, cacheDir stri
 	baseCfg := cfg
 	baseCfg.Dir = filepath.Join(root, p.moduleRel)
 	baseCfg.Diff = ""
-	baseCfg.Include = nil
+	baseCfg.IncludeIDs = nil
 	baseCfg.Patterns = summary.Packages
 	baseCfg.SkipFailingTests = true
 	baseCfg.NoCache = true

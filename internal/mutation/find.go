@@ -15,9 +15,9 @@ type FindConfig struct {
 	// Lines reports whether a line of a file (by absolute path) is in
 	// scope; nil means every line.
 	Lines func(path string, line int) bool
-	// Include admits mutants with these stable IDs on lines Lines leaves
-	// out.
-	Include map[string]bool
+	// IncludeIDs admits mutants with these stable IDs on lines Lines leaves
+	// out, marked IncludedOnly.
+	IncludeIDs map[string]struct{}
 }
 
 // Find returns the sites in the program's packages, in source order, with
@@ -179,10 +179,11 @@ func (f *finder) visit(n ast.Node) {
 	pos := site.Position()
 	inLines := f.cfg.Lines == nil || f.cfg.Lines(f.file.Path, pos.Line)
 	for i, r := range reps {
-		if !f.enabled(r.op) || (!inLines && !f.cfg.Include[stableIDs[i]]) {
+		_, included := f.cfg.IncludeIDs[stableIDs[i]]
+		if !f.enabled(r.op) || (!inLines && !included) {
 			continue
 		}
-		m := &Mutant{StableID: stableIDs[i], Site: site, Operator: r.op, To: r.to}
+		m := &Mutant{StableID: stableIDs[i], Site: site, Operator: r.op, To: r.to, IncludedOnly: !inLines}
 		if reason := f.unviable(n, r); reason != "" {
 			m.Status = NotViable
 			m.Reason = reason
