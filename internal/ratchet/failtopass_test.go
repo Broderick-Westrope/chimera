@@ -223,6 +223,27 @@ func TestNewRunLeavesOutWhatTheOldRunLeftOut(t *testing.T) {
 	}
 }
 
+// TestNonGoFilesOutsideTheBuildKeepTheBranchsVersion adds a fixture outside
+// testdata with a test that reads it, which deleting in the old state
+// would turn into a regression test.
+func TestNonGoFilesOutsideTheBuildKeepTheBranchsVersion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a module copy twice")
+	}
+	repo := newModule(t, map[string]string{"clamp/clamp.go": clampGo, "clamp/clamp_test.go": clampTest})
+	replace(t, repo, "clamp/clamp.go", "return 11", "return 10")
+	write(t, repo, "clamp/fixtures/cases.txt", "3\n")
+	write(t, repo, "clamp/cases_test.go", "package clamp\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestCases(t *testing.T) {\n\tif _, err := os.ReadFile(\"fixtures/cases.txt\"); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n")
+	commit(t, repo)
+	f := failToPass(t, repo).FailToPass
+	if got := regressionTests(f, "example.com/f2p/clamp"); len(got) > 0 || !f.Untested {
+		t.Errorf("regression tests = %v (untested %v), want none", got, f.Untested)
+	}
+	if !slices.Equal(f.KeptFromBranch, []string{"clamp/fixtures/cases.txt"}) || !slices.Equal(f.Changed, []string{"clamp/clamp.go"}) {
+		t.Errorf("kept %v, changed %v, want the fixture kept and clamp.go changed", f.KeptFromBranch, f.Changed)
+	}
+}
+
 func TestTestNeedingGitFailsForOtherReasons(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs a module copy twice")
@@ -457,7 +478,9 @@ func TestFailToPassChecksCatchACopyThatDiffers(t *testing.T) {
 			wantErr: "clamp/large_test.go",
 		},
 		"new left-out test file is back": {
-			corrupt: func(t *testing.T, root string) { write(t, root, "clamp/export_test.go", "package clamp\n\nvar Limit = limit\n") },
+			corrupt: func(t *testing.T, root string) {
+				write(t, root, "clamp/export_test.go", "package clamp\n\nvar Limit = limit\n")
+			},
 			wantErr: "clamp/export_test.go",
 		},
 	}

@@ -60,7 +60,7 @@ func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *en
 	if err != nil {
 		return err
 	}
-	out := &engine.FailToPass{Changed: fp.changed, NotChecked: fp.notChecked}
+	out := &engine.FailToPass{Changed: fp.changed, NotChecked: fp.notChecked, Unmapped: fp.unmapped, KeptFromBranch: fp.kept}
 	if len(fp.changed) > 0 {
 		if err := fp.check(ctx, cfg, cacheDir, tmp, rep, log); err != nil {
 			return err
@@ -82,9 +82,15 @@ func FailToPass(ctx context.Context, cfg engine.Config, cacheDir string, rep *en
 type failPlan struct {
 	*plan
 	pkgs []*failPkg
-	// changed and notChecked are relative to the module.
+	// changed and notChecked are relative to the module; unmapped and kept
+	// to the toplevel.
 	changed    []string
 	notChecked []string
+	unmapped   []string
+	kept       []string
+	// codeChanged are the directories of packages in the patterns whose
+	// build inputs changed.
+	codeChanged map[string]struct{}
 	// tests are the changed test files and testdata, relative to the
 	// toplevel, which the copy keeps as the working tree has them.
 	tests []string
@@ -109,24 +115,117 @@ type listedPkg struct {
 	// The files besides Go files that go into the package's build.
 	EmbedFiles, CFiles, CXXFiles, HFiles, MFiles, FFiles, SFiles []string
 	SwigFiles, SwigCXXFiles, SysoFiles                           []string
+	EmbedPatterns                                                []string
 	TestGoFiles, XTestGoFiles                                    []string
 }
 
+const listFields = "-json=Dir,ImportPath,Module,EmbedFiles,CFiles,CXXFiles,HFiles,MFiles,FFiles,SFiles,SwigFiles,SwigCXXFiles,SysoFiles,EmbedPatterns,TestGoFiles,XTestGoFiles"
+
 func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
-	fp := &failPlan{plan: &plan{goEnv: goEnv}}
+	fp := &failPlan{plan: &plan{goEnv: goEnv}, codeChanged: map[string]struct{}{}}
 	patterns := cfg.Patterns
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
 	}
-	args := []string{"list", "-json=Dir,ImportPath,Module,EmbedFiles,CFiles,CXXFiles,HFiles,MFiles,FFiles,SFiles,SwigFiles,SwigCXXFiles,SysoFiles,TestGoFiles,XTestGoFiles"}
-	if cfg.Tags != "" {
-		args = append(args, "-tags", cfg.Tags)
-	}
-	out, err := fp.goCmd(cfg.Dir, append(args, patterns...)...)
+	var err error
+	fp.branch, err = diff.Compare(cfg.Dir, cfg.Diff)
 	if err != nil {
 		return nil, err
 	}
-	fp.branch, err = diff.Compare(cfg.Dir, cfg.Diff)
+	inPatterns, err := fp.list(cfg.Dir, cfg.Tags, patterns)
+	if err != nil {
+		return nil, err
+	}
+	for _, lp := range inPatterns {
+		if lp.Module != nil && lp.Module.Dir != "" {
+			fp.moduleDir = resolve(lp.Module.Dir)
+			break
+		}
+	}
+	if fp.moduleDir == "" {
+		return nil, errors.New("the packages are not in a Go module")
+	}
+	moduleRel, err := filepath.Rel(fp.branch.Root, fp.moduleDir)
+	if err != nil {
+		return nil, fmt.Errorf("find the module in the git toplevel: %w", err)
+	}
+	fp.moduleRel = moduleRel
+	// Changed packages outside the patterns still get their old code, and
+	// their build inputs are told apart from files nothing builds from.
+	inModule, err := fp.list(fp.moduleDir, cfg.Tags, []string{"-e", "./..."})
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(inModule, inPatterns)
+
+	ctxt := buildContext(cfg.Tags)
+	run := map[string]struct{}{}
+	for _, c := range fp.branch.Changes {
+		modRel, ok := fp.inModule(c.Path)
+		if !ok || keptFromBranch(modRel) {
+			fp.kept = append(fp.kept, c.Path)
+			continue
+		}
+		dir, _, isTest := owner(c.Path)
+		if isTest {
+			fp.tests = append(fp.tests, c.Path)
+			if _, ok := inPatterns[dir]; ok {
+				run[dir] = struct{}{}
+			}
+			continue
+		}
+		dir, in, err := fp.buildInput(c, inModule, ctxt)
+		if err != nil {
+			return nil, err
+		}
+		if in == inputNone {
+			fp.kept = append(fp.kept, c.Path)
+			continue
+		}
+		fp.restore = append(fp.restore, c)
+		_, ran := inPatterns[dir]
+		switch {
+		case in == inputExcluded:
+			fp.notChecked = append(fp.notChecked, modRel)
+		case ran:
+			run[dir] = struct{}{}
+			fp.changed = append(fp.changed, modRel)
+			fp.codeChanged[dir] = struct{}{}
+		default:
+			fp.unmapped = append(fp.unmapped, c.Path)
+		}
+	}
+	for _, dir := range slices.Sorted(maps.Keys(run)) {
+		lp := inPatterns[dir]
+		_, changed := fp.codeChanged[dir]
+		fp.pkgs = append(fp.pkgs, &failPkg{
+			pkg:      pkg{dir: dir, importPath: lp.ImportPath},
+			hasTests: len(lp.TestGoFiles)+len(lp.XTestGoFiles) > 0,
+			result:   engine.FailToPassPackage{ImportPath: lp.ImportPath, CodeChanged: changed},
+		})
+	}
+	for _, list := range [][]string{fp.changed, fp.notChecked, fp.unmapped, fp.kept} {
+		slices.Sort(list)
+	}
+	if len(fp.changed) > 0 {
+		if err := fp.checkWorkspace(cfg.Dir); err != nil {
+			return nil, err
+		}
+		if err := fp.checkReplaces(); err != nil {
+			return nil, err
+		}
+	}
+	return fp, nil
+}
+
+// list runs go list in dir and returns its packages by directory, relative
+// to the toplevel.
+func (fp *failPlan) list(dir, tags string, args []string) (map[string]*listedPkg, error) {
+	cmd := []string{"list", listFields}
+	if tags != "" {
+		cmd = append(cmd, "-tags", tags)
+	}
+	out, err := fp.goCmd(dir, append(cmd, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -141,80 +240,22 @@ func newFailPlan(cfg engine.Config, goEnv []string) (*failPlan, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read go list: %w", err)
 		}
-		if fp.moduleDir == "" && lp.Module != nil && lp.Module.Dir != "" {
-			fp.moduleDir = resolve(lp.Module.Dir)
-		}
 		rel, err := filepath.Rel(fp.branch.Root, resolve(lp.Dir))
 		if err != nil {
 			continue
 		}
 		listed[filepath.ToSlash(rel)] = &lp
 	}
-	if fp.moduleDir == "" {
-		return nil, errors.New("the packages are not in a Go module")
-	}
-	moduleRel, err := filepath.Rel(fp.branch.Root, fp.moduleDir)
-	if err != nil {
-		return nil, fmt.Errorf("find the module in the git toplevel: %w", err)
-	}
-	fp.moduleRel = moduleRel
-
-	run := map[string]struct{}{}
-	for _, c := range fp.branch.Changes {
-		modRel, inModule := fp.inModule(c.Path)
-		if !inModule || keptFromBranch(modRel) {
-			continue
-		}
-		dir, _, isTest := owner(c.Path)
-		if isTest {
-			fp.tests = append(fp.tests, c.Path)
-			if _, ok := listed[dir]; ok {
-				run[dir] = struct{}{}
-			}
-			continue
-		}
-		fp.restore = append(fp.restore, c)
-		dir, input, err := fp.buildInput(c, listed, cfg.Tags)
-		if err != nil {
-			return nil, err
-		}
-		switch input {
-		case inputOfPackage:
-			run[dir] = struct{}{}
-			fp.changed = append(fp.changed, modRel)
-		case inputExcluded:
-			fp.notChecked = append(fp.notChecked, modRel)
-		}
-	}
-	for _, dir := range slices.Sorted(maps.Keys(run)) {
-		lp := listed[dir]
-		fp.pkgs = append(fp.pkgs, &failPkg{
-			pkg:      pkg{dir: dir, importPath: lp.ImportPath},
-			hasTests: len(lp.TestGoFiles)+len(lp.XTestGoFiles) > 0,
-			result:   engine.FailToPassPackage{ImportPath: lp.ImportPath},
-		})
-	}
-	slices.Sort(fp.changed)
-	slices.Sort(fp.notChecked)
-	if len(fp.changed) > 0 {
-		if err := fp.checkWorkspace(cfg.Dir); err != nil {
-			return nil, err
-		}
-		if err := fp.checkReplaces(); err != nil {
-			return nil, err
-		}
-	}
-	return fp, nil
+	return listed, nil
 }
 
 type input int
 
 const (
-	// inputNone is a file no listed package builds from, on any platform.
+	// inputNone is a file no package builds from, on any platform.
 	inputNone input = iota
 	inputOfPackage
-	// inputExcluded is a Go file of a listed package this platform
-	// doesn't compile.
+	// inputExcluded is a Go file this platform doesn't compile.
 	inputExcluded
 )
 
@@ -222,18 +263,13 @@ const (
 // the go command builds from, for files the branch deleted.
 var buildExtensions = []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".f", ".F", ".for", ".f90", ".s", ".S", ".sx", ".swig", ".swigcxx", ".syso"}
 
-// buildInput is the directory of the listed package a changed non-test
-// file goes into the build of, and whether it does on this platform. A Go
-// file counts when either its branch or its merge base version matches the
-// platform and tags.
-func (fp *failPlan) buildInput(c diff.Change, listed map[string]*listedPkg, tags string) (string, input, error) {
+// buildInput is the directory of the package a changed non-test file goes
+// into the build of, and whether it does on this platform. A Go file counts
+// when either its branch or its merge base version matches the platform
+// and tags; any Go file is code, so one in no package is still undone.
+func (fp *failPlan) buildInput(c diff.Change, listed map[string]*listedPkg, ctxt build.Context) (string, input, error) {
 	dir := path.Dir(c.Path)
 	if strings.HasSuffix(c.Path, ".go") {
-		if _, ok := listed[dir]; !ok {
-			return "", inputNone, nil
-		}
-		ctxt := build.Default
-		ctxt.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' })
 		abs := filepath.Join(fp.branch.Root, filepath.FromSlash(c.Path))
 		if _, err := os.Stat(abs); err == nil {
 			match, err := ctxt.MatchFile(filepath.Dir(abs), filepath.Base(abs))
@@ -258,30 +294,95 @@ func (fp *failPlan) buildInput(c diff.Change, listed map[string]*listedPkg, tags
 				return dir, inputOfPackage, nil
 			}
 		}
-		return "", inputExcluded, nil
+		return dir, inputExcluded, nil
 	}
+	_, statErr := os.Lstat(filepath.Join(fp.branch.Root, filepath.FromSlash(c.Path)))
+	deleted := errors.Is(statErr, os.ErrNotExist)
 	for _, d := range slices.Sorted(maps.Keys(listed)) {
-		lp := listed[d]
-		rel, ok := strings.CutPrefix(c.Path, d+"/")
-		if d == "." {
-			rel = c.Path
-			ok = true
-		}
+		rel, ok := relTo(c.Path, d)
 		if !ok {
 			continue
 		}
+		lp := listed[d]
 		for _, files := range [][]string{lp.EmbedFiles, lp.CFiles, lp.CXXFiles, lp.HFiles, lp.MFiles, lp.FFiles, lp.SFiles, lp.SwigFiles, lp.SwigCXXFiles, lp.SysoFiles} {
 			if slices.Contains(files, rel) {
 				return d, inputOfPackage, nil
 			}
 		}
-	}
-	if _, ok := listed[dir]; ok && slices.Contains(buildExtensions, path.Ext(c.Path)) {
-		if _, err := os.Lstat(filepath.Join(fp.branch.Root, filepath.FromSlash(c.Path))); errors.Is(err, os.ErrNotExist) {
-			return dir, inputOfPackage, nil
+		if !deleted {
+			continue
+		}
+		patterns := slices.Clone(lp.EmbedPatterns)
+		basePatterns, err := fp.baseEmbedPatterns(d)
+		if err != nil {
+			return "", inputNone, err
+		}
+		patterns = append(patterns, basePatterns...)
+		if slices.ContainsFunc(patterns, func(p string) bool { return embedMatches(p, rel) }) {
+			return d, inputOfPackage, nil
 		}
 	}
+	if _, ok := listed[dir]; ok && deleted && slices.Contains(buildExtensions, path.Ext(c.Path)) {
+		return dir, inputOfPackage, nil
+	}
 	return "", inputNone, nil
+}
+
+// relTo is rel, relative to the toplevel, relative to dir instead, and
+// whether it's under dir.
+func relTo(rel, dir string) (string, bool) {
+	if dir == "." {
+		return rel, true
+	}
+	return strings.CutPrefix(rel, dir+"/")
+}
+
+var embedDirective = regexp.MustCompile(`(?m)^//go:embed\s+(.+)$`)
+
+// baseEmbedPatterns are the //go:embed patterns the merge base's non-test
+// Go files in dir declare, for a file the branch deleted along with the
+// directive naming it.
+func (fp *failPlan) baseEmbedPatterns(dir string) ([]string, error) {
+	names, err := fp.branch.BaseNames(dir)
+	if err != nil {
+		return nil, err
+	}
+	var patterns []string
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := fp.branch.BaseFile(path.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range embedDirective.FindAllSubmatch(f.Data, -1) {
+			for _, field := range strings.Fields(string(m[1])) {
+				patterns = append(patterns, strings.Trim(field, "`\""))
+			}
+		}
+	}
+	return patterns, nil
+}
+
+// embedMatches reports whether a //go:embed pattern takes in rel, a path
+// relative to the package: the pattern matches it or a directory above it.
+func embedMatches(pattern, rel string) bool {
+	pattern = strings.TrimPrefix(pattern, "all:")
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		if ok, _ := path.Match(pattern, strings.Join(parts[:i+1], "/")); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// buildContext is the default build context with the run's tags.
+func buildContext(tags string) build.Context {
+	ctxt := build.Default
+	ctxt.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' })
+	return ctxt
 }
 
 // inModule is rel, a path relative to the toplevel, relative to the module
@@ -732,8 +833,7 @@ func (fp *failPlan) runTests(ctx context.Context, bin, dir string, tests []strin
 // declared are the tests and fuzz targets the test files in dir declare,
 // for a binary that can't list its own.
 func declared(dir, tags string) ([]string, error) {
-	ctxt := build.Default
-	ctxt.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' })
+	ctxt := buildContext(tags)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", dir, err)

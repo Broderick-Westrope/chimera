@@ -148,7 +148,14 @@ type FailToPass struct {
 	// NotChecked are changed files this platform doesn't compile, relative
 	// to the module.
 	NotChecked []string
-	Packages   []FailToPassPackage
+	// Unmapped are changed build inputs, relative to the toplevel, that
+	// were undone but go into no package whose tests ran.
+	Unmapped []string
+	// KeptFromBranch are changed files, relative to the toplevel, the copy
+	// kept as the branch has them: go.mod, go.sum, vendor/, files outside
+	// the module and files no package builds from.
+	KeptFromBranch []string
+	Packages       []FailToPassPackage
 	// Time is how long the copy, its builds and both runs took.
 	Time time.Duration
 }
@@ -156,6 +163,9 @@ type FailToPass struct {
 // FailToPassPackage is one package's part of a fail-to-pass check.
 type FailToPassPackage struct {
 	ImportPath string
+	// CodeChanged is true when the branch changed the package's build
+	// inputs, not only its tests.
+	CodeChanged bool
 	// RegressionTests failed on the old code and pass on the branch's.
 	RegressionTests []string
 	// TestedByCompilation is true when a test the base's package didn't

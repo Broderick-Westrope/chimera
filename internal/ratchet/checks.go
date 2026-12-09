@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
@@ -118,8 +117,7 @@ func (p *plan) checkCopy(root string) error {
 // checkTests makes sure the base run listed every test the compared base
 // test files declare, less those it left out for failing.
 func (p *plan) checkTests(root, tags string, base *engine.Report) error {
-	ctxt := build.Default
-	ctxt.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' })
+	ctxt := buildContext(tags)
 	for _, pk := range p.pkgs {
 		listed, ok := base.Tests[pk.importPath]
 		if !ok {
