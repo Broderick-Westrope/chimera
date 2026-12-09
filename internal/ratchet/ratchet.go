@@ -308,6 +308,11 @@ func newPlan(cfg engine.Config) (*plan, error) {
 			p.restore = append(p.restore, c)
 		}
 	}
+	if len(p.pkgs) > 0 {
+		if err := p.checkReplaces(); err != nil {
+			return nil, err
+		}
+	}
 	return p, nil
 }
 

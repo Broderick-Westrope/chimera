@@ -526,6 +526,45 @@ func TestPackageThatNeverCompilesIsNotCompared(t *testing.T) {
 	}
 }
 
+// TestBrokenCopyIsAnError leaves out of the copy a gitignored file a
+// dependency of a compared package needs, so its base tests fail to build
+// in a file the ratchet never changes, and checks the run fails rather than
+// reporting the package not compared.
+func TestBrokenCopyIsAnError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the copy")
+	}
+	repo := newRepo(t)
+	write(t, repo, ".gitignore", "util/gen.go\n")
+	write(t, repo, "util/util.go", "package util\n\n// Two returns two.\nfunc Two() int { return gen() }\n")
+	write(t, repo, "util/gen.go", "package util\n\nfunc gen() int { return 2 }\n")
+	write(t, repo, "uses/uses.go", "package uses\n\nimport \"example.com/ratchet/util\"\n\n// Four returns four.\nfunc Four() int { return util.Two() * 2 }\n")
+	write(t, repo, "uses/uses_test.go", "package uses\n\nimport \"testing\"\n\nfunc TestFour(t *testing.T) {\n\tif Four() != 4 {\n\t\tt.Fatal(Four())\n\t}\n}\n")
+	commit(t, repo)
+	git(t, repo, "branch", "-f", "main")
+	replace(t, repo, "uses/uses_test.go", "Four() != 4", "Four() < 0")
+	commit(t, repo)
+	_, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "util/util.go") || !strings.Contains(err.Error(), "the copy is broken") {
+		t.Fatalf("err = %v, want the copy reported broken in util/util.go", err)
+	}
+}
+
+// TestReplaceOutsideTheRepoIsRefused points a replace directive outside the
+// git toplevel, which the copy can't take along.
+func TestReplaceOutsideTheRepoIsRefused(t *testing.T) {
+	repo := newRepo(t)
+	dep := filepath.Join(filepath.Dir(repo), "dep")
+	write(t, dep, "go.mod", "module example.com/dep\n\ngo 1.24\n")
+	replace(t, repo, "go.mod", "\ngo ", "\nreplace example.com/dep => ../dep\n\ngo ")
+	replace(t, repo, "add/add_test.go", "got != 5", "got > 5")
+	commit(t, repo)
+	_, err := ratchet.Run(context.Background(), engine.Config{Dir: repo, Diff: "main", NoCache: true, Workers: 2}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "replaces example.com/dep") {
+		t.Fatalf("err = %v, want the replace refused", err)
+	}
+}
+
 // TestNestedModuleIsCompared puts the module below the git toplevel.
 func TestNestedModuleIsCompared(t *testing.T) {
 	if testing.Short() {

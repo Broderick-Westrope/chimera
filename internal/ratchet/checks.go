@@ -2,6 +2,7 @@ package ratchet
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -39,6 +40,39 @@ func (p *plan) checkWorkspace(dir string) error {
 		return fmt.Errorf("ratchet: the workspace file %s is outside the git toplevel %s, so the base copy can't take it along; set GOWORK=off", work, p.branch.Root)
 	}
 	p.workspace = []string{filepath.ToSlash(rel), filepath.ToSlash(rel) + ".sum"}
+	return nil
+}
+
+// checkReplaces refuses a replace directive pointing outside the toplevel,
+// which the copy can't take along, so the copy's build would read the
+// working tree's or fail.
+func (p *plan) checkReplaces() error {
+	out, err := goCmd(p.moduleDir, "mod", "edit", "-json")
+	if err != nil {
+		return err
+	}
+	var mod struct {
+		Replace []struct {
+			Old struct{ Path string }
+			New struct{ Path, Version string }
+		}
+	}
+	if err := json.Unmarshal(out, &mod); err != nil {
+		return fmt.Errorf("read go.mod: %w", err)
+	}
+	for _, r := range mod.Replace {
+		if r.New.Version != "" {
+			continue
+		}
+		dir := r.New.Path
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(p.moduleDir, dir)
+		}
+		rel, err := filepath.Rel(p.branch.Root, resolve(dir))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("ratchet: go.mod replaces %s with %s, outside the git toplevel %s, so the base copy can't take it along", r.Old.Path, r.New.Path, p.branch.Root)
+		}
+	}
 	return nil
 }
 

@@ -89,11 +89,21 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			// The branch's non-test code compiles in the working tree, so
+			// only test files can fail against it; anything else means the
+			// copy itself is broken, which would compare nothing.
+			matches := compileError.FindAllStringSubmatch(string(out), -1)
+			if len(matches) == 0 {
+				return nil, fmt.Errorf("ratchet: building the base's tests of %s failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
+			}
 			var named []string
-			for _, m := range compileError.FindAllStringSubmatch(string(out), -1) {
+			for _, m := range matches {
 				rel, err := filepath.Rel(root, filepath.Join(dir, m[1]))
 				rel = filepath.ToSlash(rel)
-				if err == nil && restored[rel] && !p.returned[rel] && !slices.Contains(named, rel) {
+				if err != nil || rel == ".." || strings.HasPrefix(rel, "../") || !strings.HasSuffix(rel, "_test.go") {
+					return nil, fmt.Errorf("ratchet: building the base's tests of %s failed in %s, which the ratchet doesn't change, so the copy is broken:\n%s", pk.importPath, m[1], out)
+				}
+				if restored[rel] && !p.returned[rel] && !slices.Contains(named, rel) {
 					named = append(named, rel)
 				}
 			}
