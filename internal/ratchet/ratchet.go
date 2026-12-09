@@ -193,7 +193,7 @@ func newPlan(cfg engine.Config) (*plan, error) {
 		return nil, err
 	}
 	p := &plan{}
-	p.branch, err = diff.Compare(firstNonEmpty(cfg.Dir, "."), cfg.Diff)
+	p.branch, err = diff.Compare(cfg.Dir, cfg.Diff)
 	if err != nil {
 		return nil, err
 	}
@@ -550,29 +550,14 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]b
 func (p *plan) giveBack(root, rel string) error {
 	p.returned[rel] = true
 	dst := filepath.Join(root, filepath.FromSlash(rel))
-	src := filepath.Join(p.branch.Root, filepath.FromSlash(rel))
-	info, err := os.Lstat(src)
-	if errors.Is(err, os.ErrNotExist) {
-		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove %s from the base copy: %w", rel, err)
-		}
-		return nil
+	copied, err := copyEntry(filepath.Join(p.branch.Root, filepath.FromSlash(rel)), dst)
+	if err != nil || copied {
+		return err
 	}
-	if err != nil {
-		return fmt.Errorf("read %s: %w", rel, err)
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s from the base copy: %w", rel, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(src)
-		if err != nil {
-			return fmt.Errorf("read the symlink %s: %w", rel, err)
-		}
-		return writeFile(dst, []byte(target), os.ModeSymlink)
-	}
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", rel, err)
-	}
-	return writeFile(dst, data, info.Mode().Perm())
+	return nil
 }
 
 // syncTree makes dst hold exactly the files of src listed, leaving files
@@ -580,30 +565,12 @@ func (p *plan) giveBack(root, rel string) error {
 func syncTree(src, dst string, files []string) error {
 	keep := map[string]bool{}
 	for _, rel := range files {
-		from := filepath.Join(src, filepath.FromSlash(rel))
-		info, err := os.Lstat(from)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		keep[filepath.FromSlash(rel)] = true
-		to := filepath.Join(dst, filepath.FromSlash(rel))
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(from)
-			if err != nil {
-				return fmt.Errorf("read the symlink %s: %w", rel, err)
-			}
-			if err := writeFile(to, []byte(target), os.ModeSymlink); err != nil {
-				return err
-			}
-			continue
-		}
-		data, err := os.ReadFile(from)
+		rel = filepath.FromSlash(rel)
+		copied, err := copyEntry(filepath.Join(src, rel), filepath.Join(dst, rel))
 		if err != nil {
-			return fmt.Errorf("read %s: %w", rel, err)
-		}
-		if err := writeFile(to, data, info.Mode().Perm()); err != nil {
 			return err
 		}
+		keep[rel] = copied
 	}
 	return filepath.WalkDir(dst, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -620,6 +587,27 @@ func syncTree(src, dst string, files []string) error {
 		}
 		return nil
 	})
+}
+
+// copyEntry copies a file or symlink, and reports false without copying
+// when from is missing or a directory.
+func copyEntry(from, to string) (bool, error) {
+	info, err := os.Lstat(from)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && info.IsDir()) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", from, err)
+	}
+	data, _, err := readEntry(from)
+	if err != nil {
+		return false, err
+	}
+	mode := info.Mode().Perm()
+	if info.Mode()&os.ModeSymlink != 0 {
+		mode = os.ModeSymlink
+	}
+	return true, writeFile(to, data, mode)
 }
 
 // writeFile writes a file or symlink unless it already holds data.
@@ -674,13 +662,4 @@ func resolve(path string) string {
 		return resolved
 	}
 	return path
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
