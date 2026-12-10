@@ -80,6 +80,9 @@ var mteStatus = map[mutation.Status]string{
 	mutation.NotViable:  "CompileError",
 	mutation.Flaky:      "RuntimeError",
 	mutation.Pending:    "Pending",
+	// The schema has no status for a kill only the base's tests made, and
+	// the branch's tests let it live.
+	mutation.Weakened: "Survived",
 }
 
 // buildMTE converts a run to the mutation-testing-elements schema. Test
@@ -131,6 +134,9 @@ func buildMTE(r *engine.Report) mteReport {
 		}
 		if m.Reason != "" {
 			mm.StatusReason = m.Reason
+		}
+		if m.Status == mutation.Weakened {
+			mm.StatusReason = "weakened: killed on the base by " + m.KilledOnBaseBy + "; the branch's tests don't catch it"
 		}
 		if m.Hint != "" {
 			mm.Description = fmt.Sprintf("%s gap: %s", m.Gap, m.Hint)

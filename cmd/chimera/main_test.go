@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -25,5 +26,13 @@ func TestOneReportOnStdout(t *testing.T) {
 				t.Errorf("err = %v, want %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestCopyRootWithoutAUserCacheDir(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	if got := copyRoot(); got != os.TempDir() {
+		t.Errorf("copyRoot() = %q, want %q", got, os.TempDir())
 	}
 }

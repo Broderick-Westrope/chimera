@@ -94,6 +94,9 @@ func (e *engine) execute(ctx context.Context) {
 				}
 				if len(pr.reach[m.ID]) == 0 {
 					m.Status = mutation.NotCovered
+					if pr.restricted {
+						m.Reason = "none of the tests it is judged with reaches it"
+					}
 					continue
 				}
 				jobs = append(jobs, job{pr, m})

@@ -17,6 +17,7 @@ import (
 	"github.com/Broderick-Westrope/chimera/internal/engine"
 	"github.com/Broderick-Westrope/chimera/internal/gocache"
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/ratchet"
 	"github.com/Broderick-Westrope/chimera/internal/report"
 )
 
@@ -62,7 +63,12 @@ func run(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	rep, err := engine.Run(ctx, cfg)
+	var rep *engine.Report
+	if opts.ratchet {
+		rep, err = ratchet.Run(ctx, cfg, copyRoot())
+	} else {
+		rep, err = engine.Run(ctx, cfg)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, "chimera: interrupted")
@@ -102,6 +108,7 @@ func run(args []string) int {
 
 type options struct {
 	diff        string
+	ratchet     bool
 	mutant      string
 	workers     int
 	coefficient float64
@@ -125,6 +132,7 @@ type options struct {
 func newFlags(o *options) *flag.FlagSet {
 	fs := flag.NewFlagSet("chimera run", flag.ContinueOnError)
 	fs.StringVar(&o.diff, "diff", "", "mutate only lines added since the merge base with this git `ref`")
+	fs.BoolVar(&o.ratchet, "ratchet", false, "with --diff, also fail on mutants the base's tests kill and the branch's tests don't")
 	fs.StringVar(&o.mutant, "mutant", "", "re-judge only the mutant with this stable `id` (or a unique prefix)")
 	fs.IntVar(&o.workers, "workers", 0, "test processes to run at once (default: number of CPUs)")
 	fs.Float64Var(&o.coefficient, "timeout-coefficient", 5, "a stage times out after this many times its tests' traced duration, plus 2s")
@@ -173,6 +181,9 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 	}
 	if o.quiet {
 		cfg.Log = nil
+	}
+	if o.ratchet && o.diff == "" {
+		return cfg, errors.New("--ratchet needs --diff")
 	}
 	if !o.sharedCache {
 		prog, err := cacheProg()
@@ -232,6 +243,16 @@ func quoteArg(s string) (string, error) {
 		return `"` + s + `"`, nil
 	}
 	return "", fmt.Errorf("the go command can't quote %s, which holds both kinds of quote", s)
+}
+
+// copyRoot is where the ratchet keeps its base copies: the user cache
+// directory, or the temporary directory when there's none.
+func copyRoot() string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return os.TempDir()
+	}
+	return dir
 }
 
 func splitList(s string) []string {

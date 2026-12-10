@@ -126,6 +126,9 @@ func (e *engine) trace(ctx context.Context) error {
 		if err := e.triageFailures(ctx, pr); err != nil {
 			return err
 		}
+		if pr.hasTests {
+			e.report.Tests[pr.pkg.Path] = pr.tests
+		}
 	}
 	return nil
 }
@@ -261,6 +264,9 @@ func (e *engine) triageFailures(ctx context.Context, pr *pkgRun) error {
 		if !orig.Passed {
 			if e.cfg.SkipFailingTests {
 				e.warn("%s: %s fails without any mutant, so it was left out", pr.pkg.Path, test)
+				e.statsMu.Lock()
+				e.report.LeftOut[pr.pkg.Path] = append(e.report.LeftOut[pr.pkg.Path], test)
+				e.statsMu.Unlock()
 				pr.tests = slices.DeleteFunc(pr.tests, func(t string) bool { return t == test })
 				continue
 			}
@@ -349,4 +355,33 @@ func (e *engine) testsToTrace(pr *pkgRun) []string {
 	}
 	fmt.Fprintf(e.log, "chimera: %d tests reach the mutant per the last run; tracing %d new or changed tests\n", len(cached.reached), len(cached.retrace))
 	return cached.retrace
+}
+
+// restrictJudging narrows the reach of each package Config.JudgeTests names
+// to those tests, so the stages judge its mutants with them alone and a
+// mutant none of them reaches is left unjudged.
+func (e *engine) restrictJudging() {
+	for _, pr := range e.runs {
+		tests, ok := e.cfg.JudgeTests[pr.pkg.Path]
+		if !ok || !pr.hasTests {
+			continue
+		}
+		pr.restricted = true
+		pr.judgeTests = slices.DeleteFunc(slices.Clone(tests), func(t string) bool { return !slices.Contains(pr.tests, t) })
+		total := 0
+		reached := 0
+		for _, s := range pr.sites {
+			for _, m := range s.Mutants {
+				if m.Status == mutation.NotViable {
+					continue
+				}
+				total++
+				pr.reach[m.ID] = slices.DeleteFunc(pr.reach[m.ID], func(t string) bool { return !slices.Contains(pr.judgeTests, t) })
+				if len(pr.reach[m.ID]) > 0 {
+					reached++
+				}
+			}
+		}
+		fmt.Fprintf(e.log, "chimera: %s: judging with %d of its %d tests, which reach %d of its %d mutants\n", pr.pkg.Path, len(pr.judgeTests), len(pr.tests), reached, total)
+	}
 }

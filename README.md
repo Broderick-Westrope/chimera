@@ -13,6 +13,7 @@ chimera run ./...                          # every mutant in the module
 chimera run --diff origin/main ./...       # only lines the branch added
 chimera run --mutant 'internal/agent/chief.go:coordinator.isChief:INVERT_LOGICAL#2'
 chimera run --diff origin/main --verify 200 --json report.json ./...
+chimera run --diff origin/main --ratchet ./...   # also fail on weakened tests
 ```
 
 `--html report.html` writes a page that shows every mutant on its source line, in [Stryker's mutation-testing-elements](https://github.com/stryker-mutator/mutation-testing-elements) viewer (the viewer's script loads from unpkg). `--mte report.json` writes the same data in that schema, which the Stryker Dashboard accepts as an upload. Either takes `-` for stdout, like `--json`, and the text report then goes to stderr.
@@ -44,6 +45,28 @@ LIVED       gaps/gaps.go:9:37 ARITHMETIC_BASE
 
 An equivalent mutant can land in either gap, which is why every hint ends by allowing that the code is redundant or behaves the same. The trace learns this for free: each helper already holds its operands, so while tracing it also compares the original and mutated results (the infection step of the reach, infect, propagate, reveal model). The JSON report has `gap`, `hint` and `infected_by` per mutant and gap counts per operator.
 
+## Catching weakened tests
+
+`--ratchet` is experimental. On Anvil's `internal/agent` it took over an hour on a branch that changed shared test helpers, since every base test then counts as changed, and on a UI branch whose base tests no longer compiled against the branch it compared nothing.
+
+A `--diff` gate only looks at mutants on changed lines, so it can be passed by loosening a test somewhere else: deleting an assertion or a table row, adding `t.Skip`, tagging a test file out of the build, or truncating a golden file. `--ratchet` checks that the branch's tests still kill every mutant the base's tests kill:
+
+```text
+WEAKENED    add/add.go:5:35 ARITHMETIC_BASE
+            id: add/add.go:Add:ARITHMETIC_BASE#1
+            - func Add(a, b int) int { return a + b }
+            + func Add(a, b int) int { return a - b }
+            killed on the base by TestAdd; the branch's tests don't catch it
+            reached by TestAdd
+            propagation gap: TestAdd changed this value, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)
+```
+
+When the branch changed any `_test.go` file or `testdata` (untracked files count), Chimera copies the git toplevel to the user cache directory, puts the merge base's versions of those files back in the copy, and runs the affected packages' mutants there against the branch's code. Only the changed tests can lose a kill, since an unchanged test runs the same code on the branch, so the base run judges only the mutants the changed tests reach, with those tests alone; a package whose testdata changed, or whose changed test files declare `TestMain`, `init` or helpers, has all its tests judged. Each mutant those base tests kill is judged again in the normal run, and one the branch's tests don't catch, even with the base's killing test run alone against it, is WEAKENED and fails the run. Mutants that only timed out on the base are left out, and a warning lists them: a timeout on a busy machine is too weak a signal to accuse a branch of. So are kills the classic engine made (constants and fallbacks), which would rebuild the package and run its whole suite for each one on the branch. WEAKENED mutants are listed under one header per base test that lost them; when that test's own file is unchanged, the header says so, since what weakened it is shared test code: helpers, `TestMain` or testdata. A branch that changes no tests pays nothing.
+
+Base tests that fail in the copy (a changed expectation, or a test that needs files the copy doesn't have, such as `.git` or gitignored files) and base test files that no longer compile against it (a renamed API) are listed under the mutants, not failed on, since that is what legitimate changes look like; review them. To accept an intended weakening, rerun without `--ratchet`. The JSON report gains `killed_on_base_by` per mutant and a `ratchet` summary.
+
+Before trusting the copy, Chimera checks that every restored file matches the merge base, that each package's non-test code matches the working tree, that the base's test binary lists every test the restored files declare, and that every base kill has a branch mutant; any mismatch is an error. It refuses a `go.work` outside the repository, or one named by `GOWORK`, and a `replace` pointing outside it, and a copy whose build fails anywhere but in a test file is an error rather than a package not compared. Not covered: test helpers in non-test files, single rows of a table test whose other rows fail against the branch (the whole test is dropped), and golden files regenerated because the output changed (their base test is dropped, not compared).
+
 ## How it works
 
 1. **Find mutants.** The same eleven operators, meanings, stable IDs (`path:decl:OPERATOR#n`) and statuses as [gremlins](https://github.com/go-gremlins/gremlins), so results compare one to one. Replacements that wouldn't compile (`-` on strings, integer division by a constant zero) are NOT VIABLE without building anything.
@@ -63,5 +86,5 @@ Every rebuild per mutant (the classic engine and `--verify`) compiles the packag
 
 - Tests that start child processes pass their environment on; a child given a fresh `cmd.Env` runs unmutated code.
 - Chimera must be built with a Go toolchain at least as new as the module it tests.
-- `--diff` reads `git diff`, so files git doesn't track yet aren't in scope.
+- `--diff` reads `git diff`, so files git doesn't track yet aren't in scope. `--ratchet` does count untracked test files and testdata.
 - Unix only (process groups).

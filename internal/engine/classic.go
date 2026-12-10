@@ -47,6 +47,11 @@ func (e *engine) classic(ctx context.Context) {
 					m.Reason = "the package has no tests"
 					continue
 				}
+				if pr.restricted && len(pr.judgeTests) == 0 {
+					m.Status = mutation.NotCovered
+					m.Reason = "it is judged with no tests"
+					continue
+				}
 				jobs = append(jobs, job{pr, m})
 			}
 		}
@@ -60,11 +65,56 @@ func (e *engine) classic(ctx context.Context) {
 	for _, j := range jobs {
 		fns = append(fns, func() {
 			start := time.Now()
-			j.m.Status = e.classicJudge(ctx, j.pr, j.m, nil)
+			// nil runs every test; a restricted package runs only its
+			// judging tests.
+			j.m.Status = e.classicJudge(ctx, j.pr, j.m, j.pr.judgeTests)
 			j.m.Duration = time.Since(start)
 		})
 	}
 	parallel(ctx, max(1, e.cfg.Workers/2), fns)
+}
+
+// confirm runs each surviving mutant's Config.ConfirmedBy test alone against
+// it, with the same confirmation as a staged kill, so a kill another run
+// saw isn't called lost just because this run's stages missed it.
+func (e *engine) confirm(ctx context.Context) {
+	if len(e.cfg.ConfirmedBy) == 0 {
+		return
+	}
+	var fns []func()
+	for _, pr := range e.runs {
+		if !pr.hasTests {
+			continue
+		}
+		for _, s := range pr.sites {
+			for _, m := range s.Mutants {
+				test := e.cfg.ConfirmedBy[m.StableID]
+				if test == "" || !slices.Contains(pr.tests, test) || (m.Status != mutation.Lived && m.Status != mutation.NotCovered) {
+					continue
+				}
+				fns = append(fns, func() {
+					if m.Engine == mutation.EngineClassic {
+						m2 := *m
+						if e.classicJudge(ctx, pr, &m2, []string{test}) == mutation.Killed {
+							m.Status = mutation.Killed
+							m.KilledBy = test
+						}
+						return
+					}
+					if out := e.judgeStage(ctx, pr, m.ID, []string{test}, firstAttempt); out.kind == stageKilled {
+						m.Status = mutation.Killed
+						m.KilledBy = test
+					}
+				})
+			}
+		}
+	}
+	if len(fns) == 0 {
+		return
+	}
+	done := e.phase(fmt.Sprintf("confirm (%d mutants)", len(fns)))
+	defer done()
+	parallel(ctx, e.cfg.Workers, fns)
 }
 
 // classicJudge rebuilds the package with only this mutant applied and runs

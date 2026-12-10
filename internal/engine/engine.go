@@ -30,6 +30,18 @@ type Config struct {
 	Patterns []string
 	// Diff limits mutants to lines added since this git ref.
 	Diff string
+	// IncludeIDs adds the mutants with these stable IDs to those Diff
+	// admits.
+	IncludeIDs map[string]struct{}
+	// ConfirmedBy maps a stable ID to a test that killed the mutant
+	// elsewhere.
+	// When the mutant survives, that test is run alone against it, and a
+	// confirmed failure there kills it.
+	ConfirmedBy map[string]string
+	// JudgeTests, by package import path, are the only tests that package's
+	// mutants are judged with; a mutant none of them reaches isn't judged,
+	// and is left NOT COVERED. A package it doesn't name is judged as usual.
+	JudgeTests map[string][]string
 	// Mutant re-judges only the mutant with this stable ID (or a unique
 	// prefix of one).
 	Mutant             string
@@ -87,6 +99,35 @@ type Report struct {
 	Warnings       []string
 	// Reached maps a mutant's stable ID to the tests that reached it.
 	Reached map[string][]string
+	// Tests maps a package's import path to the tests its binary lists,
+	// without those LeftOut has.
+	Tests map[string][]string
+	// LeftOut maps a package's import path to the tests SkipFailingTests
+	// left out of it.
+	LeftOut map[string][]string
+	// Ratchet is set by a run that compared the branch's tests with the
+	// base's.
+	Ratchet *Ratchet
+}
+
+// Ratchet is what a ratchet run compared against the base's tests.
+type Ratchet struct {
+	// Packages are the import paths whose base tests were compared.
+	Packages []string
+	// PackagesNotCompared are packages whose base tests don't compile
+	// against the branch's code even without the files the build named.
+	PackagesNotCompared []string
+	// TestsDropped are base tests that failed in the base copy, as
+	// "<import path> <test>": a changed expectation, or a test that needs
+	// files the copy doesn't have.
+	TestsDropped []string
+	// FilesNotCompared are base test files, relative to the module, that
+	// don't compile against the branch's code, so the branch's versions
+	// ran in their place.
+	FilesNotCompared []string
+	// BaseTime is how long copying the module and running the base's
+	// tests took.
+	BaseTime time.Duration
 }
 
 // Failed reports whether the run should fail CI: any mutant the tests
@@ -97,7 +138,7 @@ func (r *Report) Failed() bool {
 	}
 	for _, m := range r.Mutants {
 		switch m.Status {
-		case mutation.Lived, mutation.NotCovered, mutation.Flaky:
+		case mutation.Lived, mutation.NotCovered, mutation.Flaky, mutation.Weakened:
 			return true
 		}
 	}
@@ -106,8 +147,12 @@ func (r *Report) Failed() bool {
 
 // pkgRun is one package's state through the run.
 type pkgRun struct {
-	pkg   *mutation.Package
-	sites []*mutation.Site
+	pkg *mutation.Package
+	// judgeTests, when restricted is set, are the only tests the package's
+	// mutants are judged with (Config.JudgeTests).
+	judgeTests []string
+	restricted bool
+	sites      []*mutation.Site
 	// traceOnly are sites in the rewrite only so the trace records what
 	// they see for a site in sites, such as the && or || a --mutant
 	// negation is the left operand of. They are never judged or reported.
@@ -178,7 +223,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		log = io.Discard
 	}
 	start := time.Now()
-	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}}}
+	e := &engine{cfg: cfg, log: log, report: &Report{Workers: cfg.Workers, Reached: map[string][]string{}, Tests: map[string][]string{}, LeftOut: map[string][]string{}}}
 	if os.Getenv("GOMAXPROCS") == "" {
 		// Every worker runs a test process, and each would otherwise
 		// start a thread per CPU; past about twice the CPUs in total the
@@ -226,11 +271,13 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if err := e.trace(ctx); err != nil {
 		return nil, err
 	}
+	e.restrictJudging()
 	if cfg.Overhead {
 		e.measureOverhead(ctx)
 	}
 	e.execute(ctx)
 	e.classic(ctx)
+	e.confirm(ctx)
 	if cfg.Verify > 0 {
 		e.verify(ctx)
 	}
@@ -283,6 +330,18 @@ func newBuildCache(prog, dir string) (*buildCache, error) {
 	return &buildCache{prog: prog, read: []string{base}, dir: dir}, nil
 }
 
+// CacheEnv is the environment that points the go command at the cache
+// program prog, reading the user's GOCACHE and keeping what builds add in
+// dir. It is nil, with no error, when the user's go env already names a
+// cache program or turns the cache off.
+func CacheEnv(prog, dir string) ([]string, error) {
+	bc, err := newBuildCache(prog, dir)
+	if bc == nil {
+		return nil, err
+	}
+	return bc.env(), nil
+}
+
 // env points the go command at the cache.
 func (c *buildCache) env() []string {
 	return []string{
@@ -317,7 +376,7 @@ func (e *engine) warn(format string, args ...any) {
 }
 
 func (e *engine) findSites() error {
-	findCfg := mutation.FindConfig{Operators: e.cfg.Operators}
+	findCfg := mutation.FindConfig{Operators: e.cfg.Operators, IncludeIDs: e.cfg.IncludeIDs}
 	if e.cfg.Diff != "" && e.cfg.Mutant == "" {
 		lines, err := diff.Changed(e.prog.ModuleDir, e.cfg.Diff)
 		if err != nil {

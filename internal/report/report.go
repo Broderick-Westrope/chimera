@@ -2,10 +2,13 @@
 package report
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -33,29 +36,87 @@ func Text(w io.Writer, r *engine.Report) {
 	}
 	attention := sorted(r.Mutants, func(m *mutation.Mutant) bool {
 		switch m.Status {
-		case mutation.Lived, mutation.NotCovered, mutation.Flaky:
+		case mutation.Lived, mutation.NotCovered, mutation.Flaky, mutation.Weakened:
 			return true
 		}
 		return false
 	})
-	for _, m := range attention {
+	writeMutant := func(m *mutation.Mutant) {
 		pos := m.Site.Position()
 		fmt.Fprintf(w, "%-11s %s:%d:%d %s\n", m.Status, m.Site.File.Rel, pos.Line, pos.Column, m.Operator)
 		fmt.Fprintf(w, "            id: %s\n", m.StableID)
 		fmt.Fprintf(w, "            - %s\n", strings.TrimSpace(m.Original()))
 		fmt.Fprintf(w, "            + %s\n", strings.TrimSpace(m.Mutated()))
-		if len(m.TestsRun) > 0 && m.Status == mutation.Lived {
+		if m.Status == mutation.Weakened {
+			fmt.Fprintf(w, "            killed on the base by %s; the branch's tests don't catch it\n", m.KilledOnBaseBy)
+		}
+		lived := m.Status == mutation.Lived || m.Status == mutation.Weakened
+		if len(m.TestsRun) > 0 && lived {
 			fmt.Fprintf(w, "            reached by %s\n", summarise(m.TestsRun, 5))
 		}
-		if m.Status == mutation.Lived && m.Gap != "" {
+		if lived && m.Gap != "" {
 			fmt.Fprintf(w, "            %s gap: %s\n", m.Gap, m.Hint)
 		}
 		if m.Reason != "" && m.Status != mutation.NotCovered {
 			fmt.Fprintf(w, "            %s\n", m.Reason)
 		}
 	}
+	type killer struct {
+		pkg, test string
+	}
+	weakened := map[killer][]*mutation.Mutant{}
+	for _, m := range attention {
+		if m.Status != mutation.Weakened {
+			writeMutant(m)
+			continue
+		}
+		k := killer{pkg: m.Site.File.Pkg.Path, test: m.KilledOnBaseBy}
+		weakened[k] = append(weakened[k], m)
+	}
+	// One header per base test whose kills were lost, the most first: many
+	// losses to one test usually share one cause.
+	killers := slices.SortedFunc(maps.Keys(weakened), func(a, b killer) int {
+		if n := len(weakened[b]) - len(weakened[a]); n != 0 {
+			return n
+		}
+		return cmp.Or(strings.Compare(a.test, b.test), strings.Compare(a.pkg, b.pkg))
+	})
+	for _, k := range killers {
+		ms := weakened[k]
+		noun := "mutants"
+		if len(ms) == 1 {
+			noun = "mutant"
+		}
+		fmt.Fprintf(w, "Killed on the base by %s (%s), %d %s", k.test, k.pkg, len(ms), noun)
+		if ms[0].KillerFileUnchanged {
+			fmt.Fprint(w, "; its file is unchanged, so what changed is shared test code: helpers, TestMain or testdata")
+		}
+		fmt.Fprintln(w, ":")
+		for _, m := range ms {
+			writeMutant(m)
+		}
+	}
 	if len(attention) > 0 {
 		fmt.Fprintln(w)
+	}
+	if r.Ratchet != nil {
+		for _, list := range []struct {
+			title string
+			items []string
+		}{
+			{"Base tests that failed in the base copy, so weren't compared (a changed expectation, or files the copy doesn't have):", r.Ratchet.TestsDropped},
+			{"Base test files that don't compile against the branch, so weren't compared:", r.Ratchet.FilesNotCompared},
+			{"Packages whose base tests don't compile against the branch, so weren't compared:", r.Ratchet.PackagesNotCompared},
+		} {
+			if len(list.items) == 0 {
+				continue
+			}
+			fmt.Fprintln(w, list.title)
+			for _, item := range list.items {
+				fmt.Fprintf(w, "  %s\n", item)
+			}
+			fmt.Fprintln(w)
+		}
 	}
 
 	for _, d := range r.Disagreements {
@@ -63,10 +124,14 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "DISAGREE    %s:%d:%d %s: schemata %s, classic %s\n", d.Mutant.Site.File.Rel, pos.Line, pos.Column, d.Mutant.StableID, d.Schemata, d.Classic)
 	}
 
-	fmt.Fprintf(w, "Killed: %d, Lived: %d, Not covered: %d, Timed out: %d, Flaky: %d, Not viable: %d\n",
+	fmt.Fprintf(w, "Killed: %d, Lived: %d, Not covered: %d, Timed out: %d, Flaky: %d, Not viable: %d",
 		counts[mutation.Killed], counts[mutation.Lived], counts[mutation.NotCovered],
 		counts[mutation.TimedOut], counts[mutation.Flaky], counts[mutation.NotViable])
-	judged := counts[mutation.Killed] + counts[mutation.Lived] + counts[mutation.TimedOut]
+	if r.Ratchet != nil {
+		fmt.Fprintf(w, ", Weakened: %d", counts[mutation.Weakened])
+	}
+	fmt.Fprintln(w)
+	judged := counts[mutation.Killed] + counts[mutation.Lived] + counts[mutation.Weakened] + counts[mutation.TimedOut]
 	if judged > 0 {
 		fmt.Fprintf(w, "Test efficacy: %.2f%%\n", 100*float64(counts[mutation.Killed]+counts[mutation.TimedOut])/float64(judged))
 	}
@@ -102,6 +167,9 @@ func Text(w io.Writer, r *engine.Report) {
 		fmt.Fprintf(w, "Overhead %s: original suite %s, rewritten %s (%.2fx)\n", o.Pkg,
 			o.Original.Round(time.Millisecond), o.Rewritten.Round(time.Millisecond), float64(o.Rewritten)/float64(o.Original))
 	}
+	if r.Ratchet != nil {
+		fmt.Fprintf(w, "Ratchet: compared the base's tests of %d packages with the branch's (%s)\n", len(r.Ratchet.Packages), r.Ratchet.BaseTime.Round(time.Millisecond))
+	}
 	var phases []string
 	for _, p := range r.Phases {
 		phases = append(phases, fmt.Sprintf("%s %s", p.Name, p.Duration.Round(time.Millisecond)))
@@ -109,11 +177,11 @@ func Text(w io.Writer, r *engine.Report) {
 	fmt.Fprintf(w, "Time: %s on %d workers (%s)\n", r.Total.Round(time.Millisecond), r.Workers, strings.Join(phases, ", "))
 }
 
-// gapCounts counts LIVED mutants by operator and gap.
+// gapCounts counts LIVED and WEAKENED mutants by operator and gap.
 func gapCounts(ms []*mutation.Mutant) map[string]map[mutation.Gap]int {
 	out := map[string]map[mutation.Gap]int{}
 	for _, m := range ms {
-		if m.Status != mutation.Lived || m.Gap == "" {
+		if (m.Status != mutation.Lived && m.Status != mutation.Weakened) || m.Gap == "" {
 			continue
 		}
 		op := m.Operator.String()
@@ -123,6 +191,14 @@ func gapCounts(ms []*mutation.Mutant) map[string]map[mutation.Gap]int {
 		out[op][m.Gap]++
 	}
 	return out
+}
+
+// nonNil makes an empty list encode as [] rather than null.
+func nonNil(items []string) []string {
+	if items == nil {
+		return []string{}
+	}
+	return items
 }
 
 func summarise(items []string, n int) string {
@@ -165,7 +241,16 @@ type jsonReport struct {
 	Counts         map[string]int `json:"counts"`
 	// Gaps counts LIVED mutants by operator and then gap.
 	Gaps    map[string]map[string]int `json:"gaps"`
+	Ratchet *jsonRatchet              `json:"ratchet,omitempty"`
 	Mutants []jsonMutant              `json:"mutants"`
+}
+
+type jsonRatchet struct {
+	Packages            []string `json:"packages"`
+	PackagesNotCompared []string `json:"packages_not_compared"`
+	TestsDropped        []string `json:"tests_dropped"`
+	FilesNotCompared    []string `json:"files_not_compared"`
+	BaseSeconds         float64  `json:"base_seconds"`
 }
 
 type jsonPhase struct {
@@ -179,26 +264,28 @@ type jsonStageOne struct {
 }
 
 type jsonMutant struct {
-	ID              string   `json:"id"`
-	Status          string   `json:"status"`
-	Type            string   `json:"type"`
-	Package         string   `json:"package"`
-	File            string   `json:"file"`
-	Function        string   `json:"function"`
-	Line            int      `json:"line"`
-	Column          int      `json:"column"`
-	Original        string   `json:"original"`
-	Mutated         string   `json:"mutated"`
-	Engine          string   `json:"engine,omitempty"`
-	Form            string   `json:"form,omitempty"`
-	TestsReached    []string `json:"tests_reached,omitempty"`
-	TestsRun        []string `json:"tests_run,omitempty"`
-	KilledBy        string   `json:"killed_by,omitempty"`
-	Reason          string   `json:"reason,omitempty"`
-	DurationSeconds float64  `json:"duration_seconds,omitempty"`
-	Gap             string   `json:"gap,omitempty"`
-	Hint            string   `json:"hint,omitempty"`
-	InfectedBy      []string `json:"infected_by,omitempty"`
+	ID                  string   `json:"id"`
+	Status              string   `json:"status"`
+	Type                string   `json:"type"`
+	Package             string   `json:"package"`
+	File                string   `json:"file"`
+	Function            string   `json:"function"`
+	Line                int      `json:"line"`
+	Column              int      `json:"column"`
+	Original            string   `json:"original"`
+	Mutated             string   `json:"mutated"`
+	Engine              string   `json:"engine,omitempty"`
+	Form                string   `json:"form,omitempty"`
+	TestsReached        []string `json:"tests_reached,omitempty"`
+	TestsRun            []string `json:"tests_run,omitempty"`
+	KilledBy            string   `json:"killed_by,omitempty"`
+	Reason              string   `json:"reason,omitempty"`
+	DurationSeconds     float64  `json:"duration_seconds,omitempty"`
+	Gap                 string   `json:"gap,omitempty"`
+	Hint                string   `json:"hint,omitempty"`
+	InfectedBy          []string `json:"infected_by,omitempty"`
+	KilledOnBaseBy      string   `json:"killed_on_base_by,omitempty"`
+	KillerFileUnchanged bool     `json:"killer_file_unchanged,omitempty"`
 }
 
 // JSON writes every mutant, for agents and scripts.
@@ -224,6 +311,15 @@ func JSON(path string, r *engine.Report) error {
 	for _, p := range r.Phases {
 		out.Phases = append(out.Phases, jsonPhase{Name: p.Name, Seconds: p.Duration.Seconds()})
 	}
+	if rt := r.Ratchet; rt != nil {
+		out.Ratchet = &jsonRatchet{
+			Packages:            nonNil(rt.Packages),
+			PackagesNotCompared: nonNil(rt.PackagesNotCompared),
+			TestsDropped:        nonNil(rt.TestsDropped),
+			FilesNotCompared:    nonNil(rt.FilesNotCompared),
+			BaseSeconds:         rt.BaseTime.Seconds(),
+		}
+	}
 	for _, d := range r.Disagreements {
 		out.Disagreements = append(out.Disagreements, fmt.Sprintf("%s: schemata %s, classic %s", d.Mutant.StableID, d.Schemata, d.Classic))
 	}
@@ -231,26 +327,28 @@ func JSON(path string, r *engine.Report) error {
 		pos := m.Site.Position()
 		out.Counts[m.Status.String()]++
 		out.Mutants = append(out.Mutants, jsonMutant{
-			ID:              m.StableID,
-			Status:          m.Status.String(),
-			Type:            m.Operator.String(),
-			Package:         m.Site.File.Pkg.Path,
-			File:            m.Site.File.Rel,
-			Function:        m.Site.Func,
-			Line:            pos.Line,
-			Column:          pos.Column,
-			Original:        m.Original(),
-			Mutated:         m.Mutated(),
-			Engine:          string(m.Engine),
-			Form:            m.Form,
-			TestsReached:    r.Reached[m.StableID],
-			TestsRun:        m.TestsRun,
-			KilledBy:        m.KilledBy,
-			Reason:          m.Reason,
-			DurationSeconds: m.Duration.Seconds(),
-			Gap:             string(m.Gap),
-			Hint:            m.Hint,
-			InfectedBy:      m.InfectedBy,
+			ID:                  m.StableID,
+			Status:              m.Status.String(),
+			Type:                m.Operator.String(),
+			Package:             m.Site.File.Pkg.Path,
+			File:                m.Site.File.Rel,
+			Function:            m.Site.Func,
+			Line:                pos.Line,
+			Column:              pos.Column,
+			Original:            m.Original(),
+			Mutated:             m.Mutated(),
+			Engine:              string(m.Engine),
+			Form:                m.Form,
+			TestsReached:        r.Reached[m.StableID],
+			TestsRun:            m.TestsRun,
+			KilledBy:            m.KilledBy,
+			Reason:              m.Reason,
+			DurationSeconds:     m.Duration.Seconds(),
+			Gap:                 string(m.Gap),
+			Hint:                m.Hint,
+			InfectedBy:          m.InfectedBy,
+			KilledOnBaseBy:      m.KilledOnBaseBy,
+			KillerFileUnchanged: m.KillerFileUnchanged,
 		})
 	}
 	data, err := json.MarshalIndent(out, "", "  ")

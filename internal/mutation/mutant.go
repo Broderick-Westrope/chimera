@@ -102,6 +102,9 @@ const (
 	TimedOut
 	NotViable
 	Flaky
+	// Weakened is a mutant the base branch's tests killed and the branch's
+	// tests don't.
+	Weakened
 )
 
 var statusNames = map[Status]string{
@@ -112,6 +115,7 @@ var statusNames = map[Status]string{
 	TimedOut:   "TIMED OUT",
 	NotViable:  "NOT VIABLE",
 	Flaky:      "FLAKY",
+	Weakened:   "WEAKENED",
 }
 
 func (s Status) String() string {
@@ -159,6 +163,15 @@ type Mutant struct {
 	Gap        Gap
 	Hint       string
 	InfectedBy []string
+	// KilledOnBaseBy names the base test that killed a WEAKENED mutant.
+	KilledOnBaseBy string
+	// KillerFileUnchanged is true for a WEAKENED mutant whose killing base
+	// test is in a file the branch didn't change, so what weakened it is
+	// shared test code.
+	KillerFileUnchanged bool
+	// IncludedOnly is true for a mutant FindConfig.IncludeIDs admitted on
+	// a line the line filter left out.
+	IncludedOnly bool
 }
 
 // Gap is what a surviving mutant's tests are missing: an input that tells
