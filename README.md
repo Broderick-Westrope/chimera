@@ -51,6 +51,12 @@ An equivalent mutant can land in either gap, which is why every hint ends by all
 5. **Judge.** A mutant tries its 3 cheapest reaching tests, then the next 12, then the rest, where cheap means fast and good at killing so far. A failure only counts once the failing test fails again alone with the mutant on; tests that only fail together are split up, and a timeout is told apart by its CPU time: a mutant that spun on the CPU times out at once, and one that barely ran (a deadlock, or a process the busy machine never scheduled) or ran slowly is judged once more after the rest, with the same budget or twice it.
 6. **Check itself.** `--verify N` re-judges a stratified sample by rebuilding the package with each mutant applied plainly, the way gremlins does, and fails the run on any disagreement.
 
+## Your build cache
+
+Every rebuild per mutant (the classic engine and `--verify`) compiles the package again, and the go command keeps each result. A `--verify 200` run on Anvil's `internal/agent` used to add about 12 GB to `~/Library/Caches/go-build`. Chimera now runs every go command it starts (loading packages, building the rewritten test binaries, the classic engine and `--verify`) with itself as the `GOCACHEPROG`, and test processes inherit it. Builds read your cache, so dependencies you've built before still hit, but what they add goes to a scratch directory under the run's temporary directory (`$TMPDIR/chimera-*/gocache`) and is deleted with it. Each classic or `--verify` rebuild keeps its own build in a directory of its own, removed once that mutant is judged, so scratch peaks at what the run's shared builds add plus one build per rebuild running at once, not at one per mutant.
+
+`--shared-build-cache` turns this off, and it's off anyway when `go env` names a `GOCACHEPROG` of your own or `GOCACHE=off`. A CI job that saves `GOCACHE` between runs may prefer `--shared-build-cache`: with isolation, the dependencies a cold run compiles are thrown away rather than saved for the next one.
+
 ## Assumptions
 
 - Tests that start child processes pass their environment on; a child given a fresh `cmd.Env` runs unmutated code.

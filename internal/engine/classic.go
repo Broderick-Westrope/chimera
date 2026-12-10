@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -91,8 +92,16 @@ func (e *engine) classicJudge(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 		args = append(args, "-run", gotest.RunPattern(tests))
 	}
 	args = append(args, ".")
+	// Each rebuild keeps what it compiles in its own directory, removed
+	// when the mutant is judged, so the run's scratch doesn't grow with
+	// every mutant.
+	defer os.RemoveAll(dir)
+	env := e.procEnv
+	if e.buildCache != nil {
+		env = append(slices.Clip(e.procEnv), e.buildCache.under(filepath.Join(dir, "gocache")).env()...)
+	}
 	run := func() gotest.Result {
-		return gotest.Exec(ctx, pr.pkg.Dir, budget, e.procEnv, "go", args...)
+		return gotest.Exec(ctx, pr.pkg.Dir, budget, env, "go", args...)
 	}
 	res := run()
 	if res.Err == nil && res.BuildFailed {
@@ -229,7 +238,7 @@ func (e *engine) measureOverhead(ctx context.Context) {
 			continue
 		}
 		orig := filepath.Join(e.tmp, fmt.Sprintf("orig%d.test", i))
-		if ok, err := gotest.BuildTest(ctx, pr.pkg.Dir, "", orig, e.cfg.Tags); err != nil || !ok {
+		if ok, err := gotest.BuildTest(ctx, pr.pkg.Dir, "", orig, e.cfg.Tags, e.goEnv); err != nil || !ok {
 			e.warn("could not build %s without the rewrite to measure overhead: %v", pr.pkg.Path, err)
 			continue
 		}

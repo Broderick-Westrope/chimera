@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/Broderick-Westrope/chimera/internal/engine"
+	"github.com/Broderick-Westrope/chimera/internal/gocache"
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
 	"github.com/Broderick-Westrope/chimera/internal/report"
 )
@@ -31,6 +33,13 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) > 0 && args[0] == gocache.Command {
+		if err := gocache.Serve(os.Stdin, os.Stdout, filepath.SplitList(os.Getenv(gocache.EnvRead)), os.Getenv(gocache.EnvDir)); err != nil {
+			fmt.Fprintf(os.Stderr, "chimera %s: %v\n", gocache.Command, err)
+			return 1
+		}
+		return 0
+	}
 	if len(args) == 0 || args[0] != "run" {
 		fmt.Fprint(os.Stderr, usage)
 		newFlags(&options{}).PrintDefaults()
@@ -96,6 +105,7 @@ type options struct {
 	noCache     bool
 	quiet       bool
 	dir         string
+	sharedCache bool
 }
 
 func newFlags(o *options) *flag.FlagSet {
@@ -116,6 +126,7 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.BoolVar(&o.noCache, "no-cache", false, "don't read or write the last-run cache --mutant uses")
 	fs.BoolVar(&o.quiet, "quiet", false, "don't print progress")
 	fs.StringVar(&o.dir, "C", "", "run as if started in `dir`")
+	fs.BoolVar(&o.sharedCache, "shared-build-cache", false, "let builds add to your Go build cache (by default they read it but keep what they build in a scratch directory deleted after the run)")
 	return fs
 }
 
@@ -137,6 +148,13 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 	}
 	if o.quiet {
 		cfg.Log = nil
+	}
+	if !o.sharedCache {
+		prog, err := cacheProg()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "chimera: warning: builds will add to your Go build cache: %v\n", err)
+		}
+		cfg.CacheProg = prog
 	}
 	if o.operators != "" || o.disable != "" {
 		enabled := map[mutation.Operator]bool{}
@@ -162,6 +180,33 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 		cfg.Operators = enabled
 	}
 	return cfg, nil
+}
+
+// cacheProg is the GOCACHEPROG command that runs this binary as the cache
+// program. The run leaves it out when the user's go env already names one or
+// turns the cache off.
+func cacheProg() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("find this binary: %w", err)
+	}
+	quoted, err := quoteArg(exe)
+	if err != nil {
+		return "", err
+	}
+	return quoted + " " + gocache.Command, nil
+}
+
+// quoteArg quotes s the way the go command splits GOCACHEPROG: a field
+// opened by ' or " runs to the same quote, with no escapes.
+func quoteArg(s string) (string, error) {
+	if !strings.Contains(s, "'") {
+		return "'" + s + "'", nil
+	}
+	if !strings.Contains(s, `"`) {
+		return `"` + s + `"`, nil
+	}
+	return "", fmt.Errorf("the go command can't quote %s, which holds both kinds of quote", s)
 }
 
 func splitList(s string) []string {

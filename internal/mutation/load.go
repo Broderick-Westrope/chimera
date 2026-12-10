@@ -31,6 +31,8 @@ type LoadConfig struct {
 	Dir      string
 	Patterns []string
 	Tags     string
+	// Env is added to the environment of the go commands Load starts.
+	Env []string
 }
 
 const loadMode = packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
@@ -44,7 +46,7 @@ func Load(cfg LoadConfig) (*Program, error) {
 		Mode: loadMode,
 		Dir:  cfg.Dir,
 		Fset: fset,
-		Env:  os.Environ(),
+		Env:  append(os.Environ(), cfg.Env...),
 	}
 	if cfg.Tags != "" {
 		pcfg.BuildFlags = []string{"-tags", cfg.Tags}

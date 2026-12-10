@@ -8,14 +8,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Broderick-Westrope/chimera/internal/diff"
+	"github.com/Broderick-Westrope/chimera/internal/gocache"
 	"github.com/Broderick-Westrope/chimera/internal/gotest"
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
 	"github.com/Broderick-Westrope/chimera/internal/schemata"
@@ -42,7 +45,11 @@ type Config struct {
 	Overhead bool
 	// NoCache skips reading and writing the last-run cache.
 	NoCache bool
-	Log     io.Writer
+	// CacheProg, when set, is a GOCACHEPROG command (chimera cacheprog)
+	// every go command the run starts uses, so its builds read the user's
+	// build cache but keep what they add in the run's scratch directory.
+	CacheProg string
+	Log       io.Writer
 }
 
 // Phase is how long one part of the run took.
@@ -146,6 +153,11 @@ type engine struct {
 	cache  *lastRun
 	// procEnv is added to every test process's environment.
 	procEnv []string
+	// goEnv is added to every go command's environment.
+	goEnv []string
+	// buildCache is where the go commands keep what they build, nil when
+	// they use the user's cache as it is.
+	buildCache *buildCache
 
 	statsMu sync.Mutex
 }
@@ -181,9 +193,20 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	defer os.RemoveAll(tmp)
 	e.tmp = tmp
+	if cfg.CacheProg != "" {
+		bc, err := newBuildCache(cfg.CacheProg, filepath.Join(tmp, "gocache"))
+		if err != nil {
+			e.warn("builds will add to your Go build cache: %v", err)
+		}
+		if bc != nil {
+			e.buildCache = bc
+			e.goEnv = bc.env()
+			e.procEnv = append(e.procEnv, e.goEnv...)
+		}
+	}
 
 	phase := e.phase("load")
-	prog, err := mutation.Load(mutation.LoadConfig{Dir: cfg.Dir, Patterns: cfg.Patterns, Tags: cfg.Tags})
+	prog, err := mutation.Load(mutation.LoadConfig{Dir: cfg.Dir, Patterns: cfg.Patterns, Tags: cfg.Tags, Env: e.goEnv})
 	if err != nil {
 		return nil, err
 	}
@@ -224,6 +247,55 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		}
 	}
 	return e.report, nil
+}
+
+// buildCache is where the cache program reads build results and keeps the
+// ones the go command adds.
+type buildCache struct {
+	// prog is the GOCACHEPROG command.
+	prog string
+	// read are the directories gets look in after dir, the user's GOCACHE
+	// last.
+	read []string
+	dir  string
+}
+
+// newBuildCache is a cache that reads the user's GOCACHE and keeps what
+// builds add in dir. It is nil, with no error, when the user's go env
+// already names a cache program or turns the cache off.
+func newBuildCache(prog, dir string) (*buildCache, error) {
+	out, err := exec.Command("go", "env", "GOCACHE", "GOCACHEPROG").Output()
+	if err != nil {
+		return nil, fmt.Errorf("go env GOCACHE GOCACHEPROG: %w", err)
+	}
+	lines := strings.Split(string(out), "\n")
+	if len(lines) < 2 {
+		return nil, fmt.Errorf("go env GOCACHE GOCACHEPROG printed %q", out)
+	}
+	base := lines[0]
+	own := lines[1]
+	if own != "" || base == "off" {
+		return nil, nil
+	}
+	if base == "" {
+		return nil, errors.New("GOCACHE is empty")
+	}
+	return &buildCache{prog: prog, read: []string{base}, dir: dir}, nil
+}
+
+// env points the go command at the cache.
+func (c *buildCache) env() []string {
+	return []string{
+		"GOCACHEPROG=" + c.prog,
+		gocache.EnvRead + "=" + strings.Join(c.read, string(filepath.ListSeparator)),
+		gocache.EnvDir + "=" + c.dir,
+	}
+}
+
+// under is a cache that reads everything c holds and keeps what builds add
+// in dir, so removing dir frees what one go command built.
+func (c *buildCache) under(dir string) *buildCache {
+	return &buildCache{prog: c.prog, read: append([]string{c.dir}, c.read...), dir: dir}
 }
 
 func (e *engine) phase(name string) func() {
@@ -447,7 +519,7 @@ func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Si
 			}
 		}
 		_ = os.Remove(bin)
-		return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags)
+		return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags, e.goEnv)
 	}
 	var traceOK bool
 	var traceErr error
