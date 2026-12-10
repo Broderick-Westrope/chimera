@@ -30,13 +30,26 @@ const maxSplitStage = 20
 // starved rather than stuck.
 const retryMultiplier = 2
 
+// attempt is one pass at judging a mutant: the first, or the retry after
+// the pool drains for a mutant whose first pass timed out on low CPU.
+type attempt struct {
+	// multiplier stretches the tests' budgets.
+	multiplier float64
+	// after names how the first pass timed out ("starved" or "hung");
+	// empty on the first pass.
+	after string
+}
+
+var firstAttempt = attempt{multiplier: 1}
+
 type stageKind int
 
 const (
 	stagePassed stageKind = iota
 	stageKilled
 	stageTimedOut
-	stageStarved
+	// stageRetry is a timeout worth judging again once the pool drains.
+	stageRetry
 	stageFlaky
 	stageError
 )
@@ -47,6 +60,8 @@ type stageOutcome struct {
 	reason   string
 	// reached is true when a run of the stage reached the mutant.
 	reached bool
+	// retry is how to judge again, for stageRetry.
+	retry attempt
 }
 
 var runCounter atomic.Int64
@@ -96,14 +111,18 @@ func (e *engine) execute(ctx context.Context) {
 	progress := e.progress(len(jobs), &finished)
 	defer progress()
 
-	var retry []job
+	type retryJob struct {
+		job
+		at attempt
+	}
+	var retry []retryJob
 	var retryMu sync.Mutex
 	var fns []func()
 	for _, j := range jobs {
 		fns = append(fns, func() {
-			if !e.evaluate(ctx, j.pr, j.m, 1) {
+			if at, again := e.evaluate(ctx, j.pr, j.m, firstAttempt); again {
 				retryMu.Lock()
-				retry = append(retry, j)
+				retry = append(retry, retryJob{j, at})
 				retryMu.Unlock()
 			}
 			finished.Add(1)
@@ -112,10 +131,10 @@ func (e *engine) execute(ctx context.Context) {
 	parallel(ctx, e.cfg.Workers, fns)
 
 	if len(retry) > 0 && ctx.Err() == nil {
-		fmt.Fprintf(e.log, "chimera: retrying %d mutants that timed out while the machine looked busy\n", len(retry))
+		fmt.Fprintf(e.log, "chimera: retrying %d mutants that timed out on low CPU while the machine was busy\n", len(retry))
 		fns = fns[:0]
 		for _, j := range retry {
-			fns = append(fns, func() { e.evaluate(ctx, j.pr, j.m, retryMultiplier) })
+			fns = append(fns, func() { e.evaluate(ctx, j.pr, j.m, j.at) })
 		}
 		parallel(ctx, max(1, e.cfg.Workers/2), fns)
 	}
@@ -139,10 +158,10 @@ func (e *engine) progress(total int, finished *atomic.Int64) func() {
 	return func() { close(stop) }
 }
 
-// evaluate judges one mutant. It returns false when the mutant timed out
-// on a machine that looked starved and should be retried with a longer
-// budget once the pool has drained.
-func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, multiplier float64) bool {
+// evaluate judges one mutant. It returns true, with the attempt to make,
+// when the mutant timed out on low CPU and should be judged again once the
+// pool has drained.
+func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, at attempt) (attempt, bool) {
 	start := time.Now()
 	defer func() { m.Duration = time.Since(start) }()
 
@@ -161,9 +180,9 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, m
 	reached := false
 	for i, stage := range stages {
 		m.TestsRun = append(m.TestsRun, stage...)
-		out := e.judgeStage(ctx, pr, m.ID, stage, multiplier)
+		out := e.judgeStage(ctx, pr, m.ID, stage, at)
 		reached = reached || out.reached
-		if i == 0 && multiplier == 1 {
+		if i == 0 && at.after == "" {
 			e.statsMu.Lock()
 			e.report.StageOneTried++
 			if out.kind == stageKilled {
@@ -180,21 +199,21 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, m
 			pr.mu.Lock()
 			pr.kills[out.killedBy]++
 			pr.mu.Unlock()
-			return true
+			return attempt{}, false
 		case stageTimedOut:
 			m.Status = mutation.TimedOut
 			m.Reason = out.reason
-			return true
-		case stageStarved:
-			return false
+			return attempt{}, false
+		case stageRetry:
+			return out.retry, true
 		case stageFlaky:
 			m.Status = mutation.Flaky
 			m.Reason = out.reason
-			return true
+			return attempt{}, false
 		case stageError:
 			m.Status = mutation.Flaky
 			m.Reason = "could not run the tests: " + out.reason
-			return true
+			return attempt{}, false
 		}
 	}
 	if !reached {
@@ -202,21 +221,21 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, m
 		// run judged it. Tests traced alone may skip it when run together
 		// (a sync.Once, a shared cache), so look for one that reaches it
 		// alone.
-		return e.judgeAlone(ctx, pr, m, tests, multiplier)
+		return e.judgeAlone(ctx, pr, m, tests, at)
 	}
 	m.Status = mutation.Lived
-	return true
+	return attempt{}, false
 }
 
 // judgeAlone runs reaching tests one at a time until one reaches the
 // mutant, for a mutant no stage reached.
-func (e *engine) judgeAlone(ctx context.Context, pr *pkgRun, m *mutation.Mutant, tests []string, multiplier float64) bool {
+func (e *engine) judgeAlone(ctx context.Context, pr *pkgRun, m *mutation.Mutant, tests []string, at attempt) (attempt, bool) {
 	for _, t := range tests[:min(len(tests), maxSplitStage)] {
-		run := e.runStage(ctx, pr, m.ID, []string{t}, multiplier)
-		if out, done := e.settled(run, multiplier); done {
+		run := e.runStage(ctx, pr, m.ID, []string{t}, at)
+		if out, done := e.settled(run, at); done {
 			switch {
-			case out.kind == stageStarved:
-				return false
+			case out.kind == stageRetry:
+				return out.retry, true
 			case out.kind == stagePassed && !run.reached:
 				continue
 			case out.kind == stagePassed:
@@ -228,21 +247,21 @@ func (e *engine) judgeAlone(ctx context.Context, pr *pkgRun, m *mutation.Mutant,
 				m.Status = mutation.Flaky
 				m.Reason = out.reason
 			}
-			return true
+			return attempt{}, false
 		}
 		if !run.reached {
 			continue
 		}
-		again := e.runStage(ctx, pr, m.ID, []string{t}, multiplier)
+		again := e.runStage(ctx, pr, m.ID, []string{t}, at)
 		if !again.res.Passed && !again.res.TimedOut && again.res.Err == nil && again.reached && e.baseline(ctx, pr, []string{t}) {
 			m.Status = mutation.Killed
 			m.KilledBy = t
-			return true
+			return attempt{}, false
 		}
 	}
 	m.Status = mutation.NotCovered
 	m.Reason = "the tests that reached it while tracing didn't reach it again"
-	return true
+	return attempt{}, false
 }
 
 // order sorts the tests to try: cheapest per kill first. A test's cost is
@@ -286,8 +305,8 @@ func (e *engine) budget(pr *pkgRun, tests []string, multiplier float64) time.Dur
 
 // runStage runs the tests against the binary with mutant id on (0 for
 // none) and reports whether the mutant's guard ran.
-func (e *engine) runStage(ctx context.Context, pr *pkgRun, id int, tests []string, multiplier float64) stageRun {
-	timeout := e.budget(pr, tests, multiplier)
+func (e *engine) runStage(ctx context.Context, pr *pkgRun, id int, tests []string, at attempt) stageRun {
+	timeout := e.budget(pr, tests, at.multiplier)
 	reachedFile := filepath.Join(e.tmp, "reached-"+strconv.FormatInt(runCounter.Add(1), 10))
 	defer os.Remove(reachedFile)
 	env := append([]string{schemata.EnvReached + "=" + reachedFile}, e.procEnv...)
@@ -304,22 +323,22 @@ func (e *engine) runStage(ctx context.Context, pr *pkgRun, id int, tests []strin
 // judgeStage runs one stage and confirms any kill before trusting it: the
 // failure must repeat, and the same tests must pass with no mutant on.
 // Tests that interfere with each other are split up and run alone.
-func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []string, multiplier float64) stageOutcome {
-	first := e.runStage(ctx, pr, id, tests, multiplier)
-	if out, done := e.settled(first, multiplier); done {
+func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []string, at attempt) stageOutcome {
+	first := e.runStage(ctx, pr, id, tests, at)
+	if out, done := e.settled(first, at); done {
 		return out
 	}
 	// The cheap confirmation: the first failing test, run alone with the
 	// mutant on, fails again and reaches it, and passes alone with no
 	// mutant on.
 	if killer := first.res.FirstFail; killer != "" && slices.Contains(tests, killer) {
-		alone := e.runStage(ctx, pr, id, []string{killer}, multiplier)
+		alone := e.runStage(ctx, pr, id, []string{killer}, at)
 		if !alone.res.Passed && !alone.res.TimedOut && alone.res.Err == nil && alone.reached && e.baseline(ctx, pr, []string{killer}) {
 			return stageOutcome{kind: stageKilled, killedBy: killer, reached: true}
 		}
 	}
-	second := e.runStage(ctx, pr, id, tests, multiplier)
-	if out, done := e.settled(second, multiplier); done {
+	second := e.runStage(ctx, pr, id, tests, at)
+	if out, done := e.settled(second, at); done {
 		// The first failure didn't repeat, so it was a flake.
 		return out
 	}
@@ -338,30 +357,30 @@ func (e *engine) judgeStage(ctx context.Context, pr *pkgRun, id int, tests []str
 	if len(tests) == 1 {
 		return stageOutcome{kind: stageFlaky, reason: tests[0] + " fails with the mutant but never reaches it"}
 	}
-	return e.judgeSplit(ctx, pr, id, tests, multiplier)
+	return e.judgeSplit(ctx, pr, id, tests, at)
 }
 
 // judgeSplit judges a stage whose tests can't be judged together: in
 // chunks when there are many, then one test at a time. A chunk or test
 // kills the mutant only if it fails twice with the mutant on, reaches it,
 // and passes with no mutant on.
-func (e *engine) judgeSplit(ctx context.Context, pr *pkgRun, id int, tests []string, multiplier float64) stageOutcome {
+func (e *engine) judgeSplit(ctx context.Context, pr *pkgRun, id int, tests []string, at attempt) stageOutcome {
 	size := 1
 	if len(tests) > maxSplitStage {
 		size = maxSplitStage
 	}
 	reached := false
 	for chunk := range slices.Chunk(tests, size) {
-		run := e.runStage(ctx, pr, id, chunk, multiplier)
+		run := e.runStage(ctx, pr, id, chunk, at)
 		reached = reached || run.reached
-		if out, done := e.settled(run, multiplier); done {
+		if out, done := e.settled(run, at); done {
 			if out.kind == stagePassed {
 				continue
 			}
 			return out
 		}
 		if run.reached {
-			again := e.runStage(ctx, pr, id, chunk, multiplier)
+			again := e.runStage(ctx, pr, id, chunk, at)
 			if !again.res.Passed && !again.res.TimedOut && again.res.Err == nil && e.baseline(ctx, pr, chunk) {
 				killedBy := run.res.FirstFail
 				if len(chunk) == 1 {
@@ -371,7 +390,7 @@ func (e *engine) judgeSplit(ctx context.Context, pr *pkgRun, id int, tests []str
 			}
 		}
 		if len(chunk) > 1 {
-			out := e.judgeSplit(ctx, pr, id, chunk, multiplier)
+			out := e.judgeSplit(ctx, pr, id, chunk, at)
 			reached = reached || out.reached
 			if out.kind != stagePassed {
 				return out
@@ -382,8 +401,11 @@ func (e *engine) judgeSplit(ctx context.Context, pr *pkgRun, id int, tests []str
 }
 
 // settled turns a run that passed or timed out into an outcome. A failure
-// is left to the caller, which must confirm it.
-func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) {
+// is left to the caller, which must confirm it. A first timeout on low CPU
+// is judged again once the pool drains: with twice the budget when the
+// process was starved, and with the same budget when it barely ran, which
+// is a deadlock or a process the saturated machine never scheduled.
+func (e *engine) settled(run stageRun, at attempt) (stageOutcome, bool) {
 	res := run.res
 	switch {
 	case res.Err != nil:
@@ -393,27 +415,36 @@ func (e *engine) settled(run stageRun, multiplier float64) (stageOutcome, bool) 
 	case res.Passed:
 		return stageOutcome{kind: stagePassed, reached: run.reached}, true
 	case res.TimedOut:
-		// Only a starved machine is worth a longer budget; a spinning or
-		// hung process would run past that one too.
-		if res.Spinning || res.Hung || multiplier > 1 {
-			return stageOutcome{kind: stageTimedOut, reason: timeoutReason(res, fmt.Sprintf("starved, then timed out again with %gx the budget", multiplier))}, true
+		switch {
+		case res.Spinning:
+			return stageOutcome{kind: stageTimedOut, reason: timeoutReason(res, "spinning, so it used most of its time on the CPU")}, true
+		case at.after == "" && res.Hung:
+			return stageOutcome{kind: stageRetry, retry: attempt{multiplier: at.multiplier, after: "hung"}}, true
+		case at.after == "":
+			return stageOutcome{kind: stageRetry, retry: attempt{multiplier: retryMultiplier * at.multiplier, after: "starved"}}, true
 		}
-		return stageOutcome{kind: stageStarved}, true
+		return stageOutcome{kind: stageTimedOut, reason: timeoutReason(res, retriedRule(res, at))}, true
 	}
 	return stageOutcome{}, false
 }
 
-// timeoutReason says how long a timed-out run took, how much of that was
-// CPU, and which rule ended it: spinning, hung, or otherwise, which names
-// the rule for a run that was neither.
-func timeoutReason(res gotest.Result, otherwise string) string {
-	rule := otherwise
+// retriedRule says why a retried mutant timed out for good, from how its
+// first pass and its retry ended.
+func retriedRule(res gotest.Result, at attempt) string {
 	switch {
-	case res.Spinning:
-		rule = "spinning, so it used most of its time on the CPU"
+	case at.after == "hung" && res.Hung:
+		return "hung twice, so it used almost no CPU on a retry with the same budget too, as a deadlock does"
+	case at.after == "hung":
+		return "hung, then timed out again on a retry with the same budget"
 	case res.Hung:
-		rule = "hung, so it used almost no CPU, as a deadlock does"
+		return fmt.Sprintf("starved, then hung on a retry with %gx the budget", at.multiplier)
 	}
+	return fmt.Sprintf("starved, then timed out again with %gx the budget", at.multiplier)
+}
+
+// timeoutReason says how long a timed-out run took, how much of that was
+// CPU, and the rule that ended it.
+func timeoutReason(res gotest.Result, rule string) string {
 	share := 0
 	if res.Wall > 0 {
 		share = int(100 * res.CPU / res.Wall)
@@ -433,7 +464,8 @@ func (e *engine) baseline(ctx context.Context, pr *pkgRun, tests []string) bool 
 	if known {
 		return passed
 	}
-	passed = e.runStage(ctx, pr, 0, sorted, 2).res.Passed || e.runStage(ctx, pr, 0, sorted, 2).res.Passed
+	baselineAttempt := attempt{multiplier: 2}
+	passed = e.runStage(ctx, pr, 0, sorted, baselineAttempt).res.Passed || e.runStage(ctx, pr, 0, sorted, baselineAttempt).res.Passed
 	pr.mu.Lock()
 	pr.baselineOff[key] = passed
 	pr.mu.Unlock()

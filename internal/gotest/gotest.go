@@ -113,8 +113,8 @@ type Result struct {
 	// time on the CPU, which suggests an infinite loop rather than a
 	// starved machine.
 	Spinning bool
-	// Hung is true for a timed-out process that used almost no CPU, which
-	// suggests a deadlock: a starved process still gets far more.
+	// Hung is true for a timed-out process that used almost no CPU: a
+	// deadlock, or a process a saturated machine barely scheduled.
 	Hung bool
 	// NoTests is true when the test binary ran nothing, which means the
 	// selection was wrong.

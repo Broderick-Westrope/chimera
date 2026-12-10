@@ -118,7 +118,14 @@ func (e *engine) classicJudge(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 	case res.Passed:
 		return mutation.Lived
 	case res.TimedOut:
-		m.Reason = timeoutReason(res, "neither spinning nor hung, and the classic engine doesn't retry")
+		rule := "the classic engine doesn't retry a timeout"
+		switch {
+		case res.Spinning:
+			rule = "spinning, so it used most of its time on the CPU; " + rule
+		case res.Hung:
+			rule = "it used almost no CPU; " + rule
+		}
+		m.Reason = timeoutReason(res, rule)
 		return mutation.TimedOut
 	}
 	if !failedATest(res) {
