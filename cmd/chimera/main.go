@@ -77,6 +77,22 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "chimera: %v\n", err)
 		return 2
 	}
+	// A check that errors leaves the mutation report it ran after intact,
+	// so the report is still written, with the error in its warnings.
+	checkFailed := false
+	if opts.failToPass {
+		rep.FailToPass, err = ratchet.FailToPass(ctx, cfg, ratchet.FailToPassOptions{CacheDir: copyRoot()}, rep)
+		if errors.Is(err, context.Canceled) {
+			fmt.Fprintln(os.Stderr, "chimera: interrupted")
+			return 130
+		}
+		if err != nil {
+			checkFailed = true
+			msg := fmt.Sprintf("the fail-to-pass check failed, so the branch's tests weren't checked against the old code: %v", err)
+			rep.Warnings = append(rep.Warnings, msg)
+			fmt.Fprintf(os.Stderr, "chimera: %s\n", msg)
+		}
+	}
 	text := os.Stdout
 	if opts.json == "-" || opts.html == "-" || opts.mte == "-" {
 		text = os.Stderr
@@ -100,6 +116,9 @@ func run(args []string) int {
 			return 2
 		}
 	}
+	if checkFailed {
+		return 2
+	}
 	if len(rep.Disagreements) > 0 || (rep.Failed() && !opts.noFail) {
 		return 1
 	}
@@ -109,6 +128,7 @@ func run(args []string) int {
 type options struct {
 	diff        string
 	ratchet     bool
+	failToPass  bool
 	mutant      string
 	workers     int
 	coefficient float64
@@ -134,9 +154,10 @@ func newFlags(o *options) *flag.FlagSet {
 	fs := flag.NewFlagSet("chimera run", flag.ContinueOnError)
 	fs.StringVar(&o.diff, "diff", "", "mutate only lines added since the merge base with this git `ref`")
 	fs.BoolVar(&o.ratchet, "ratchet", false, "with --diff, also fail on mutants the base's tests kill and the branch's tests don't")
+	fs.BoolVar(&o.failToPass, "fail-to-pass", false, "with --diff, also fail unless some test fails on the merge base's non-test code and passes on the branch's")
 	fs.StringVar(&o.mutant, "mutant", "", "re-judge only the mutant with this stable `id` (or a unique prefix)")
 	fs.IntVar(&o.workers, "workers", 0, "test processes to run at once (default: number of CPUs)")
-	fs.Float64Var(&o.coefficient, "timeout-coefficient", 5, "a stage times out after this many times its tests' traced duration, plus 2s")
+	fs.Float64Var(&o.coefficient, "timeout-coefficient", engine.DefaultTimeoutCoefficient, "a stage times out after this many times its tests' traced duration, plus 2s")
 	fs.StringVar(&o.tags, "tags", "", "build `tags` to pass to the go command")
 	fs.StringVar(&o.operators, "operators", "", "comma-separated operators to enable (default: gremlins' eleven)")
 	fs.BoolVar(&o.extended, "extended", false, "also enable the Go operators: "+operatorList(mutation.GoOperators()))
@@ -186,6 +207,12 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 	}
 	if o.ratchet && o.diff == "" {
 		return cfg, errors.New("--ratchet needs --diff")
+	}
+	if o.failToPass && o.diff == "" {
+		return cfg, errors.New("--fail-to-pass needs --diff")
+	}
+	if o.failToPass && o.mutant != "" {
+		return cfg, errors.New("--fail-to-pass can't be combined with --mutant")
 	}
 	if !o.sharedCache {
 		prog, err := cacheProg()
@@ -252,8 +279,9 @@ func quoteArg(s string) (string, error) {
 	return "", fmt.Errorf("the go command can't quote %s, which holds both kinds of quote", s)
 }
 
-// copyRoot is where the ratchet keeps its base copies: the user cache
-// directory, or the temporary directory when there's none.
+// copyRoot is where the ratchet and the fail-to-pass check keep their copy
+// of the module: the user cache directory, or the temporary directory when
+// there's none.
 func copyRoot() string {
 	dir, err := os.UserCacheDir()
 	if err != nil {

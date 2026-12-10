@@ -5,21 +5,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/Broderick-Westrope/chimera/internal/diff"
+	"github.com/Broderick-Westrope/chimera/internal/gotest"
 )
 
-// copyBase syncs a copy of the toplevel, at a path that stays the same
-// across runs so the build cache stays warm, and gives the changed test
-// files and testdata their base state. It returns the copy's root.
+// copyBase syncs a copy of the toplevel and gives the restored paths their
+// base state. It returns the copy's root.
 func (p *plan) copyBase(cacheDir string) (string, error) {
+	root, err := p.syncCopy(cacheDir)
+	if err != nil {
+		return "", err
+	}
+	return root, p.restoreBase(root)
+}
+
+// syncCopy makes the copy of the toplevel match the working tree, at a path
+// that stays the same across runs so the build cache stays warm. It returns
+// the copy's root.
+func (p *plan) syncCopy(cacheDir string) (string, error) {
 	root := filepath.Join(p.copyDir(cacheDir), "base")
 	if err := writeFile(filepath.Join(p.copyDir(cacheDir), "module"), []byte(p.moduleDir), 0o644); err != nil {
 		return "", err
@@ -32,33 +42,37 @@ func (p *plan) copyBase(cacheDir string) (string, error) {
 	if err := syncTree(p.branch.Root, root, files); err != nil {
 		return "", err
 	}
+	return root, nil
+}
+
+// restoreBase gives the restored paths in the copy at root their merge
+// base versions, deleting those the branch added.
+func (p *plan) restoreBase(root string) error {
 	for _, c := range p.restore {
 		dst, err := copyPath(root, c.Path)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if c.Added {
 			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return "", fmt.Errorf("remove %s from the base copy: %w", c.Path, err)
+				return fmt.Errorf("remove %s from the copy: %w", c.Path, err)
 			}
 			continue
 		}
 		f, err := p.branch.BaseFile(c.Path)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if err := writeFile(dst, f.Data, f.Mode); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return root, nil
+	return nil
 }
 
 // maxRestoreRounds bounds how often files are given their branch versions
 // back, each time followed by another build.
 const maxRestoreRounds = 5
-
-var compileError = regexp.MustCompile(`(?m)^(\S[^:\n]*\.go):\d+:\d+: `)
 
 // compileBase builds each package's tests in the copy, and gives restored
 // files the build names their branch versions back until it compiles. It
@@ -73,36 +87,27 @@ func (p *plan) compileBase(ctx context.Context, root, tags string) (map[string]s
 	for _, pk := range p.pkgs {
 		dir := filepath.Join(root, filepath.FromSlash(pk.dir))
 		for round := range maxRestoreRounds + 1 {
-			// -e reports every error rather than the first ten, so one
-			// round finds every file that doesn't compile.
-			args := []string{"test", "-c", "-o", os.DevNull, "-vet=off", "-gcflags=-e"}
-			if tags != "" {
-				args = append(args, "-tags", tags)
+			out, err := gotest.CompileTests(ctx, dir, os.DevNull, tags, p.goEnv)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(), p.goEnv...)
-			out, err := cmd.CombinedOutput()
 			if err == nil {
 				compiled[pk.dir] = struct{}{}
 				break
 			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
 			// The branch's non-test code compiles in the working tree, so
 			// only test files can fail against it; anything else means the
 			// copy itself is broken, which would compare nothing.
-			matches := compileError.FindAllStringSubmatch(string(out), -1)
-			if len(matches) == 0 {
-				return nil, fmt.Errorf("ratchet: building the base's tests of %s failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
+			errs := gotest.CompileErrors(out)
+			if len(errs) == 0 {
+				return nil, fmt.Errorf("building the base's tests of %s failed without naming a file, so the copy is broken:\n%s", pk.importPath, out)
 			}
 			var named []string
-			for _, m := range matches {
-				rel, err := filepath.Rel(root, filepath.Join(dir, m[1]))
+			for _, file := range slices.Sorted(maps.Keys(errs)) {
+				rel, err := filepath.Rel(root, filepath.Join(dir, file))
 				rel = filepath.ToSlash(rel)
 				if err != nil || rel == ".." || strings.HasPrefix(rel, "../") || !strings.HasSuffix(rel, "_test.go") {
-					return nil, fmt.Errorf("ratchet: building the base's tests of %s failed in %s, which the ratchet doesn't change, so the copy is broken:\n%s", pk.importPath, m[1], out)
+					return nil, fmt.Errorf("building the base's tests of %s failed in %s, which the ratchet doesn't change, so the copy is broken:\n%s", pk.importPath, file, out)
 				}
 				_, isRestored := restored[rel]
 				if isRestored && !p.givenBack(rel) && !slices.Contains(named, rel) {
@@ -154,7 +159,7 @@ func (p *plan) giveBack(root, rel string) error {
 		return err
 	}
 	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s from the base copy: %w", rel, err)
+		return fmt.Errorf("remove %s from the copy: %w", rel, err)
 	}
 	return nil
 }
@@ -165,7 +170,7 @@ func (p *plan) giveBack(root, rel string) error {
 func copyPath(root, rel string) (string, error) {
 	clean := filepath.Clean(filepath.FromSlash(rel))
 	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("ratchet: %s is outside the base copy", rel)
+		return "", fmt.Errorf("%s is outside the copy", rel)
 	}
 	dir := root
 	parts := strings.Split(clean, string(filepath.Separator))
@@ -179,7 +184,7 @@ func copyPath(root, rel string) (string, error) {
 			return "", fmt.Errorf("read %s: %w", dir, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("ratchet: %s is under the symlink %s in the base copy, so writing it could leave the copy", rel, path.Join(parts[:i+1]...))
+			return "", fmt.Errorf("%s is under the symlink %s in the copy, so writing it could leave it", rel, path.Join(parts[:i+1]...))
 		}
 	}
 	return filepath.Join(root, clean), nil
@@ -211,7 +216,7 @@ func syncTree(src, dst string, files []string) error {
 		}
 		if !keep[rel] {
 			if err := os.Remove(path); err != nil {
-				return fmt.Errorf("remove %s from the base copy: %w", rel, err)
+				return fmt.Errorf("remove %s from the copy: %w", rel, err)
 			}
 		}
 		return nil

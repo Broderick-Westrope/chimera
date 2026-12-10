@@ -2,6 +2,10 @@ package gotest_test
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,5 +61,55 @@ func TestExecReadsTheFirstFailure(t *testing.T) {
 func TestRunPattern(t *testing.T) {
 	if got := gotest.RunPattern([]string{"TestA", "ExampleB_c"}); got != "^(TestA|ExampleB_c)$" {
 		t.Errorf("RunPattern = %q", got)
+	}
+}
+
+func TestCompileTestsNamesEveryFileWithAnError(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":      "module example.com/c\n\ngo 1.24\n",
+		"c.go":        "package c\n\nfunc One() int { return 1 }\n",
+		"a_test.go":   "package c\n\nvar _ = Two()\n",
+		"b_test.go":   "package c\n\nvar _ = Three()\n",
+		"one_test.go": "package c\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) { _ = One() }\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := gotest.CompileTests(context.Background(), dir, os.DevNull, "", nil)
+	if err == nil {
+		t.Fatalf("the build passed:\n%s", out)
+	}
+	errs := gotest.CompileErrors(out)
+	if len(errs) != 2 || !strings.Contains(strings.Join(errs["./a_test.go"], ""), "undefined: Two") || !strings.Contains(strings.Join(errs["./b_test.go"], ""), "undefined: Three") {
+		t.Errorf("compile errors = %q, from:\n%s", errs, out)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := gotest.CompileTests(ctx, dir, os.DevNull, "", nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want the cancellation", err)
+	}
+}
+
+func TestExecSaysWhenItCutTheOutput(t *testing.T) {
+	tests := map[string]struct {
+		script    string
+		truncated bool
+	}{
+		"short": {script: "echo hi"},
+		"long":  {script: "head -c 300000 /dev/zero | tr '\\0' x", truncated: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			res := gotest.Exec(context.Background(), t.TempDir(), 10*time.Second, nil, "sh", "-c", tc.script)
+			if res.Err != nil {
+				t.Fatal(res.Err)
+			}
+			if res.Truncated != tc.truncated {
+				t.Errorf("truncated = %v, want %v (output %d bytes)", res.Truncated, tc.truncated, len(res.Output))
+			}
+		})
 	}
 }

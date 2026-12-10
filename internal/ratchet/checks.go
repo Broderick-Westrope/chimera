@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
@@ -33,11 +32,11 @@ func (p *plan) checkWorkspace(dir string) error {
 		return nil
 	}
 	if env := os.Getenv("GOWORK"); env != "" && env != "off" {
-		return fmt.Errorf("ratchet: GOWORK names %s, which the base copy's go commands would read instead of its own; unset it or set GOWORK=off", work)
+		return fmt.Errorf("GOWORK names %s, which the copy's go commands would read instead of its own; unset it or set GOWORK=off", work)
 	}
 	rel, err := filepath.Rel(p.branch.Root, resolve(work))
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("ratchet: the workspace file %s is outside the git toplevel %s, so the base copy can't take it along; set GOWORK=off", work, p.branch.Root)
+		return fmt.Errorf("the workspace file %s is outside the git toplevel %s, so the copy can't take it along; set GOWORK=off", work, p.branch.Root)
 	}
 	p.workspace = []string{filepath.ToSlash(rel), filepath.ToSlash(rel) + ".sum"}
 	return nil
@@ -70,7 +69,7 @@ func (p *plan) checkReplaces() error {
 		}
 		rel, err := filepath.Rel(p.branch.Root, resolve(dir))
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("ratchet: go.mod replaces %s with %s, outside the git toplevel %s, so the base copy can't take it along", r.Old.Path, r.New.Path, p.branch.Root)
+			return fmt.Errorf("go.mod replaces %s with %s, outside the git toplevel %s, so the copy can't take it along", r.Old.Path, r.New.Path, p.branch.Root)
 		}
 	}
 	return nil
@@ -81,31 +80,8 @@ func (p *plan) checkReplaces() error {
 // back, and every package's non-test code as the working tree has it. A
 // copy that silently differs would report nothing WEAKENED and pass.
 func (p *plan) checkCopy(root string) error {
-	for _, c := range p.restore {
-		if p.givenBack(c.Path) {
-			continue
-		}
-		inBase, err := copyPath(root, c.Path)
-		if err != nil {
-			return err
-		}
-		got, exists, err := readEntry(inBase)
-		if err != nil {
-			return err
-		}
-		if c.Added {
-			if exists {
-				return fmt.Errorf("ratchet: the base copy has %s, which the merge base doesn't", c.Path)
-			}
-			continue
-		}
-		want, err := p.branch.BaseFile(c.Path)
-		if err != nil {
-			return err
-		}
-		if !exists || !bytes.Equal(got, want.Data) {
-			return fmt.Errorf("ratchet: the base copy's %s differs from the merge base's", c.Path)
-		}
+	if err := p.checkRestored(root); err != nil {
+		return err
 	}
 	for _, pk := range p.pkgs {
 		names := map[string]struct{}{}
@@ -131,7 +107,7 @@ func (p *plan) checkCopy(root string) error {
 				return err
 			}
 			if inCopy != inTree || !bytes.Equal(got, want) {
-				return fmt.Errorf("ratchet: the base copy's %s differs from the working tree's", rel)
+				return fmt.Errorf("the copy's %s differs from the working tree's", rel)
 			}
 		}
 	}
@@ -141,8 +117,7 @@ func (p *plan) checkCopy(root string) error {
 // checkTests makes sure the base run listed every test the compared base
 // test files declare, less those it left out for failing.
 func (p *plan) checkTests(root, tags string, base *engine.Report) error {
-	ctxt := build.Default
-	ctxt.BuildTags = strings.FieldsFunc(tags, func(r rune) bool { return r == ',' || r == ' ' })
+	ctxt := buildContext(tags)
 	for _, pk := range p.pkgs {
 		listed, ok := base.Tests[pk.importPath]
 		if !ok {
@@ -166,7 +141,7 @@ func (p *plan) checkTests(root, tags string, base *engine.Report) error {
 			}
 			for _, test := range declared {
 				if !slices.Contains(listed, test) && !slices.Contains(base.LeftOut[pk.importPath], test) {
-					return fmt.Errorf("ratchet: the base's %s declares %s, but the base run's test binary doesn't list it", c.Path, test)
+					return fmt.Errorf("the base's %s declares %s, but the base run's test binary doesn't list it", c.Path, test)
 				}
 			}
 		}
@@ -300,7 +275,17 @@ func testKind(name string) string {
 // declaredTests are the tests and fuzz targets a test file declares.
 // Examples are left out, since only those with output comments run.
 func declaredTests(file string) ([]string, error) {
-	f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+	return testNames(file, nil, false)
+}
+
+// testNames are the tests and fuzz targets a test file declares, and with
+// examples its examples too. src is the file's content, or nil to read it.
+func testNames(file string, src []byte, examples bool) ([]string, error) {
+	var content any
+	if src != nil {
+		content = src
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), file, content, parser.SkipObjectResolution)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", file, err)
 	}
@@ -310,10 +295,42 @@ func declaredTests(file string) ([]string, error) {
 		if !ok || fn.Recv != nil || fn.Name.Name == "TestMain" {
 			continue
 		}
-		switch testKind(fn.Name.Name) {
-		case "Test", "Fuzz":
+		kind := testKind(fn.Name.Name)
+		if kind == "Test" || kind == "Fuzz" || (examples && kind == "Example") {
 			names = append(names, fn.Name.Name)
 		}
 	}
 	return names, nil
+}
+
+// checkRestored makes sure every restored path in the copy at root is as
+// the merge base has it, unless the restore loop gave it back.
+func (p *plan) checkRestored(root string) error {
+	for _, c := range p.restore {
+		if p.givenBack(c.Path) {
+			continue
+		}
+		inBase, err := copyPath(root, c.Path)
+		if err != nil {
+			return err
+		}
+		got, exists, err := readEntry(inBase)
+		if err != nil {
+			return err
+		}
+		if c.Added {
+			if exists {
+				return fmt.Errorf("the copy has %s, which the merge base doesn't", c.Path)
+			}
+			continue
+		}
+		want, err := p.branch.BaseFile(c.Path)
+		if err != nil {
+			return err
+		}
+		if !exists || !bytes.Equal(got, want.Data) {
+			return fmt.Errorf("the copy's %s differs from the merge base's", c.Path)
+		}
+	}
+	return nil
 }

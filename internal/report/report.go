@@ -118,6 +118,79 @@ func Text(w io.Writer, r *engine.Report) {
 			fmt.Fprintln(w)
 		}
 	}
+	if f := r.FailToPass; f != nil {
+		if f.Untested {
+			fmt.Fprintf(w, "%-11s no test fails when this change is undone\n", "UNTESTED")
+			fmt.Fprintf(w, "            changed: %s\n", summarise(f.Changed, 10))
+			fmt.Fprintln(w)
+		}
+		for _, p := range f.Packages {
+			fmt.Fprintf(w, "Fail-to-pass %s:\n", p.ImportPath)
+			for _, list := range []struct {
+				title string
+				items []string
+			}{
+				{"regression tests", p.RegressionTests},
+				{"timed out on the old code", p.TimedOut},
+				{"failing for other reasons, on the old code and the branch's", p.FailingForOtherReasons},
+				{"test files left out, since they need the branch's code", p.FilesLeftOut},
+				{"test files left out, since they use one left out", p.FilesLeftOutTransitively},
+				{"failed once on the old code and passed when run again", p.FlakyOnOld},
+			} {
+				if len(list.items) > 0 {
+					fmt.Fprintf(w, "  %s: %s\n", list.title, summarise(list.items, 5))
+				}
+			}
+			if p.TestedByCompilation {
+				verb := "don't"
+				if len(p.NewTestsNotBuilt) == 1 {
+					verb = "doesn't"
+				}
+				fmt.Fprintf(w, "  tested by compilation: %s, new on the branch, %s build without the branch's code\n", summarise(p.NewTestsNotBuilt, 5), verb)
+				for _, line := range strings.Split(strings.TrimRight(p.CompileErrors, "\n"), "\n") {
+					fmt.Fprintf(w, "    %s\n", line)
+				}
+			}
+			if p.OutputTruncated {
+				fmt.Fprintln(w, "  test output passed 256 KiB and was cut, so tests whose results it lost were run again")
+			}
+			if p.NotBuilt {
+				fmt.Fprintln(w, "  not checked: its tests still don't build on the old code after leaving test files out for five rounds")
+				for _, line := range strings.Split(strings.TrimRight(p.CompileErrors, "\n"), "\n") {
+					fmt.Fprintf(w, "    %s\n", line)
+				}
+			}
+			switch {
+			case p.NotBuilt:
+			case p.NoTests:
+				fmt.Fprintln(w, "  no tests")
+			case len(p.RegressionTests) == 0 && !p.TestedByCompilation:
+				fmt.Fprintln(w, "  no test fails on the old code and passes on the branch's")
+			}
+		}
+		lists := []struct {
+			title string
+			items []string
+		}{
+			{"changed files not checked on this platform", f.NotChecked},
+			{"changed files undone, but in no package whose tests ran", f.Unmapped},
+			{"changed files kept as the branch has them", f.KeptFromBranch},
+		}
+		listed := false
+		if f.BaseModules {
+			fmt.Fprintln(w, "Fail-to-pass: the old code imports a dependency the branch removed, so the old run used the merge base's go.mod, go.sum and vendor/")
+			listed = true
+		}
+		for _, list := range lists {
+			if len(list.items) > 0 {
+				fmt.Fprintf(w, "Fail-to-pass: %s: %s\n", list.title, summarise(list.items, 10))
+				listed = true
+			}
+		}
+		if len(f.Packages) > 0 || listed {
+			fmt.Fprintln(w)
+		}
+	}
 
 	for _, d := range r.Disagreements {
 		pos := d.Mutant.Site.Position()
@@ -169,6 +242,34 @@ func Text(w io.Writer, r *engine.Report) {
 	}
 	if r.Ratchet != nil {
 		fmt.Fprintf(w, "Ratchet: compared the base's tests of %d packages with the branch's (%s)\n", len(r.Ratchet.Packages), r.Ratchet.BaseTime.Round(time.Millisecond))
+	}
+	if f := r.FailToPass; f != nil {
+		if len(f.Changed) == 0 {
+			fmt.Fprintln(w, "Fail-to-pass: nothing checked: no changed file goes into the build of a package whose tests the run's patterns name, on this platform")
+		} else {
+			regressions := 0
+			byCompilation := 0
+			changed := 0
+			untested := 0
+			for _, p := range f.Packages {
+				regressions += len(p.RegressionTests)
+				if p.TestedByCompilation {
+					byCompilation++
+				}
+				if p.CodeChanged {
+					changed++
+					if len(p.RegressionTests) == 0 && !p.TestedByCompilation {
+						untested++
+					}
+				}
+			}
+			noun := "packages"
+			if byCompilation == 1 {
+				noun = "package"
+			}
+			fmt.Fprintf(w, "Fail-to-pass: %d regression tests, %d %s tested by compilation; %d of %d changed packages have no regression test (%s)\n",
+				regressions, byCompilation, noun, untested, changed, f.Time.Round(time.Millisecond))
+		}
 	}
 	var phases []string
 	for _, p := range r.Phases {
@@ -240,9 +341,38 @@ type jsonReport struct {
 	Warnings       []string       `json:"warnings"`
 	Counts         map[string]int `json:"counts"`
 	// Gaps counts LIVED mutants by operator and then gap.
-	Gaps    map[string]map[string]int `json:"gaps"`
-	Ratchet *jsonRatchet              `json:"ratchet,omitempty"`
-	Mutants []jsonMutant              `json:"mutants"`
+	Gaps       map[string]map[string]int `json:"gaps"`
+	Ratchet    *jsonRatchet              `json:"ratchet,omitempty"`
+	FailToPass *jsonFailToPass           `json:"fail_to_pass,omitempty"`
+	Mutants    []jsonMutant              `json:"mutants"`
+}
+
+type jsonFailToPass struct {
+	Untested       bool                    `json:"untested"`
+	Changed        []string                `json:"changed"`
+	NotChecked     []string                `json:"not_checked"`
+	Unmapped       []string                `json:"unmapped"`
+	KeptFromBranch []string                `json:"kept_from_branch"`
+	BaseModules    bool                    `json:"base_modules"`
+	Packages       []jsonFailToPassPackage `json:"packages"`
+	Seconds        float64                 `json:"seconds"`
+}
+
+type jsonFailToPassPackage struct {
+	Package                  string   `json:"package"`
+	CodeChanged              bool     `json:"code_changed"`
+	RegressionTests          []string `json:"regression_tests"`
+	TestedByCompilation      bool     `json:"tested_by_compilation"`
+	NewTestsNotBuilt         []string `json:"new_tests_not_built"`
+	CompileErrors            string   `json:"compile_errors,omitempty"`
+	FilesLeftOut             []string `json:"files_left_out"`
+	FilesLeftOutTransitively []string `json:"files_left_out_transitively"`
+	FailingForOtherReasons   []string `json:"failing_for_other_reasons"`
+	TimedOut                 []string `json:"timed_out"`
+	FlakyOnOld               []string `json:"flaky_on_old"`
+	NotBuilt                 bool     `json:"not_built"`
+	OutputTruncated          bool     `json:"output_truncated"`
+	NoTests                  bool     `json:"no_tests"`
 }
 
 type jsonRatchet struct {
@@ -318,6 +448,36 @@ func JSON(path string, r *engine.Report) error {
 			TestsDropped:        nonNil(rt.TestsDropped),
 			FilesNotCompared:    nonNil(rt.FilesNotCompared),
 			BaseSeconds:         rt.BaseTime.Seconds(),
+		}
+	}
+	if f := r.FailToPass; f != nil {
+		out.FailToPass = &jsonFailToPass{
+			Untested:       f.Untested,
+			Changed:        nonNil(f.Changed),
+			NotChecked:     nonNil(f.NotChecked),
+			Unmapped:       nonNil(f.Unmapped),
+			KeptFromBranch: nonNil(f.KeptFromBranch),
+			BaseModules:    f.BaseModules,
+			Packages:       []jsonFailToPassPackage{},
+			Seconds:        f.Time.Seconds(),
+		}
+		for _, p := range f.Packages {
+			out.FailToPass.Packages = append(out.FailToPass.Packages, jsonFailToPassPackage{
+				Package:                  p.ImportPath,
+				CodeChanged:              p.CodeChanged,
+				RegressionTests:          nonNil(p.RegressionTests),
+				TestedByCompilation:      p.TestedByCompilation,
+				NewTestsNotBuilt:         nonNil(p.NewTestsNotBuilt),
+				CompileErrors:            p.CompileErrors,
+				FilesLeftOut:             nonNil(p.FilesLeftOut),
+				FilesLeftOutTransitively: nonNil(p.FilesLeftOutTransitively),
+				FailingForOtherReasons:   nonNil(p.FailingForOtherReasons),
+				TimedOut:                 nonNil(p.TimedOut),
+				FlakyOnOld:               nonNil(p.FlakyOnOld),
+				NotBuilt:                 p.NotBuilt,
+				OutputTruncated:          p.OutputTruncated,
+				NoTests:                  p.NoTests,
+			})
 		}
 	}
 	for _, d := range r.Disagreements {
