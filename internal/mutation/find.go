@@ -146,6 +146,7 @@ func (f *finder) visit(n ast.Node) {
 	case *ast.BinaryExpr:
 		site.Kind = KindBinary
 		site.OpPos = n.OpPos
+		site.Logical, site.LogicalParent, site.LogicalInverted = f.logicalPosition(n)
 	case *ast.UnaryExpr:
 		site.Kind = KindUnary
 		site.OpPos = n.OpPos
@@ -190,6 +191,51 @@ func (f *finder) visit(n ast.Node) {
 	if len(site.Mutants) > 0 {
 		f.sites = append(f.sites, site)
 	}
+}
+
+// logicalPosition says where n, the node being visited, sits among && and
+// ||, from the stack of its ancestors.
+func (f *finder) logicalPosition(n ast.Expr) (LogicalPos, *ast.BinaryExpr, bool) {
+	parent, child, inverted, i := f.logicalAbove(n, len(f.stack)-1)
+	if parent == nil {
+		return LogicalNone, nil, false
+	}
+	if outer, _, _, _ := f.logicalAbove(parent, i-1); outer != nil {
+		return LogicalNested, parent, inverted
+	}
+	if child == parent.X {
+		return LogicalLeft, parent, inverted
+	}
+	return LogicalRight, parent, inverted
+}
+
+// logicalAbove walks up from the ancestor at stack index i through
+// parentheses and ! and returns the && or || it reaches, the operand of it
+// the walk came from, whether an odd number of ! were passed, and the
+// stack index of the && or ||. The && or || is nil when the walk reaches
+// anything else.
+func (f *finder) logicalAbove(n ast.Expr, i int) (*ast.BinaryExpr, ast.Expr, bool, int) {
+	child := n
+	inverted := false
+	for ; i >= 0; i-- {
+		switch p := f.stack[i].(type) {
+		case *ast.ParenExpr:
+			child = p
+			continue
+		case *ast.UnaryExpr:
+			if p.Op == token.NOT {
+				inverted = !inverted
+				child = p
+				continue
+			}
+		case *ast.BinaryExpr:
+			if p.Op == token.LAND || p.Op == token.LOR {
+				return p, child, inverted, i
+			}
+		}
+		break
+	}
+	return nil, nil, false, -1
 }
 
 // constantOverflow says why a mutated integer constant expression wouldn't

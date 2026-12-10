@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -94,16 +95,37 @@ func (e *engine) classicJudge(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 		return gotest.Exec(ctx, pr.pkg.Dir, budget, e.procEnv, "go", args...)
 	}
 	res := run()
+	if res.Err == nil && res.BuildFailed {
+		status, reason := buildFailure(res.Output)
+		if status != mutation.NotViable {
+			// A build that fails without a compile error is the machine,
+			// not the mutant (a full disk, a killed compiler), so try once
+			// more.
+			res = run()
+			if res.BuildFailed {
+				status, reason = buildFailure(res.Output)
+			}
+		}
+		if res.BuildFailed {
+			m.Reason = reason
+			return status
+		}
+	}
 	switch {
 	case res.Err != nil:
 		m.Reason = res.Err.Error()
 		return mutation.Flaky
-	case res.BuildFailed:
-		m.Reason = "the mutant does not compile"
-		return mutation.NotViable
 	case res.Passed:
 		return mutation.Lived
 	case res.TimedOut:
+		rule := "the classic engine doesn't retry a timeout"
+		switch {
+		case res.Spinning:
+			rule = "spinning, so it used most of its time on the CPU; " + rule
+		case res.Hung:
+			rule = "it used almost no CPU; " + rule
+		}
+		m.Reason = timeoutReason(res, rule)
 		return mutation.TimedOut
 	}
 	if !failedATest(res) {
@@ -182,10 +204,14 @@ func (e *engine) verify(ctx context.Context) {
 			if got.Detected() != c.m.Status.Detected() && got != mutation.Flaky {
 				got = e.classicJudge(ctx, c.pr, &probe, tests)
 			}
+			if got == mutation.Flaky {
+				e.warn("%s: the classic engine couldn't judge it, so it wasn't verified: %s", c.m.StableID, probe.Reason)
+				return
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			e.report.Verified++
-			if got != mutation.Flaky && got.Detected() != c.m.Status.Detected() {
+			if got.Detected() != c.m.Status.Detected() {
 				e.report.Disagreements = append(e.report.Disagreements, Disagreement{Mutant: c.m, Schemata: c.m.Status, Classic: got})
 			}
 		})
@@ -236,4 +262,20 @@ func failedATest(res gotest.Result) bool {
 		}
 	}
 	return false
+}
+
+// compileDiagnostic matches a line where the compiler reports an error in
+// a file.
+var compileDiagnostic = regexp.MustCompile(`(?m)^\S*\.go:\d+:\d+: .*$`)
+
+// buildFailure says what a failed classic build means. The package builds
+// without the mutant, so any compile error is the mutant's, even one in
+// another file (a constant it changed may size an array there): NOT VIABLE.
+// A failure with no compile error is the machine's, so nothing judged the
+// mutant: FLAKY.
+func buildFailure(output string) (mutation.Status, string) {
+	if line := compileDiagnostic.FindString(output); line != "" {
+		return mutation.NotViable, "the mutant does not compile: " + strings.TrimSpace(line)
+	}
+	return mutation.Flaky, "the build failed without a compile error: " + tail(output, 5)
 }

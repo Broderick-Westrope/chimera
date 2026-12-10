@@ -47,3 +47,35 @@ func TestBisect(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildFailure(t *testing.T) {
+	tests := map[string]struct {
+		output     string
+		wantStatus mutation.Status
+		wantReason string
+	}{
+		"compile error in the mutated file": {
+			output:     "# example.com/m/internal/agent\n./chief.go:97:12: invalid operation\nFAIL example.com/m/internal/agent [build failed]\n",
+			wantStatus: mutation.NotViable,
+			wantReason: "the mutant does not compile: ./chief.go:97:12: invalid operation",
+		},
+		"compile error in another file": {
+			output:     "# example.com/m/p\np/b.go:3:10: array length N (untyped int constant -1) must be non-negative\nFAIL example.com/m/p [build failed]\n",
+			wantStatus: mutation.NotViable,
+			wantReason: "the mutant does not compile: p/b.go:3:10: array length N (untyped int constant -1) must be non-negative",
+		},
+		"the machine": {
+			output:     "go: writing stat cache: no space left on device\nFAIL example.com/m/internal/agent [setup failed]\n",
+			wantStatus: mutation.Flaky,
+			wantReason: "the build failed without a compile error: go: writing stat cache: no space left on device\nFAIL example.com/m/internal/agent [setup failed]",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			status, reason := buildFailure(tc.output)
+			if status != tc.wantStatus || reason != tc.wantReason {
+				t.Errorf("got %s %q, want %s %q", status, reason, tc.wantStatus, tc.wantReason)
+			}
+		})
+	}
+}

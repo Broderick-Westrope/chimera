@@ -59,7 +59,32 @@ type Site struct {
 	// ClassicOnly, when set, says why only the classic engine can judge
 	// this site.
 	ClassicOnly string
+	// Logical is where a comparison or && or || sits among && and ||, and
+	// LogicalParent is the && or || it is an operand of. LogicalInverted
+	// is true when an odd number of ! lie between them.
+	Logical         LogicalPos
+	LogicalParent   *ast.BinaryExpr
+	LogicalInverted bool
 }
+
+// LogicalPos is where an expression sits among && and ||, which decides
+// whether flipping it can change what the enclosing condition decides.
+// Parentheses and ! don't count as levels.
+type LogicalPos int
+
+const (
+	// LogicalNone is not an operand of && or ||.
+	LogicalNone LogicalPos = iota
+	// LogicalLeft is the left operand of an && or || that is not itself
+	// an operand of another.
+	LogicalLeft
+	// LogicalRight is the right operand of such an && or ||.
+	LogicalRight
+	// LogicalNested is an operand of an && or || that is itself an
+	// operand of another, where whether a flip matters depends on more
+	// than one sibling.
+	LogicalNested
+)
 
 // Position is where the site's operator is.
 func (s *Site) Position() token.Position {
@@ -129,7 +154,23 @@ type Mutant struct {
 	// Form names the schemata rewrite used, for --verify's stratified
 	// sample. Empty when the classic engine judged the mutant.
 	Form string
+	// Gap says what let a LIVED mutant live, Hint says it in words, and
+	// InfectedBy names the tests that changed the value at its site.
+	Gap        Gap
+	Hint       string
+	InfectedBy []string
 }
+
+// Gap is what a surviving mutant's tests are missing: an input that tells
+// the mutant apart from the original, or an assertion on a difference a
+// test already makes.
+type Gap string
+
+const (
+	GapInput       Gap = "input"
+	GapPropagation Gap = "propagation"
+	GapUnknown     Gap = "unknown"
+)
 
 // Original is the source line holding the mutant's operator.
 func (m *Mutant) Original() string {

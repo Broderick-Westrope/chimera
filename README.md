@@ -17,13 +17,38 @@ chimera run --diff origin/main --verify 200 --json report.json ./...
 
 It exits 1 when any mutant is LIVED, NOT COVERED or FLAKY, so it can gate CI. `chimera run -h` lists every flag.
 
+## Why a mutant lived
+
+Every LIVED mutant comes with a gap and a hint: what its tests are missing, or why the trace can't tell. That makes the fix a decision rather than a guess:
+
+```text
+LIVED       gaps/gaps.go:6:41 CONDITIONALS_BOUNDARY
+            id: gaps/gaps.go:Over:CONDITIONALS_BOUNDARY#1
+            - func Over(x, limit int) bool { return x > limit }
+            + func Over(x, limit int) bool { return x >= limit }
+            reached by TestOver
+            input gap: no test runs this with `x` equal to `limit`: add one, or the code behaves the same there
+LIVED       gaps/gaps.go:9:37 ARITHMETIC_BASE
+            id: gaps/gaps.go:Scale:ARITHMETIC_BASE#1
+            - func Scale(a, b int) int { return a + b }
+            + func Scale(a, b int) int { return a - b }
+            reached by TestScale
+            propagation gap: TestScale changed this value, but nothing it checks saw the difference: add a case where the change reaches a result, or assert on what it affects (or the code is redundant)
+```
+
+- **input:** no test feeds the site a value the mutant would change (for a negated condition: the condition only ever went one way where it decides the result). Add a case with the input the hint names. Runs where `&&` or `||` short-circuited can't be told apart and are left out, since on Anvil's own survivors the fix was the missing combination every time.
+- **propagation:** a test did change the value, or ran the condition both ways, and nothing it checks noticed. The fix is a case where the change reaches a result the test checks, or an assertion on what it affects. On Anvil's own survivors it was usually the first.
+- **unknown:** the trace couldn't tell, and the hint says why: the mutant skips an operand with side effects, the site is a statement whose operands the guard can't see, a float result was a signed zero or NaN, or the classic engine judged it.
+
+An equivalent mutant can land in either gap, which is why every hint ends by allowing that the code is redundant or behaves the same. The trace learns this for free: each helper already holds its operands, so while tracing it also compares the original and mutated results (the infection step of the reach, infect, propagate, reveal model). The JSON report has `gap`, `hint` and `infected_by` per mutant and gap counts per operator.
+
 ## How it works
 
 1. **Find mutants.** The same eleven operators, meanings, stable IDs (`path:decl:OPERATOR#n`) and statuses as [gremlins](https://github.com/go-gremlins/gremlins), so results compare one to one. Replacements that wouldn't compile (`-` on strings, integer division by a constant zero) are NOT VIABLE without building anything.
 2. **Rewrite.** Each operator becomes a call to a small generic helper, or a one-line `if` for statements, that does the original thing unless its mutant is the active one. Every operand is evaluated exactly as often as before, `&&` and `||` keep short-circuiting, and no newlines are added, so line numbers in test output don't move. The rewrite goes to an `-overlay`; your files are never touched.
 3. **Type-check, then build once.** The rewritten package is type-checked in process. A site that doesn't check, or that the compiler later rejects, falls back to the classic engine.
-4. **Trace.** Each test runs alone against the rewritten binary and records the exact mutants it reaches. That's per mutant, not per line, and it reaches switch cases Go's coverage can't.
-5. **Judge.** A mutant tries its 3 cheapest reaching tests, then the next 12, then the rest, where cheap means fast and good at killing so far. A failure only counts once the failing test fails again alone with the mutant on; tests that only fail together are split up, and a stuck mutant is told apart from a busy machine by its CPU time.
+4. **Trace.** Each test runs alone against the rewritten binary and records the exact mutants it reaches, whether each mutant would have changed the value at its site, and which way each condition went. That's per mutant, not per line, and it reaches switch cases Go's coverage can't. Package setup (`init`, `TestMain`) is traced once on its own.
+5. **Judge.** A mutant tries its 3 cheapest reaching tests, then the next 12, then the rest, where cheap means fast and good at killing so far. A failure only counts once the failing test fails again alone with the mutant on; tests that only fail together are split up, and a timeout is told apart by its CPU time: a mutant that spun on the CPU times out at once, and one that barely ran (a deadlock, or a process the busy machine never scheduled) or ran slowly is judged once more after the rest, with the same budget or twice it.
 6. **Check itself.** `--verify N` re-judges a stratified sample by rebuilding the package with each mutant applied plainly, the way gremlins does, and fails the run on any disagreement.
 
 ## Assumptions

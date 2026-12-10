@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,8 +21,11 @@ import (
 // sites the rewrite couldn't express, which the classic engine judges.
 type Result struct {
 	// Overlay maps absolute file paths to their rewritten contents,
-	// including the runtime file. Empty when nothing was rewritten.
+	// including the runtime file, for judging. Empty when nothing was
+	// rewritten.
 	Overlay map[string][]byte
+	// TraceOverlay is Overlay with the runtime that records trace facts.
+	TraceOverlay map[string][]byte
 	// Fallback maps each site the rewrite gave up on to the reason.
 	Fallback map[*mutation.Site]string
 }
@@ -34,7 +38,7 @@ const maxRounds = 40
 // to leave to the classic engine from the start, such as those a baseline
 // bisection blamed.
 func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Site, exclude map[*mutation.Site]string, maxID int) (*Result, error) {
-	res := &Result{Overlay: map[string][]byte{}, Fallback: map[*mutation.Site]string{}}
+	res := &Result{Overlay: map[string][]byte{}, TraceOverlay: map[string][]byte{}, Fallback: map[*mutation.Site]string{}}
 	for s, reason := range exclude {
 		res.Fallback[s] = reason
 	}
@@ -85,7 +89,7 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 			}
 			files[f] = r
 		}
-		runtime := runtimeSource(pkg.Name, maxID)
+		runtime := runtimeSource(pkg.Name, maxID, true)
 		blamed, err := typeCheck(prog, pkg, files, runtime)
 		if err != nil {
 			return nil, err
@@ -105,7 +109,9 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 				}
 			}
 			if len(res.Overlay) > 0 {
-				res.Overlay[runtimePath] = runtime
+				maps.Copy(res.TraceOverlay, res.Overlay)
+				res.TraceOverlay[runtimePath] = runtime
+				res.Overlay[runtimePath] = runtimeSource(pkg.Name, maxID, false)
 			}
 			return res, nil
 		}
@@ -374,9 +380,21 @@ func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span
 			to = token.LAND
 		}
 		id := ids(site, to)[0]
-		fmt.Fprintf(&e.out, "%sNot(%d, %sNot(%d, ", Prefix, id, Prefix, id)
+		side := "And"
+		if n.Op == token.LOR {
+			side = "Or"
+		}
+		neg := 0
+		if site.Logical == mutation.LogicalNone {
+			neg = leftNegation(n, children)
+		}
+		right := side + "R"
+		if HasSideEffects(e.f.Pkg.Info, n.Y) {
+			right += "Impure"
+		}
+		fmt.Fprintf(&e.out, "%sLogic(%d, %s%sL(%d, %d, ", Prefix, id, Prefix, side, id, neg)
 		e.node(n.X, children)
-		fmt.Fprintf(&e.out, ") %s %sNot(%d, ", n.Op, Prefix, id)
+		fmt.Fprintf(&e.out, ") %s %s%s(%d, %d, ", n.Op, Prefix, right, id, neg)
 		e.node(n.Y, children)
 		e.out.WriteString("))")
 		return "logical", true
@@ -493,6 +511,49 @@ func (e *emitter) assign(site *mutation.Site, n *ast.AssignStmt, children []span
 	stmt(n.Tok)
 	e.out.WriteString(" }")
 	return "stmt-if", true
+}
+
+// leftNegation is the ID of the negation mutant of the comparison that is
+// the left operand of n, through parentheses and !, or 0 when there is none
+// in the rewrite.
+func leftNegation(n *ast.BinaryExpr, children []span) int {
+	for _, c := range children {
+		if c.site.LogicalParent == n && c.site.Logical == mutation.LogicalLeft {
+			for _, m := range c.site.Mutants {
+				if m.Operator == mutation.ConditionalsNegation && m.Status != mutation.NotViable {
+					return m.ID
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// HasSideEffects reports whether evaluating x might change anything but its
+// value: it has a call other than a conversion, len or cap, a receive, or a
+// function literal.
+func HasSideEffects(info *types.Info, x ast.Expr) bool {
+	effects := false
+	ast.Inspect(x, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			effects = true
+		case *ast.UnaryExpr:
+			effects = effects || n.Op == token.ARROW
+		case *ast.CallExpr:
+			if tv, ok := info.Types[n.Fun]; ok && tv.IsType() {
+				break
+			}
+			if id, ok := ast.Unparen(n.Fun).(*ast.Ident); ok {
+				if b, ok := info.Uses[id].(*types.Builtin); ok && (b.Name() == "len" || b.Name() == "cap") {
+					break
+				}
+			}
+			effects = true
+		}
+		return !effects
+	})
+	return effects
 }
 
 // boolConversion returns the opening of a conversion to the comparison's

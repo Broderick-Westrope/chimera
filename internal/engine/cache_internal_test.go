@@ -26,6 +26,7 @@ func TestReachFor(t *testing.T) {
 			Tests:     []string{"TestA", "TestB"},
 			Durations: map[string]int64{"TestA": 5, "TestB": 7},
 			Reached:   map[string][]string{"m": {"TestA"}},
+			Facts:     map[string]map[string]string{"m": {"TestA": "it"}},
 		}}}
 		return pkg, lr
 	}
@@ -33,7 +34,7 @@ func TestReachFor(t *testing.T) {
 	t.Run("unchanged reuses reach", func(t *testing.T) {
 		pkg, lr := setup(t)
 		got, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB"})
-		if !ok || got.reached["TestA"] != 5*time.Millisecond || len(got.retrace) != 0 {
+		if !ok || got.reached["TestA"] != 5*time.Millisecond || len(got.retrace) != 0 || got.facts["TestA"] != factInfected|factTrue {
 			t.Fatalf("got %+v, %v", got, ok)
 		}
 	})
@@ -43,6 +44,29 @@ func TestReachFor(t *testing.T) {
 		got, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB", "TestC"})
 		if !ok || !slices.Equal(got.retrace, []string{"TestC"}) || len(got.reached) != 1 {
 			t.Fatalf("got %+v, %v", got, ok)
+		}
+	})
+	t.Run("a new test file with setup can't be trusted", func(t *testing.T) {
+		setups := map[string]string{
+			"init":        "func init() { helper() }\n",
+			"TestMain":    "func TestMain(m *testing.M) { m.Run() }\n",
+			"initialized": "var cache = load()\n",
+		}
+		for name, decl := range setups {
+			t.Run(name, func(t *testing.T) {
+				pkg, lr := setup(t)
+				write(pkg.Dir, "new_test.go", "package p\n\n"+decl+"\nfunc TestC(t *testing.T) {}\n")
+				if _, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB", "TestC"}); ok {
+					t.Fatal("trusted the cache after a new test file added setup")
+				}
+			})
+		}
+	})
+	t.Run("a new test file with a plain var is traced", func(t *testing.T) {
+		pkg, lr := setup(t)
+		write(pkg.Dir, "new_test.go", "package p\n\nvar seen int\n\nfunc TestC(t *testing.T) {}\n")
+		if _, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB", "TestC"}); !ok {
+			t.Fatal("distrusted the cache over a var with no initializer")
 		}
 	})
 	t.Run("a changed test file can't be trusted", func(t *testing.T) {
@@ -63,6 +87,13 @@ func TestReachFor(t *testing.T) {
 		pkg, lr := setup(t)
 		if _, ok := lr.reachFor(pkg, "other", []string{"TestA", "TestB"}); ok {
 			t.Fatal("answered for a mutant the last run didn't judge")
+		}
+	})
+	t.Run("a cache from before facts can't explain survivors", func(t *testing.T) {
+		pkg, lr := setup(t)
+		lr.Packages[pkg.Path].Facts = nil
+		if _, ok := lr.reachFor(pkg, "m", []string{"TestA", "TestB"}); ok {
+			t.Fatal("reused reach with no facts to classify it by")
 		}
 	})
 }

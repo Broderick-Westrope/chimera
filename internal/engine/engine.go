@@ -99,11 +99,18 @@ func (r *Report) Failed() bool {
 
 // pkgRun is one package's state through the run.
 type pkgRun struct {
-	pkg      *mutation.Package
-	sites    []*mutation.Site
-	fallback map[*mutation.Site]string
-	overlay  map[string][]byte
+	pkg   *mutation.Package
+	sites []*mutation.Site
+	// traceOnly are sites in the rewrite only so the trace records what
+	// they see for a site in sites, such as the && or || a --mutant
+	// negation is the left operand of. They are never judged or reported.
+	traceOnly []*mutation.Site
+	fallback  map[*mutation.Site]string
+	overlay   map[string][]byte
+	// bin judges mutants; traceBin is the same rewrite with the runtime
+	// that records trace facts.
 	bin      string
+	traceBin string
 	hasTests bool
 	tests    []string
 	duration map[string]time.Duration
@@ -111,7 +118,15 @@ type pkgRun struct {
 	reach map[int][]string
 	// traced is the set of tests whose reach is known.
 	traced map[string]bool
-	failed []string
+	// facts maps a mutant ID to what each test's trace saw of it besides
+	// reach.
+	facts map[int]map[string]testFacts
+	// setup is what package setup (init and TestMain, run with no tests)
+	// saw of each mutant; every test's trace includes it too.
+	setup map[int]testFacts
+	// setupReach is the mutants package setup reached.
+	setupReach map[int]bool
+	failed     []string
 	// kills counts how many mutants each test has killed so far, so later
 	// mutants try proven killers first.
 	kills map[string]int
@@ -200,6 +215,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		return nil, ctx.Err()
 	}
 
+	e.classifyGaps()
 	e.collectReached()
 	e.report.Total = time.Since(start)
 	if !cfg.NoCache {
@@ -249,9 +265,10 @@ func (e *engine) findSites() error {
 		}
 	}
 	sites := mutation.Find(e.prog, findCfg)
+	var traceOnly *mutation.Site
 	if e.cfg.Mutant != "" {
 		var err error
-		sites, err = selectMutant(sites, e.cfg.Mutant)
+		sites, traceOnly, err = selectMutant(sites, e.cfg.Mutant)
 		if err != nil {
 			return err
 		}
@@ -271,13 +288,22 @@ func (e *engine) findSites() error {
 		}
 		pr.sites = append(pr.sites, s)
 	}
+	if traceOnly != nil {
+		for _, m := range traceOnly.Mutants {
+			e.maxID = max(e.maxID, m.ID)
+		}
+		pr := byPkg[traceOnly.File.Pkg]
+		pr.traceOnly = append(pr.traceOnly, traceOnly)
+	}
 	fmt.Fprintf(e.log, "chimera: %d mutants at %d sites in %d packages\n", len(e.report.Mutants), len(sites), len(e.runs))
 	return nil
 }
 
 // selectMutant keeps only the mutant with the stable ID, or the one whose
-// ID starts with the given prefix.
-func selectMutant(sites []*mutation.Site, id string) ([]*mutation.Site, error) {
+// ID starts with the given prefix. For a negation on the left of && or ||
+// it also returns the && or || site, whose helpers record what the
+// negation decides there, to rewrite and trace but not judge.
+func selectMutant(sites []*mutation.Site, id string) ([]*mutation.Site, *mutation.Site, error) {
 	var matches []*mutation.Mutant
 	for _, s := range sites {
 		for _, m := range s.Mutants {
@@ -295,7 +321,7 @@ func selectMutant(sites []*mutation.Site, id string) ([]*mutation.Site, error) {
 	}
 	switch len(matches) {
 	case 0:
-		return nil, fmt.Errorf("no mutant has the ID %q; IDs change when the code they name changes, so run without --mutant to list them", id)
+		return nil, nil, fmt.Errorf("no mutant has the ID %q; IDs change when the code they name changes, so run without --mutant to list them", id)
 	case 1:
 	default:
 		ids := make([]string, 0, len(matches))
@@ -303,11 +329,19 @@ func selectMutant(sites []*mutation.Site, id string) ([]*mutation.Site, error) {
 			ids = append(ids, m.StableID)
 		}
 		sort.Strings(ids)
-		return nil, fmt.Errorf("%q matches %d mutants: %v", id, len(matches), ids[:min(len(ids), 5)])
+		return nil, nil, fmt.Errorf("%q matches %d mutants: %v", id, len(matches), ids[:min(len(ids), 5)])
 	}
 	m := matches[0]
 	m.Site.Mutants = []*mutation.Mutant{m}
-	return []*mutation.Site{m.Site}, nil
+	var parent *mutation.Site
+	if m.Operator == mutation.ConditionalsNegation && m.Site.Logical == mutation.LogicalLeft {
+		for _, s := range sites {
+			if s.Node == m.Site.LogicalParent {
+				parent = s
+			}
+		}
+	}
+	return []*mutation.Site{m.Site}, parent, nil
 }
 
 // parallel runs jobs on n workers and returns when all are done or the
@@ -349,6 +383,7 @@ func (e *engine) build(ctx context.Context) error {
 
 func (e *engine) buildPackage(ctx context.Context, pr *pkgRun, name string) error {
 	pr.bin = filepath.Join(e.tmp, name+".test")
+	pr.traceBin = filepath.Join(e.tmp, name+"-trace.test")
 	ok, err := e.rebuild(ctx, pr, nil)
 	if err == nil {
 		pr.hasTests = ok
@@ -382,7 +417,8 @@ func (e *engine) buildPackage(ctx context.Context, pr *pkgRun, name string) erro
 }
 
 // rebuild rewrites the package with the current fallbacks plus exclude
-// left to the classic engine, and compiles its test binary.
+// left to the classic engine, and compiles its judging and trace test
+// binaries.
 func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Site) (bool, error) {
 	excluded := map[*mutation.Site]string{}
 	for s, reason := range pr.fallback {
@@ -391,7 +427,7 @@ func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Si
 	for _, s := range exclude {
 		excluded[s] = "excluded while bisecting"
 	}
-	res, err := schemata.Rewrite(e.prog, pr.pkg, pr.sites, excluded, e.maxID)
+	res, err := schemata.Rewrite(e.prog, pr.pkg, pr.rewritten(), excluded, e.maxID)
 	if err != nil {
 		return false, err
 	}
@@ -401,21 +437,49 @@ func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Si
 		}
 	}
 	pr.overlay = res.Overlay
-	overlay := ""
-	if len(res.Overlay) > 0 {
-		overlay, err = gotest.WriteOverlay(filepath.Join(e.tmp, filepath.Base(pr.bin)+".overlay"), res.Overlay)
-		if err != nil {
-			return false, err
+	build := func(bin string, files map[string][]byte) (bool, error) {
+		overlay := ""
+		if len(files) > 0 {
+			var err error
+			overlay, err = gotest.WriteOverlay(filepath.Join(e.tmp, filepath.Base(bin)+".overlay"), files)
+			if err != nil {
+				return false, err
+			}
 		}
+		_ = os.Remove(bin)
+		return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags)
 	}
-	_ = os.Remove(pr.bin)
-	return gotest.BuildTest(ctx, pr.pkg.Dir, overlay, pr.bin, e.cfg.Tags)
+	var traceOK bool
+	var traceErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { traceOK, traceErr = build(pr.traceBin, res.TraceOverlay) })
+	ok, err := build(pr.bin, res.Overlay)
+	wg.Wait()
+	if err != nil {
+		return false, err
+	}
+	if traceErr != nil {
+		return false, traceErr
+	}
+	if ok && traceOK && exclude == nil {
+		// The first run of a new binary can wait on the OS scanning it,
+		// which judging would count against the mutant's budget; the trace
+		// runs only the trace binary, so run the judging one once here.
+		_, _ = gotest.ListTests(ctx, pr.bin, pr.pkg.Dir)
+	}
+	return ok && traceOK, nil
+}
+
+// rewritten are the sites the rewrite may hold: the judged ones and the
+// trace-only ones.
+func (pr *pkgRun) rewritten() []*mutation.Site {
+	return slices.Concat(pr.sites, pr.traceOnly)
 }
 
 // schemataSites are the package's sites currently in the rewrite.
 func (e *engine) schemataSites(pr *pkgRun) []*mutation.Site {
 	var out []*mutation.Site
-	for _, s := range pr.sites {
+	for _, s := range pr.rewritten() {
 		if pr.fallback[s] == "" && countRunnable([]*mutation.Site{s}) > 0 {
 			out = append(out, s)
 		}
