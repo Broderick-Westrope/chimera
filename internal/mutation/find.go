@@ -6,11 +6,12 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"strings"
 )
 
 // FindConfig narrows which mutants Find makes.
 type FindConfig struct {
-	// Operators enabled; nil means all.
+	// Operators enabled; nil means DefaultOperators.
 	Operators map[Operator]bool
 	// Lines reports whether a line of a file (by absolute path) is in
 	// scope; nil means every line.
@@ -23,11 +24,22 @@ type FindConfig struct {
 // Find returns the sites in the program's packages, in source order, with
 // their mutants numbered from 1 across the whole program.
 func Find(prog *Program, cfg FindConfig) []*Site {
+	ops := map[Operator]struct{}{}
+	if cfg.Operators == nil {
+		for _, op := range DefaultOperators() {
+			ops[op] = struct{}{}
+		}
+	}
+	for op, on := range cfg.Operators {
+		if on {
+			ops[op] = struct{}{}
+		}
+	}
 	var sites []*Site
 	nextID := 1
 	for _, pkg := range prog.Packages {
 		for _, file := range pkg.Files {
-			f := &finder{file: file, info: pkg.Info, cfg: cfg, ids: map[string]int{}, skip: map[ast.Node]bool{}}
+			f := &finder{file: file, info: pkg.Info, cfg: cfg, ops: ops, ids: map[string]int{}, skip: map[ast.Node]bool{}}
 			f.walk()
 			for _, s := range f.sites {
 				for _, m := range s.Mutants {
@@ -45,9 +57,11 @@ func Find(prog *Program, cfg FindConfig) []*Site {
 }
 
 type finder struct {
-	file  *File
-	info  *types.Info
-	cfg   FindConfig
+	file *File
+	info *types.Info
+	cfg  FindConfig
+	// ops are the enabled operators.
+	ops   map[Operator]struct{}
 	sites []*Site
 	stack []ast.Node
 	// ids counts mutants per decl and operator for stable IDs.
@@ -136,6 +150,17 @@ func replacementsFor(tok token.Token, unary bool, n ast.Node) []replacement {
 }
 
 func (f *finder) visit(n ast.Node) {
+	switch n := n.(type) {
+	case *ast.ReturnStmt:
+		f.visitReturn(n)
+		return
+	case *ast.FuncDecl:
+		f.visitFunc(n)
+		return
+	case *ast.DeferStmt:
+		f.visitDefer(n)
+		return
+	}
 	tok, unary, ok := operatorOf(n)
 	if !ok {
 		return
@@ -176,14 +201,15 @@ func (f *finder) visit(n ast.Node) {
 	}
 
 	site.ClassicOnly = f.classicOnly(n)
-	pos := site.Position()
-	inLines := f.cfg.Lines == nil || f.cfg.Lines(f.file.Path, pos.Line)
+	inLines := f.inLines(site.Position().Line)
 	for i, r := range reps {
 		_, included := f.cfg.IncludeIDs[stableIDs[i]]
 		if !f.enabled(r.op) || (!inLines && !included) {
 			continue
 		}
-		m := &Mutant{StableID: stableIDs[i], Site: site, Operator: r.op, To: r.to, IncludedOnly: !inLines}
+		start := f.file.Pkg.Fset.Position(site.OpPos).Offset
+		edit := Edit{Start: start, End: start + len(tok.String()), Text: r.to.String()}
+		m := &Mutant{StableID: stableIDs[i], Site: site, Operator: r.op, Edits: []Edit{edit}, IncludedOnly: !inLines}
 		if reason := f.unviable(n, r); reason != "" {
 			m.Status = NotViable
 			m.Reason = reason
@@ -193,6 +219,266 @@ func (f *finder) visit(n ast.Node) {
 	if len(site.Mutants) > 0 {
 		f.sites = append(f.sites, site)
 	}
+}
+
+// nilErrorPrefix and nilErrorSuffix wrap an error expression in the
+// classic form of NIL_ERROR, which still evaluates the expression, so
+// every variable and import it uses stays used.
+const (
+	nilErrorPrefix = "func(error) error { return nil }("
+	nilErrorSuffix = ")"
+)
+
+// visitReturn makes a NIL_ERROR mutant of each expression the return gives
+// as an error result of its innermost function, other than nil.
+func (f *finder) visitReturn(n *ast.ReturnStmt) {
+	if !f.enabled(NilError) {
+		return
+	}
+	results := f.enclosingResults()
+	// A bare return names no expression, and return f() of a tuple can't
+	// be split.
+	if results == nil || len(n.Results) != results.Len() {
+		return
+	}
+	universeError := types.Universe.Lookup("error")
+	for i, x := range n.Results {
+		if !types.Identical(results.At(i).Type(), universeError.Type()) || f.info.Types[x].IsNil() {
+			continue
+		}
+		site := &Site{File: f.file, Kind: KindNilError, Node: x, OpPos: x.Pos(), Func: f.decl}
+		stableID := f.nextStableID(NilError)
+		inLines := f.inLines(site.Position().Line)
+		_, included := f.cfg.IncludeIDs[stableID]
+		if !inLines && !included {
+			continue
+		}
+		fset := f.file.Pkg.Fset
+		start := fset.Position(x.Pos()).Offset
+		end := fset.Position(x.End()).Offset
+		m := &Mutant{StableID: stableID, Site: site, Operator: NilError, IncludedOnly: !inLines, Edits: []Edit{
+			{Start: start, End: start, Text: nilErrorPrefix},
+			{Start: end, End: end, Text: nilErrorSuffix},
+		}}
+		if scope := f.file.Pkg.Types.Scope().Innermost(x.Pos()); scope != nil {
+			if _, obj := scope.LookupParent("error", x.Pos()); obj != universeError {
+				m.Status = NotViable
+				m.Reason = "error is redeclared here, so the classic form can't name the type"
+			}
+		}
+		site.Mutants = []*Mutant{m}
+		f.sites = append(f.sites, site)
+	}
+}
+
+// zeroBodyGuard is the classic form of ZERO_BODY, inserted after the body's
+// opening brace. The semicolon ends it before a statement on the same line.
+const zeroBodyGuard = " if true { return };"
+
+// zeroBodyMethods are methods whose results tests rarely check, since only
+// formatting calls them.
+var zeroBodyMethods = map[string]struct{}{"String": {}, "Error": {}, "GoString": {}, "Format": {}}
+
+// visitFunc makes the ZERO_BODY mutant of a function declaration: a bare
+// return at the top of the body, with unnamed results named _ so the
+// return is legal. Named results are still zero there.
+func (f *finder) visitFunc(d *ast.FuncDecl) {
+	if !f.enabled(ZeroBody) || d.Body == nil || len(d.Body.List) == 0 {
+		return
+	}
+	if d.Recv == nil && (d.Name.Name == "init" || d.Name.Name == "main") {
+		return
+	}
+	if _, ok := zeroBodyMethods[d.Name.Name]; ok && d.Recv != nil {
+		return
+	}
+	if f.trivialBody(d.Body.List) {
+		return
+	}
+	fset := f.file.Pkg.Fset
+	site := &Site{File: f.file, Kind: KindZeroBody, Node: d, OpPos: d.Body.Lbrace + 1, Func: f.decl}
+	stableID := f.nextStableID(ZeroBody)
+	inLines := false
+	for line := fset.Position(d.Body.Lbrace).Line; line <= fset.Position(d.Body.Rbrace).Line; line++ {
+		inLines = inLines || f.inLines(line)
+	}
+	_, included := f.cfg.IncludeIDs[stableID]
+	if !inLines && !included {
+		return
+	}
+	var edits []Edit
+	if results := d.Type.Results; results != nil && len(results.List) > 0 && len(results.List[0].Names) == 0 {
+		if !results.Opening.IsValid() {
+			typ := results.List[0].Type
+			edits = append(edits,
+				Edit{Start: fset.Position(typ.Pos()).Offset, End: fset.Position(typ.Pos()).Offset, Text: "(_ "},
+				Edit{Start: fset.Position(typ.End()).Offset, End: fset.Position(typ.End()).Offset, Text: ")"})
+		} else {
+			for _, field := range results.List {
+				start := fset.Position(field.Type.Pos()).Offset
+				edits = append(edits, Edit{Start: start, End: start, Text: "_ "})
+			}
+		}
+	}
+	guard := fset.Position(d.Body.Lbrace).Offset + 1
+	edits = append(edits, Edit{Start: guard, End: guard, Text: zeroBodyGuard})
+	site.Mutants = []*Mutant{{StableID: stableID, Site: site, Operator: ZeroBody, Edits: edits, IncludedOnly: !inLines}}
+	f.sites = append(f.sites, site)
+}
+
+// trivialBody reports whether replacing a body with zero results would
+// teach little: a single return of identifiers, selectors and constants,
+// or only calls that end the program or goroutine.
+func (f *finder) trivialBody(stmts []ast.Stmt) bool {
+	if ret, ok := stmts[0].(*ast.ReturnStmt); ok && len(stmts) == 1 {
+		for _, x := range ret.Results {
+			switch x.(type) {
+			case *ast.Ident, *ast.SelectorExpr:
+				continue
+			}
+			if f.info.Types[x].Value == nil {
+				return false
+			}
+		}
+		return true
+	}
+	for _, s := range stmts {
+		expr, ok := s.(*ast.ExprStmt)
+		if !ok {
+			return false
+		}
+		call, ok := expr.X.(*ast.CallExpr)
+		if !ok || !f.endsProgram(call) {
+			return false
+		}
+	}
+	return true
+}
+
+// endsProgram reports whether a call is panic, os.Exit or one of log's
+// Fatal functions or methods.
+func (f *finder) endsProgram(call *ast.CallExpr) bool {
+	var id *ast.Ident
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		id = fun
+	case *ast.SelectorExpr:
+		id = fun.Sel
+	default:
+		return false
+	}
+	switch obj := f.info.Uses[id].(type) {
+	case *types.Builtin:
+		return obj.Name() == "panic"
+	case *types.Func:
+		if obj.Pkg() == nil {
+			return false
+		}
+		switch obj.Pkg().Path() {
+		case "os":
+			return obj.Name() == "Exit"
+		case "log":
+			return strings.HasPrefix(obj.Name(), "Fatal")
+		}
+	}
+	return false
+}
+
+// Removing a defer is written as a constant guard around it, which keeps
+// every variable and import the deferred call uses in use.
+const (
+	removeDeferPrefix = "if false { "
+	removeDeferSuffix = " }"
+)
+
+// cleanupMethods are methods whose deferred calls tests rarely observe.
+var cleanupMethods = map[string]struct{}{"Close": {}, "End": {}, "Stop": {}}
+
+// logMethods are the method names taken for logging calls, wherever the
+// logger comes from.
+var logMethods = map[string]struct{}{
+	"Print": {}, "Printf": {}, "Println": {},
+	"Debug": {}, "Debugf": {}, "Info": {}, "Infof": {},
+	"Warn": {}, "Warnf": {}, "Error": {}, "Errorf": {},
+	"Log": {}, "Logf": {},
+}
+
+// visitDefer makes the REMOVE_DEFER mutant of a defer statement, unless
+// it defers a call tests rarely observe.
+func (f *finder) visitDefer(n *ast.DeferStmt) {
+	if !f.enabled(RemoveDefer) || f.unobservedCleanup(n.Call) {
+		return
+	}
+	site := &Site{File: f.file, Kind: KindRemoveDefer, Node: n, OpPos: n.Defer, Func: f.decl}
+	stableID := f.nextStableID(RemoveDefer)
+	inLines := f.inLines(site.Position().Line)
+	_, included := f.cfg.IncludeIDs[stableID]
+	if !inLines && !included {
+		return
+	}
+	fset := f.file.Pkg.Fset
+	start := fset.Position(n.Pos()).Offset
+	end := fset.Position(n.End()).Offset
+	site.Mutants = []*Mutant{{StableID: stableID, Site: site, Operator: RemoveDefer, IncludedOnly: !inLines, Edits: []Edit{
+		{Start: start, End: start, Text: removeDeferPrefix},
+		{Start: end, End: end, Text: removeDeferSuffix},
+	}}}
+	f.sites = append(f.sites, site)
+}
+
+// unobservedCleanup reports whether a deferred call is a Close, End or
+// Stop method, a context.CancelFunc, or a logging call.
+func (f *finder) unobservedCleanup(call *ast.CallExpr) bool {
+	if named, ok := types.Unalias(f.info.TypeOf(call.Fun)).(*types.Named); ok {
+		obj := named.Obj()
+		if obj.Pkg() != nil && obj.Pkg().Path() == "context" && obj.Name() == "CancelFunc" {
+			return true
+		}
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	fn, ok := f.info.Uses[sel.Sel].(*types.Func)
+	if !ok {
+		return false
+	}
+	if fn.Pkg() != nil && (fn.Pkg().Path() == "log" || fn.Pkg().Path() == "log/slog") {
+		return true
+	}
+	if fn.Signature().Recv() == nil {
+		return false
+	}
+	_, cleanup := cleanupMethods[fn.Name()]
+	_, logs := logMethods[fn.Name()]
+	return cleanup || logs
+}
+
+// enclosingResults are the results of the innermost function holding the
+// node being visited, a function literal included.
+func (f *finder) enclosingResults() *types.Tuple {
+	for i := len(f.stack) - 1; i >= 0; i-- {
+		var t types.Type
+		switch fn := f.stack[i].(type) {
+		case *ast.FuncLit:
+			t = f.info.TypeOf(fn)
+		case *ast.FuncDecl:
+			if obj := f.info.Defs[fn.Name]; obj != nil {
+				t = obj.Type()
+			}
+		default:
+			continue
+		}
+		if sig, ok := t.(*types.Signature); ok {
+			return sig.Results()
+		}
+		return nil
+	}
+	return nil
+}
+
+func (f *finder) inLines(line int) bool {
+	return f.cfg.Lines == nil || f.cfg.Lines(f.file.Path, line)
 }
 
 // logicalPosition says where n, the node being visited, sits among && and
@@ -341,7 +627,8 @@ func (f *finder) classicOnly(n ast.Node) string {
 }
 
 func (f *finder) enabled(op Operator) bool {
-	return f.cfg.Operators == nil || f.cfg.Operators[op]
+	_, ok := f.ops[op]
+	return ok
 }
 
 func (f *finder) isConstant(n ast.Node) bool {

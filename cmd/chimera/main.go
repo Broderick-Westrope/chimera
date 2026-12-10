@@ -114,6 +114,7 @@ type options struct {
 	coefficient float64
 	tags        string
 	operators   string
+	extended    bool
 	disable     string
 	skipFailing bool
 	verify      int
@@ -137,8 +138,9 @@ func newFlags(o *options) *flag.FlagSet {
 	fs.IntVar(&o.workers, "workers", 0, "test processes to run at once (default: number of CPUs)")
 	fs.Float64Var(&o.coefficient, "timeout-coefficient", 5, "a stage times out after this many times its tests' traced duration, plus 2s")
 	fs.StringVar(&o.tags, "tags", "", "build `tags` to pass to the go command")
-	fs.StringVar(&o.operators, "operators", "", "comma-separated operators to enable (default: all eleven)")
-	fs.StringVar(&o.disable, "disable", "", "comma-separated operators to disable")
+	fs.StringVar(&o.operators, "operators", "", "comma-separated operators to enable (default: gremlins' eleven)")
+	fs.BoolVar(&o.extended, "extended", false, "also enable the Go operators: "+operatorList(mutation.GoOperators()))
+	fs.StringVar(&o.disable, "disable", "", "comma-separated operators to disable, after --operators and --extended")
 	fs.BoolVar(&o.skipFailing, "skip-failing-tests", false, "leave out tests that fail with no mutant instead of stopping")
 	fs.IntVar(&o.verify, "verify", 0, "re-judge `n` schemata mutants with the classic engine and fail on any disagreement")
 	fs.Int64Var(&o.verifySeed, "verify-seed", 1, "seed for --verify's sample")
@@ -192,10 +194,15 @@ func (o *options) config(patterns []string) (engine.Config, error) {
 		}
 		cfg.CacheProg = prog
 	}
-	if o.operators != "" || o.disable != "" {
+	if o.operators != "" || o.extended || o.disable != "" {
 		enabled := map[mutation.Operator]bool{}
 		if o.operators == "" {
-			for _, op := range mutation.AllOperators() {
+			for _, op := range mutation.DefaultOperators() {
+				enabled[op] = true
+			}
+		}
+		if o.extended {
+			for _, op := range mutation.GoOperators() {
 				enabled[op] = true
 			}
 		}
@@ -253,6 +260,14 @@ func copyRoot() string {
 		return os.TempDir()
 	}
 	return dir
+}
+
+func operatorList(ops []mutation.Operator) string {
+	names := make([]string, len(ops))
+	for i, op := range ops {
+		names[i] = op.String()
+	}
+	return strings.Join(names, ", ")
 }
 
 func splitList(s string) []string {

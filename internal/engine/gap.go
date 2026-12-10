@@ -117,7 +117,7 @@ func uncatchable(m *mutation.Mutant, reached []string, facts map[string]testFact
 		// an && or || hid it every time.
 		_, rewritten := logical[m.Site.LogicalParent]
 		return m.Site.Logical == mutation.LogicalLeft && rewritten && all&(factDecidedTrue|factDecidedFalse|factUndecidable) == 0
-	case m.Form == "branch", m.Form == "stmt-if":
+	case m.Form == "branch", m.Form == "stmt-if", m.Operator == mutation.ZeroBody, m.Operator == mutation.RemoveDefer:
 		return false
 	}
 	return all&(factInfected|factUndecidable) == 0
@@ -179,10 +179,43 @@ func classify(m *mutation.Mutant, reached []string, facts map[string]testFacts, 
 		m.Hint = "no test runs this with " + missing + addOne
 		return
 
+	case m.Operator == mutation.NilError:
+		if infected := with(factInfected); len(infected) > 0 {
+			m.Gap = mutation.GapPropagation
+			m.InfectedBy = infected
+			m.Hint = names(infected) + " got nil in place of a non-nil error here" + unseen(len(infected))
+			return
+		}
+		failing := "is non-nil"
+		if _, ok := site.Node.(*ast.CallExpr); ok {
+			failing = "fails"
+		}
+		m.Gap = mutation.GapInput
+		m.Hint = fmt.Sprintf("no test returns a non-nil error here: add a case where `%s` %s", source(site.File, site.Node), failing) + behavesSame
+		return
+
+	case m.Operator == mutation.ZeroBody:
+		// Returning at once always changes what the function does, so
+		// reaching it infects it.
+		m.Gap = mutation.GapPropagation
+		m.InfectedBy = slices.Sorted(slices.Values(reached))
+		did := "with its body replaced by zero results"
+		if site.Node.(*ast.FuncDecl).Type.Results.NumFields() == 0 {
+			did = "with its body skipped"
+		}
+		m.Hint = fmt.Sprintf("%s called this %s", names(m.InfectedBy), did) + unseen(len(m.InfectedBy))
+		return
+
+	case m.Operator == mutation.RemoveDefer:
+		m.Gap = mutation.GapPropagation
+		m.InfectedBy = slices.Sorted(slices.Values(reached))
+		m.Hint = names(m.InfectedBy) + " ran this without the defer" + unseen(len(m.InfectedBy))
+		return
+
 	case alwaysInfects(m):
 		m.Gap = mutation.GapPropagation
 		m.InfectedBy = slices.Sorted(slices.Values(reached))
-		m.Hint = fmt.Sprintf("%s ran this with `%s` in effect", names(m.InfectedBy), m.To) + unseen(len(m.InfectedBy))
+		m.Hint = fmt.Sprintf("%s ran this with `%s` in effect", names(m.InfectedBy), m.Edits[0].Text) + unseen(len(m.InfectedBy))
 		return
 
 	case m.Form == "stmt-if":
@@ -331,10 +364,11 @@ walk:
 }
 
 // alwaysInfects reports whether reaching m's site changes what happens
-// next: swapping break and continue, or ++ and -- on an integer.
+// next: swapping break and continue, ++ and -- on an integer, returning
+// zero results at once, or skipping a defer.
 func alwaysInfects(m *mutation.Mutant) bool {
 	switch {
-	case m.Form == "branch":
+	case m.Form == "branch", m.Operator == mutation.ZeroBody, m.Operator == mutation.RemoveDefer:
 		return true
 	case m.Form == "stmt-if" && m.Site.Kind == mutation.KindIncDec:
 		x := m.Site.Node.(*ast.IncDecStmt).X
@@ -370,11 +404,10 @@ func inputCondition(m *mutation.Mutant) string {
 	fset := f.Pkg.Fset
 	start := fset.Position(m.Site.Node.Pos()).Offset
 	end := fset.Position(m.Site.Node.End()).Offset
-	op := fset.Position(m.Site.OpPos).Offset
-	from := m.Site.Tok.String()
-	if start >= 0 && end <= len(f.Src) && op >= start && op+len(from) <= end {
-		text := string(f.Src[start:op]) + m.To.String() + string(f.Src[op+len(from):end])
-		mutated = strings.Join(strings.Fields(text), " ")
+	if start >= 0 && end <= len(f.Src) {
+		if text, ok := m.MutatedRange(start, end); ok {
+			mutated = strings.Join(strings.Fields(text), " ")
+		}
 	}
 	differ := fmt.Sprintf("where `%s` and `%s` give different values", orig, mutated)
 	if nonzero != nil {

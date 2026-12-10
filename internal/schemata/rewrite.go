@@ -157,6 +157,9 @@ type rendered struct {
 type span struct {
 	site       *mutation.Site
 	start, end int
+	// insert is the text of a zero-width span, which adds text at start
+	// rather than rewriting a node.
+	insert string
 }
 
 func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Site]string) *rendered {
@@ -169,13 +172,36 @@ func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Sit
 	}
 	var spans []span
 	for _, s := range sites {
+		if s.Kind == mutation.KindZeroBody {
+			spans = append(spans, zeroBodySpans(s)...)
+			continue
+		}
 		spans = append(spans, span{site: s, start: tf.Offset(s.Node.Pos()), end: tf.Offset(s.Node.End())})
 	}
+	// An insertion comes before a node that starts where it does, so it
+	// isn't taken for one of the node's children, and of two sites on the
+	// same node the one that wraps the node's value comes first, so the
+	// other nests inside it.
 	sort.Slice(spans, func(i, j int) bool {
-		if spans[i].start != spans[j].start {
-			return spans[i].start < spans[j].start
+		a := spans[i]
+		b := spans[j]
+		if a.start != b.start {
+			return a.start < b.start
 		}
-		return spans[i].end > spans[j].end
+		aInserts := a.start == a.end
+		bInserts := b.start == b.end
+		if aInserts != bInserts {
+			return aInserts
+		}
+		if a.end != b.end {
+			return a.end > b.end
+		}
+		aWraps := a.site.Kind == mutation.KindNilError
+		bWraps := b.site.Kind == mutation.KindNilError
+		if aWraps != bWraps {
+			return aWraps
+		}
+		return a.site.OpPos < b.site.OpPos
 	})
 	e := &emitter{f: f, tf: tf, r: r, fallback: fallback}
 	e.emitRange(0, len(f.Src), spans)
@@ -201,7 +227,7 @@ func (e *emitter) emitRange(lo, hi int, spans []span) {
 	for i := 0; i < len(spans); {
 		s := spans[i]
 		j := i + 1
-		for j < len(spans) && spans[j].end <= s.end {
+		for j < len(spans) && spans[j].end <= s.end && spans[j].start < s.end {
 			j++
 		}
 		children := spans[i+1 : j]
@@ -263,12 +289,38 @@ func ids(s *mutation.Site, tos ...token.Token) []int {
 	out := make([]int, len(tos))
 	for i, to := range tos {
 		for _, m := range s.Mutants {
-			if m.To == to && m.Status != mutation.NotViable {
+			if replaces(m, to) && m.Status != mutation.NotViable {
 				out[i] = m.ID
 			}
 		}
 	}
 	return out
+}
+
+// zeroBodySpans are the insertions of a ZERO_BODY mutant's classic edits,
+// with its guard testing the mutant instead of true: the results named _
+// and the bare return after the body's opening brace.
+func zeroBodySpans(s *mutation.Site) []span {
+	edits := s.Mutants[0].Edits
+	spans := make([]span, len(edits))
+	for i, edit := range edits {
+		spans[i] = span{site: s, start: edit.Start, end: edit.Start, insert: edit.Text}
+	}
+	spans[len(spans)-1].insert = fmt.Sprintf(" if %sHit1(%d) == 1 { return };", Prefix, onlyID(s))
+	return spans
+}
+
+// onlyID is the ID of a site's one mutant, 0 when it is not viable.
+func onlyID(s *mutation.Site) int {
+	if m := s.Mutants[0]; m.Status != mutation.NotViable {
+		return m.ID
+	}
+	return 0
+}
+
+// replaces reports whether the mutant swaps its site's token for to.
+func replaces(m *mutation.Mutant, to token.Token) bool {
+	return len(m.Edits) == 1 && m.Edits[0].Text == to.String()
 }
 
 var binaryHelpers = map[token.Token]string{
@@ -312,6 +364,24 @@ var assignHelpers = map[token.Token]struct {
 // reason in place of the form.
 func (e *emitter) emitSite(s span, children []span) (string, bool) {
 	site := s.site
+	if s.start == s.end {
+		e.out.WriteString(s.insert)
+		return "zero-body", true
+	}
+	switch site.Kind {
+	case mutation.KindNilError:
+		fmt.Fprintf(&e.out, "%sNilErr(%d, ", Prefix, onlyID(site))
+		e.node(site.Node, children)
+		e.out.WriteString(")")
+		return "nil-error", true
+	case mutation.KindRemoveDefer:
+		// A defer belongs to the function, not the block, so one inside
+		// the if still runs at return.
+		fmt.Fprintf(&e.out, "if %sHit1(%d) != 1 { ", Prefix, onlyID(site))
+		e.node(site.Node, children)
+		e.out.WriteString(" }")
+		return "remove-defer", true
+	}
 	switch n := site.Node.(type) {
 	case *ast.BinaryExpr:
 		return e.binary(site, n, children)
@@ -451,11 +521,11 @@ func (e *emitter) binary(site *mutation.Site, n *ast.BinaryExpr, children []span
 	if !ok {
 		return "the operands' type can't be named in this file", false
 	}
-	var to token.Token
-	for _, m := range site.Mutants {
-		to = m.To
+	id := 0
+	if m := site.Mutants[len(site.Mutants)-1]; m.Status != mutation.NotViable {
+		id = m.ID
 	}
-	fmt.Fprintf(&e.out, "%s%s%s(%d, ", Prefix, name, targ, ids(site, to)[0])
+	fmt.Fprintf(&e.out, "%s%s%s(%d, ", Prefix, name, targ, id)
 	e.node(n.X, children)
 	e.out.WriteString(", ")
 	e.node(n.Y, children)

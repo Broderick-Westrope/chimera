@@ -35,12 +35,17 @@ func writeModule(t *testing.T, src string) string {
 
 func findAll(t *testing.T, src string) map[string]*mutation.Mutant {
 	t.Helper()
+	return findWith(t, src, mutation.FindConfig{})
+}
+
+func findWith(t *testing.T, src string, cfg mutation.FindConfig) map[string]*mutation.Mutant {
+	t.Helper()
 	prog, err := mutation.Load(mutation.LoadConfig{Dir: writeModule(t, src), Patterns: []string{"./..."}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := map[string]*mutation.Mutant{}
-	for _, s := range mutation.Find(prog, mutation.FindConfig{}) {
+	for _, s := range mutation.Find(prog, cfg) {
 		for _, m := range s.Mutants {
 			out[m.StableID] = m
 		}
@@ -263,5 +268,326 @@ func TestIncludeAdmitsMutantsOutsideTheLines(t *testing.T) {
 		if got[id].IncludedOnly != includedOnly {
 			t.Errorf("%s: IncludedOnly = %v, want %v", id, got[id].IncludedOnly, includedOnly)
 		}
+	}
+}
+
+func TestIncludeAdmitsGoOperatorMutantsOutsideTheLines(t *testing.T) {
+	src := "package p\n\nimport \"errors\"\n\nfunc Run(f func()) error {\n\tdefer f()\n\tf()\n\treturn errors.New(\"x\")\n}\n"
+	want := []string{"p/p.go:Run:NIL_ERROR#1", "p/p.go:Run:REMOVE_DEFER#1", "p/p.go:Run:ZERO_BODY#1"}
+	include := map[string]struct{}{}
+	for _, id := range want {
+		include[id] = struct{}{}
+	}
+	got := findWith(t, src, mutation.FindConfig{
+		Operators:  map[mutation.Operator]bool{mutation.NilError: true, mutation.ZeroBody: true, mutation.RemoveDefer: true},
+		Lines:      func(string, int) bool { return false },
+		IncludeIDs: include,
+	})
+	ids := slices.Sorted(maps.Keys(got))
+	if !slices.Equal(ids, want) {
+		t.Errorf("mutants = %v, want %v", ids, want)
+	}
+	for _, m := range got {
+		if !m.IncludedOnly {
+			t.Errorf("%s isn't marked IncludedOnly", m.StableID)
+		}
+	}
+}
+
+func TestTokenSwapIsOneEdit(t *testing.T) {
+	src := "package p\n\nfunc Inc(x int) int {\n\treturn x+1\n}\n"
+	m := findAll(t, src)["p/p.go:Inc:ARITHMETIC_BASE#1"]
+	if m == nil {
+		t.Fatal("no mutant")
+	}
+	plus := strings.Index(src, "+")
+	want := []mutation.Edit{{Start: plus, End: plus + 1, Text: "-"}}
+	if !slices.Equal(m.Edits, want) {
+		t.Errorf("edits: got %v, want %v", m.Edits, want)
+	}
+	if got := m.Mutated(); got != "\treturn x-1" {
+		t.Errorf("mutated line: got %q", got)
+	}
+	if got := string(m.MutatedSource()); got != strings.Replace(src, "x+1", "x - 1", 1) {
+		t.Errorf("mutated source: got %q", got)
+	}
+}
+
+func TestDefaultOperatorsAreGremlins(t *testing.T) {
+	want := []string{
+		"ARITHMETIC_BASE", "CONDITIONALS_BOUNDARY", "CONDITIONALS_NEGATION",
+		"INCREMENT_DECREMENT", "INVERT_ASSIGNMENTS", "INVERT_BITWISE",
+		"INVERT_BWASSIGN", "INVERT_LOGICAL", "INVERT_LOOPCTRL",
+		"INVERT_NEGATIVES", "REMOVE_SELF_ASSIGNMENTS",
+	}
+	var got []string
+	for _, op := range mutation.DefaultOperators() {
+		got = append(got, op.String())
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func only(ops ...mutation.Operator) mutation.FindConfig {
+	enabled := map[mutation.Operator]bool{}
+	for _, op := range ops {
+		enabled[op] = true
+	}
+	return mutation.FindConfig{Operators: enabled}
+}
+
+func TestNilErrorSites(t *testing.T) {
+	src := `package p
+
+import "errors"
+
+func pair() (int, error) { return 0, nil }
+
+func F(fail bool) (int, error) {
+	if fail {
+		return 0, errors.New("x")
+	}
+	if !fail {
+		return 0, (nil)
+	}
+	return pair()
+}
+
+func G() int {
+	f := func() error { return errors.New("y") }
+	_ = f()
+	return 0
+}
+
+func H() error {
+	error := 1
+	_ = error
+	return errors.New("z")
+}
+
+type MyErr error
+
+func I(e MyErr) MyErr { return e }
+`
+	got := findWith(t, src, only(mutation.NilError))
+	tests := map[string]struct {
+		status  mutation.Status
+		mutated string
+		absent  bool
+	}{
+		"p/p.go:F:NIL_ERROR#1":    {status: mutation.Pending, mutated: "\t\treturn 0, func(error) error { return nil }(errors.New(\"x\"))"},
+		"p/p.go:F:NIL_ERROR#2":    {absent: true},
+		"p/p.go:G:NIL_ERROR#1":    {status: mutation.Pending, mutated: "\tf := func() error { return func(error) error { return nil }(errors.New(\"y\")) }"},
+		"p/p.go:H:NIL_ERROR#1":    {status: mutation.NotViable},
+		"p/p.go:I:NIL_ERROR#1":    {absent: true},
+		"p/p.go:pair:NIL_ERROR#1": {absent: true},
+	}
+	for id, tc := range tests {
+		m := got[id]
+		if tc.absent {
+			if m != nil {
+				t.Errorf("%s should not be a mutant: %s", id, m.Mutated())
+			}
+			continue
+		}
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Status != tc.status {
+			t.Errorf("%s: got %s, want %s (%s)", id, m.Status, tc.status, m.Reason)
+		}
+		if tc.mutated != "" && m.Mutated() != tc.mutated {
+			t.Errorf("%s: mutated\ngot  %q\nwant %q", id, m.Mutated(), tc.mutated)
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("got %d mutants, want 3", len(got))
+	}
+}
+
+func TestGoOperatorsAreOptIn(t *testing.T) {
+	src := "package p\n\nimport \"errors\"\n\nfunc F(x int) error {\n\tif x > 0 {\n\t\treturn errors.New(\"x\")\n\t}\n\treturn nil\n}\n"
+	for id, m := range findAll(t, src) {
+		if !slices.Contains(mutation.DefaultOperators(), m.Operator) {
+			t.Errorf("%s is on by default", id)
+		}
+	}
+	if m := findWith(t, src, only(mutation.NilError))["p/p.go:F:NIL_ERROR#1"]; m == nil {
+		t.Error("NIL_ERROR can't be turned on")
+	}
+}
+
+// TestDefaultStableIDsIgnoreGoOperators requires the eleven default
+// operators' stable IDs on the fixture to name the same mutants whether or
+// not the Go operators are on.
+func TestDefaultStableIDsIgnoreGoOperators(t *testing.T) {
+	dir, err := filepath.Abs("../../testdata/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog, err := mutation.Load(mutation.LoadConfig{Dir: dir, Patterns: []string{"./..."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated := func(cfg mutation.FindConfig) map[string]string {
+		out := map[string]string{}
+		for _, s := range mutation.Find(prog, cfg) {
+			for _, m := range s.Mutants {
+				if slices.Contains(mutation.DefaultOperators(), m.Operator) {
+					out[m.StableID] = m.Mutated()
+				}
+			}
+		}
+		return out
+	}
+	without := mutated(mutation.FindConfig{})
+	with := mutated(only(mutation.AllOperators()...))
+	if len(without) == 0 || !maps.Equal(without, with) {
+		t.Errorf("the default operators' mutants changed with the Go operators on:\nwithout %v\nwith    %v", without, with)
+	}
+}
+
+const zeroBodySrc = `package p
+
+import (
+	"log"
+	"net/url"
+	"os"
+)
+
+type T struct{ name string }
+
+func init() { _ = os.Args }
+
+func main() { _ = os.Args }
+
+func (t T) String() string { return "t" + t.name }
+
+func (t T) Name() string { return t.name }
+
+func Answer() int { return 42 }
+
+func Fail() { panic("no") }
+
+func Exit() { log.Fatal("x"); os.Exit(1) }
+
+func Empty() {}
+
+func Unnamed(x int) (int, error) {
+	x++
+	return x, nil
+}
+
+func Single(x int) *url.URL { return &url.URL{Host: "h"} }
+
+func Named() (n int) { n = 1; return }
+
+func Max[T int | float64](a, b T) T { if a > b { return a }; return b }
+
+func Parse(url string) (*url.URL, error) { _ = url; return nil, nil }
+
+func (t *T) Set(s string) { t.name = s }
+`
+
+func TestZeroBodySites(t *testing.T) {
+	got := findWith(t, zeroBodySrc, only(mutation.ZeroBody))
+	tests := map[string]string{
+		"p/p.go:Unnamed:ZERO_BODY#1": "func Unnamed(x int) (_ int, _ error) { if true { return };",
+		"p/p.go:Single:ZERO_BODY#1":  "func Single(x int) (_ *url.URL) { if true { return }; return &url.URL{Host: \"h\"} }",
+		"p/p.go:Named:ZERO_BODY#1":   "func Named() (n int) { if true { return }; n = 1; return }",
+		"p/p.go:Max:ZERO_BODY#1":     "func Max[T int | float64](a, b T) (_ T) { if true { return }; if a > b { return a }; return b }",
+		"p/p.go:Parse:ZERO_BODY#1":   "func Parse(url string) (_ *url.URL, _ error) { if true { return }; _ = url; return nil, nil }",
+		"p/p.go:T.Set:ZERO_BODY#1":   "func (t *T) Set(s string) { if true { return }; t.name = s }",
+	}
+	for id, mutated := range tests {
+		m := got[id]
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Status != mutation.Pending {
+			t.Errorf("%s: %s (%s)", id, m.Status, m.Reason)
+		}
+		if m.Mutated() != mutated {
+			t.Errorf("%s: mutated\ngot  %q\nwant %q", id, m.Mutated(), mutated)
+		}
+	}
+	if len(got) != len(tests) {
+		var ids []string
+		for id := range got {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		t.Errorf("got mutants %v, want only %d", ids, len(tests))
+	}
+}
+
+func TestZeroBodyDiffSelectsAnyBodyLine(t *testing.T) {
+	body := strings.Count(zeroBodySrc[:strings.Index(zeroBodySrc, "\tx++")], "\n") + 1
+	cfg := only(mutation.ZeroBody)
+	cfg.Lines = func(_ string, line int) bool { return line == body }
+	got := findWith(t, zeroBodySrc, cfg)
+	if got["p/p.go:Unnamed:ZERO_BODY#1"] == nil || len(got) != 1 {
+		t.Errorf("a change on line %d selected %v, want only Unnamed's ZERO_BODY", body, slices.Collect(maps.Keys(got)))
+	}
+}
+
+func TestRemoveDeferSites(t *testing.T) {
+	src := `package p
+
+import (
+	"context"
+	"io"
+	"log"
+	"log/slog"
+	"os"
+	"sync"
+	"time"
+)
+
+type logger struct{}
+
+func (logger) Infof(string, ...any) {}
+
+type span struct{}
+
+func (span) End() {}
+
+func F(mu *sync.Mutex, c io.Closer, t *time.Timer, l logger, s span) {
+	mu.Lock()
+	defer mu.Unlock()
+	defer c.Close()
+	defer t.Stop()
+	defer s.End()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = ctx
+	defer log.Printf("x")
+	defer slog.Info("x")
+	defer l.Infof("x")
+	defer func() { _ = recover() }()
+	defer os.Remove("x")
+}
+`
+	got := findWith(t, src, only(mutation.RemoveDefer))
+	tests := map[string]string{
+		"p/p.go:F:REMOVE_DEFER#1": "\tif false { defer mu.Unlock() }",
+		"p/p.go:F:REMOVE_DEFER#2": "\tif false { defer func() { _ = recover() }() }",
+		"p/p.go:F:REMOVE_DEFER#3": "\tif false { defer os.Remove(\"x\") }",
+	}
+	for id, mutated := range tests {
+		m := got[id]
+		if m == nil {
+			t.Errorf("no mutant %s", id)
+			continue
+		}
+		if m.Mutated() != mutated {
+			t.Errorf("%s: mutated\ngot  %q\nwant %q", id, m.Mutated(), mutated)
+		}
+	}
+	if len(got) != len(tests) {
+		t.Errorf("got mutants %v, want only %d", slices.Sorted(maps.Keys(got)), len(tests))
 	}
 }

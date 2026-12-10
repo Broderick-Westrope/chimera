@@ -376,7 +376,7 @@ func (e *engine) warn(format string, args ...any) {
 }
 
 func (e *engine) findSites() error {
-	findCfg := mutation.FindConfig{Operators: e.cfg.Operators, IncludeIDs: e.cfg.IncludeIDs}
+	findCfg := mutation.FindConfig{Operators: mutantOperators(e.cfg.Operators, e.cfg.Mutant), IncludeIDs: e.cfg.IncludeIDs}
 	if e.cfg.Diff != "" && e.cfg.Mutant == "" {
 		lines, err := diff.Changed(e.prog.ModuleDir, e.cfg.Diff)
 		if err != nil {
@@ -434,6 +434,30 @@ func (e *engine) findSites() error {
 // ID starts with the given prefix. For a negation on the left of && or ||
 // it also returns the && or || site, whose helpers record what the
 // negation decides there, to rewrite and trace but not judge.
+// mutantOperators are the operators to find with: ops, plus the one a
+// --mutant ID names, so a Go operator's mutant can be re-judged without
+// --extended. It doesn't change other mutants' stable IDs, which count per
+// operator.
+func mutantOperators(ops map[mutation.Operator]bool, id string) map[mutation.Operator]bool {
+	name, _, _ := strings.Cut(id[strings.LastIndexByte(id, ':')+1:], "#")
+	op, err := mutation.ParseOperator(name)
+	if err != nil {
+		return ops
+	}
+	out := map[mutation.Operator]bool{op: true}
+	if ops == nil {
+		for _, d := range mutation.DefaultOperators() {
+			out[d] = true
+		}
+	}
+	for o, on := range ops {
+		if on {
+			out[o] = true
+		}
+	}
+	return out
+}
+
 func selectMutant(sites []*mutation.Site, id string) ([]*mutation.Site, *mutation.Site, error) {
 	var matches []*mutation.Mutant
 	for _, s := range sites {

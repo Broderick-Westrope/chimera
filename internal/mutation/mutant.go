@@ -42,6 +42,13 @@ const (
 	KindIncDec
 	KindAssign
 	KindBranch
+	// KindNilError is an error expression in a return statement.
+	KindNilError
+	// KindZeroBody is a function declaration, mutated at the point after
+	// its body's opening brace.
+	KindZeroBody
+	// KindRemoveDefer is a defer statement.
+	KindRemoveDefer
 )
 
 // Site is one operator in the source that has at least one mutant.
@@ -138,7 +145,7 @@ const (
 	EngineClassic  Engine = "classic"
 )
 
-// Mutant is one token replacement at a site, and its verdict once judged.
+// Mutant is one change at a site, and its verdict once judged.
 type Mutant struct {
 	// ID is unique within a run and is what CHIMERA_MUTANT selects. IDs
 	// start at 1 so the zero value means no mutant.
@@ -146,7 +153,9 @@ type Mutant struct {
 	StableID string
 	Site     *Site
 	Operator Operator
-	To       token.Token
+	// Edits are what the mutant does to its file's source, in order and
+	// not overlapping. A token swap is one edit of the operator.
+	Edits []Edit
 
 	Status   Status
 	Engine   Engine
@@ -185,46 +194,77 @@ const (
 	GapUnknown     Gap = "unknown"
 )
 
-// Original is the source line holding the mutant's operator.
+// Edit replaces the bytes [Start, End) of a file's source with Text. An
+// edit with Start equal to End inserts.
+type Edit struct {
+	Start, End int
+	Text       string
+}
+
+// Original is the source lines holding the mutant's edits.
 func (m *Mutant) Original() string {
-	line, _ := m.lineAndColumn()
-	return line
+	lo, hi := m.lines()
+	return string(m.Site.File.Src[lo:hi])
 }
 
-// Mutated is the source line with the operator replaced.
+// Mutated is the source lines with the mutant's edits made.
 func (m *Mutant) Mutated() string {
-	line, col := m.lineAndColumn()
-	from := m.Site.Tok.String()
-	if col < 0 || col+len(from) > len(line) {
-		return line
+	lo, hi := m.lines()
+	text, ok := m.MutatedRange(lo, hi)
+	if !ok {
+		return string(m.Site.File.Src[lo:hi])
 	}
-	return line[:col] + m.To.String() + line[col+len(from):]
+	return text
 }
 
-func (m *Mutant) lineAndColumn() (string, int) {
+// MutatedRange is the source bytes [lo, hi) with the mutant's edits made,
+// or false when an edit lies outside them.
+func (m *Mutant) MutatedRange(lo, hi int) (string, bool) {
+	if len(m.Edits) == 0 || m.Edits[0].Start < lo || m.Edits[len(m.Edits)-1].End > hi {
+		return "", false
+	}
+	return string(applyEdits(m.Site.File.Src, m.Edits, lo, hi, "")), true
+}
+
+// lines is the byte range of the whole lines the edits touch, without the
+// final newline.
+func (m *Mutant) lines() (int, int) {
 	src := m.Site.File.Src
-	offset := m.Site.File.Pkg.Fset.Position(m.Site.OpPos).Offset
-	start := strings.LastIndexByte(string(src[:offset]), '\n') + 1
-	end := offset + strings.IndexByte(string(src[offset:]), '\n')
-	if end < offset {
+	first := m.Site.File.Pkg.Fset.Position(m.Site.OpPos).Offset
+	last := -1
+	if len(m.Edits) > 0 {
+		first = m.Edits[0].Start
+		last = m.Edits[len(m.Edits)-1].End
+	}
+	last = max(first, last)
+	if first < 0 || last > len(src) {
+		return 0, 0
+	}
+	start := strings.LastIndexByte(string(src[:first]), '\n') + 1
+	end := last + strings.IndexByte(string(src[last:]), '\n')
+	if end < last {
 		end = len(src)
 	}
-	return string(src[start:end]), offset - start
+	return start, end
 }
 
-// MutatedSource is the file's source with only this mutant's token
-// replaced, which is what the classic engine compiles.
+// MutatedSource is the file's source with only this mutant's edits made,
+// which is what the classic engine compiles.
 func (m *Mutant) MutatedSource() []byte {
-	src := m.Site.File.Src
-	offset := m.Site.File.Pkg.Fset.Position(m.Site.OpPos).Offset
-	from := m.Site.Tok.String()
-	// Spaces keep the new token from fusing with its neighbours: b+-1
-	// with + replaced must read b - -1, not b--1.
-	out := make([]byte, 0, len(src)+4)
-	out = append(out, src[:offset]...)
-	out = append(out, ' ')
-	out = append(out, m.To.String()...)
-	out = append(out, ' ')
-	out = append(out, src[offset+len(from):]...)
-	return out
+	// Spaces keep an edit from fusing with its neighbours: b+-1 with +
+	// replaced must read b - -1, not b--1.
+	return applyEdits(m.Site.File.Src, m.Edits, 0, len(m.Site.File.Src), " ")
+}
+
+func applyEdits(src []byte, edits []Edit, lo, hi int, pad string) []byte {
+	out := make([]byte, 0, hi-lo+4*len(edits))
+	pos := lo
+	for _, e := range edits {
+		out = append(out, src[pos:e.Start]...)
+		out = append(out, pad...)
+		out = append(out, e.Text...)
+		out = append(out, pad...)
+		pos = e.End
+	}
+	return append(out, src[pos:hi]...)
 }

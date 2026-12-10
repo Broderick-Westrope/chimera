@@ -28,16 +28,20 @@ func gapReport(t *testing.T) *engine.Report {
 	site := func(fn string, tok token.Token, op string) *mutation.Site {
 		return &mutation.Site{File: file, Tok: tok, OpPos: tf.Pos(strings.Index(src, op)), Func: fn}
 	}
+	swap := func(s *mutation.Site, to token.Token) []mutation.Edit {
+		at := tf.Offset(s.OpPos)
+		return []mutation.Edit{{Start: at, End: at + len(s.Tok.String()), Text: to.String()}}
+	}
 	add := site("Add", token.ADD, "+ b")
 	less := site("Less", token.LSS, "< b")
 	mutants := []*mutation.Mutant{
-		{StableID: "p/p.go:Add:ARITHMETIC_BASE#1", Site: add, Operator: mutation.ArithmeticBase, To: token.SUB, Status: mutation.Lived, Engine: mutation.EngineSchemata,
+		{StableID: "p/p.go:Add:ARITHMETIC_BASE#1", Site: add, Operator: mutation.ArithmeticBase, Edits: swap(add, token.SUB), Status: mutation.Lived, Engine: mutation.EngineSchemata,
 			TestsRun: []string{"TestAdd"}, Gap: mutation.GapPropagation, Hint: "TestAdd changed this value and passed", InfectedBy: []string{"TestAdd"}},
-		{StableID: "p/p.go:Less:CONDITIONALS_BOUNDARY#1", Site: less, Operator: mutation.ConditionalsBoundary, To: token.LEQ, Status: mutation.Lived, Engine: mutation.EngineSchemata,
+		{StableID: "p/p.go:Less:CONDITIONALS_BOUNDARY#1", Site: less, Operator: mutation.ConditionalsBoundary, Edits: swap(less, token.LEQ), Status: mutation.Lived, Engine: mutation.EngineSchemata,
 			TestsRun: []string{"TestLess"}, Gap: mutation.GapInput, Hint: "no test runs this with `a` equal to `b`"},
-		{StableID: "p/p.go:Less:CONDITIONALS_NEGATION#1", Site: less, Operator: mutation.ConditionalsNegation, To: token.GEQ, Status: mutation.Lived, Engine: mutation.EngineClassic,
+		{StableID: "p/p.go:Less:CONDITIONALS_NEGATION#1", Site: less, Operator: mutation.ConditionalsNegation, Edits: swap(less, token.GEQ), Status: mutation.Lived, Engine: mutation.EngineClassic,
 			TestsRun: []string{"TestLess"}, Gap: mutation.GapUnknown, Hint: "the classic engine judged it"},
-		{StableID: "p/p.go:Add:INVERT_NEGATIVES#1", Site: add, Operator: mutation.InvertNegatives, To: token.ADD, Status: mutation.Killed, Engine: mutation.EngineSchemata, KilledBy: "TestAdd"},
+		{StableID: "p/p.go:Add:INVERT_NEGATIVES#1", Site: add, Operator: mutation.InvertNegatives, Edits: swap(add, token.ADD), Status: mutation.Killed, Engine: mutation.EngineSchemata, KilledBy: "TestAdd"},
 	}
 	return &engine.Report{Mutants: mutants, Reached: map[string][]string{}}
 }
