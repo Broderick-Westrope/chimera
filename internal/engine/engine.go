@@ -234,7 +234,10 @@ type pkgRun struct {
 	// noProbes leaves the classic sites' probes out of the rewrite, once
 	// they broke the build or a test in a way the type checker missed.
 	noProbes bool
-	overlay  map[string][]byte
+	// probesCleared records that a test failure already tried the
+	// package without probes, so it isn't tried for every failing test.
+	probesCleared bool
+	overlay       map[string][]byte
 	// bin judges mutants; traceBin is the same rewrite with the runtime
 	// that records trace facts.
 	bin      string
@@ -628,7 +631,7 @@ func (e *engine) buildPackage(ctx context.Context, pr *pkgRun, name string) erro
 	if !errors.As(err, &buildErr) {
 		return err
 	}
-	if !pr.noProbes {
+	if !pr.noProbes && len(pr.fallback) > 0 {
 		// Probes are the cheapest suspect: without them the classic sites
 		// are judged with the whole suite, but every site keeps its form.
 		pr.noProbes = true
@@ -639,6 +642,8 @@ func (e *engine) buildPackage(ctx context.Context, pr *pkgRun, name string) erro
 		if !errors.As(err, &buildErr) {
 			return err
 		}
+		// Probes weren't it; the bisection below finds the sites.
+		pr.noProbes = false
 	}
 	// The type checker missed something the compiler rejects. Find the
 	// sites responsible by rebuilding without halves of them.

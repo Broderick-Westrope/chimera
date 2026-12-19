@@ -248,30 +248,33 @@ func (e *engine) readTraceOf(pr *pkgRun, what, path string) ([]int, map[int]test
 	return ids, facts
 }
 
-// triageFailures decides what a test that failed in the trace means. A
-// flake is re-traced. A test that also fails without the rewrite stops the
-// run (or is dropped with --skip-failing-tests). A test the rewrite broke
-// has its culprit sites found and sent to the classic engine.
 // retraceWithoutProbes rebuilds a package whose rewrite breaks test without
-// the classic sites' probes, and reports whether that fixed it. It keeps
-// the probes when it didn't.
-func (e *engine) retraceWithoutProbes(ctx context.Context, pr *pkgRun, test string, i int) bool {
-	if len(pr.fallback) == 0 {
-		return false
+// the classic sites' probes, and reports whether that fixed it. It puts the
+// probes back when it didn't, and tries once per package.
+func (e *engine) retraceWithoutProbes(ctx context.Context, pr *pkgRun, test string, i int) (bool, error) {
+	if len(pr.fallback) == 0 || pr.probesCleared {
+		return false, nil
 	}
+	pr.probesCleared = true
 	pr.noProbes = true
 	if _, err := e.rebuild(ctx, pr, nil); err == nil {
 		if tr := e.traceTest(ctx, pr, test, 4_000_000+i); tr.res.Passed {
 			e.warn("%s: probes made %s fail, so its classic mutants are judged with the whole suite", pr.pkg.Path, test)
 			e.recordTrace(pr, test, tr)
-			return true
+			return true, nil
 		}
 	}
 	pr.noProbes = false
-	_, _ = e.rebuild(ctx, pr, nil)
-	return false
+	if _, err := e.rebuild(ctx, pr, nil); err != nil {
+		return false, fmt.Errorf("rebuild %s with its probes again: %w", pr.pkg.Path, err)
+	}
+	return false, nil
 }
 
+// triageFailures decides what a test that failed in the trace means. A
+// flake is re-traced. A test that also fails without the rewrite stops the
+// run (or is dropped with --skip-failing-tests). A test the rewrite broke
+// has its culprit sites found and sent to the classic engine.
 func (e *engine) triageFailures(ctx context.Context, pr *pkgRun) error {
 	failed := pr.failed
 	pr.failed = nil
@@ -299,8 +302,14 @@ func (e *engine) triageFailures(ctx context.Context, pr *pkgRun) error {
 				pr.pkg.Path, test, tail(orig.Output, 40))
 		}
 
-		if !pr.noProbes && e.retraceWithoutProbes(ctx, pr, test, i) {
-			continue
+		if !pr.noProbes {
+			fixed, err := e.retraceWithoutProbes(ctx, pr, test, i)
+			if err != nil {
+				return err
+			}
+			if fixed {
+				continue
+			}
 		}
 		reached := map[int]bool{}
 		for _, id := range tr.ids {

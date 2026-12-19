@@ -175,9 +175,17 @@ func Sub(a, b int) int { return a - b }
 `
 	test := `package p
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestAdd(t *testing.T) { _ = Add(1, 2) }
+
+func TestCleared(t *testing.T) {
+	os.Clearenv()
+	_ = Add(1, 2)
+}
 `
 	prog, sites := loadSource(t, src, mutation.ArithmeticBase)
 	pkg := prog.Packages[0]
@@ -209,18 +217,18 @@ func TestAdd(t *testing.T) { _ = Add(1, 2) }
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	for _, tc := range []struct {
-		fn      string
-		reached bool
-	}{{"Add", true}, {"Sub", false}} {
-		reached := filepath.Join(tmp, "reached-"+tc.fn)
-		run := exec.Command(bin, "-test.run=TestAdd")
+		fn, test string
+		reached  bool
+	}{{"Add", "TestAdd", true}, {"Sub", "TestAdd", false}, {"Add", "TestCleared", true}} {
+		reached := filepath.Join(tmp, "reached-"+tc.fn+tc.test)
+		run := exec.Command(bin, "-test.run="+tc.test)
 		run.Dir = pkg.Dir
 		run.Env = append(os.Environ(), fmt.Sprintf("CHIMERA_MUTANT=%d", siteIn(t, sites, tc.fn).Mutants[0].ID), "CHIMERA_REACHED="+reached)
 		// The mutant may make the test fail; only the file matters.
 		_ = run.Run()
 		_, err := os.Stat(reached)
 		if got := err == nil; got != tc.reached {
-			t.Errorf("mutant in %s: reached file exists %v, want %v", tc.fn, got, tc.reached)
+			t.Errorf("mutant in %s under %s: reached file exists %v, want %v", tc.fn, tc.test, got, tc.reached)
 		}
 	}
 }

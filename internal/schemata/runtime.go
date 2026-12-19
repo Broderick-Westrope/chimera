@@ -124,7 +124,9 @@ func _chimeraMark(id int) {
 
 func _chimeraHitActive() {
 	if _chimeraReachedPath != "" && _chimeraatomic.SwapUint32(&_chimeraReachedOnce, 1) == 0 {
-		if f := _chimeraOpen("CHIMERA_REACHED"); f != nil {
+		// The path was read at start: a test may clear the environment.
+		f, err := _chimeraos.OpenFile(_chimeraReachedPath, _chimeraos.O_WRONLY|_chimeraos.O_APPEND|_chimeraos.O_CREATE, 0o644)
+		if err == nil {
 			_, _ = f.Write([]byte{'1', '\n'})
 			_ = f.Close()
 		}
