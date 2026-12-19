@@ -313,6 +313,20 @@ func TestTokenSwapIsOneEdit(t *testing.T) {
 	}
 }
 
+// TestARegroupingSwapKeepsTheSyntaxTree checks that the classic source of
+// a swap to an operator that binds differently keeps the node's operands
+// grouped as parsed, as the schemata judges it.
+func TestARegroupingSwapKeepsTheSyntaxTree(t *testing.T) {
+	src := "package p\n\nfunc Join(a, b, c int) int {\n\treturn a | b | c\n}\n"
+	m := findAll(t, src)["p/p.go:Join:INVERT_BITWISE#1"]
+	if m == nil {
+		t.Fatal("no mutant")
+	}
+	if got, want := string(m.MutatedSource()), strings.Replace(src, "a | b | c", "((a | b) & (c))", 1); got != want {
+		t.Errorf("mutated source: got %q, want %q", got, want)
+	}
+}
+
 func TestDefaultOperatorsAreGremlins(t *testing.T) {
 	want := []string{
 		"ARITHMETIC_BASE", "CONDITIONALS_BOUNDARY", "CONDITIONALS_NEGATION",

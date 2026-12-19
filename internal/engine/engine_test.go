@@ -92,6 +92,8 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		"calc/calc.go:Forever:INVERT_LOOPCTRL#1":        mutation.NotViable,
 		"calc/calc.go:Fused:ARITHMETIC_BASE#1":          mutation.Killed,
 		"calc/calc.go:Labelled:INVERT_LOOPCTRL#1":       mutation.Killed,
+		"calc/calc.go:Join:INVERT_BITWISE#1":            mutation.Killed,
+		"calc/calc.go:Join:INVERT_BITWISE#2":            mutation.Killed,
 
 		// The classic engine judges constants with the tests their probes
 		// saw reach them, and Limit, which only a test reads, with every

@@ -251,10 +251,53 @@ func (m *Mutant) lines() (int, int) {
 // MutatedSource is the file's source with only this mutant's edits made,
 // which is what the classic engine compiles.
 func (m *Mutant) MutatedSource() []byte {
+	edits, pad := m.ClassicEdits()
+	return applyEdits(m.Site.File.Src, edits, 0, len(m.Site.File.Src), pad)
+}
+
+// ClassicEdits are the edits MutatedSource makes, and the padding to put
+// around each one's text.
+func (m *Mutant) ClassicEdits() ([]Edit, string) {
+	if edits, ok := m.regrouped(); ok {
+		return edits, ""
+	}
 	// Spaces keep an edit from fusing with its neighbours: b+-1 with +
 	// replaced must read b - -1, not b--1.
-	return applyEdits(m.Site.File.Src, m.Edits, 0, len(m.Site.File.Src), " ")
+	return m.Edits, " "
 }
+
+// regrouped rewrites a binary mutant whose new operator binds differently
+// from the old one as the whole expression with its operands in
+// parentheses. Swapping only the token would let Go regroup the operands:
+// a|b|c with the second | made & reads a|(b&c), where the mutant, as the
+// schemata judges it and as gremlins defines it on the syntax tree, is
+// (a|b)&c.
+func (m *Mutant) regrouped() ([]Edit, bool) {
+	n, ok := m.Site.Node.(*ast.BinaryExpr)
+	if !ok || len(m.Edits) != 1 {
+		return nil, false
+	}
+	to, known := binaryTokens[m.Edits[0].Text]
+	if !known || to.Precedence() == n.Op.Precedence() {
+		return nil, false
+	}
+	f := m.Site.File
+	off := func(p token.Pos) int { return f.Pkg.Fset.Position(p).Offset }
+	text := "((" + string(f.Src[off(n.X.Pos()):off(n.X.End())]) + ") " + to.String() +
+		" (" + string(f.Src[off(n.Y.Pos()):off(n.Y.End())]) + "))"
+	return []Edit{{Start: off(n.Pos()), End: off(n.End()), Text: text}}, true
+}
+
+// binaryTokens maps a binary operator's text to its token.
+var binaryTokens = func() map[string]token.Token {
+	out := map[string]token.Token{}
+	for t := token.ADD; t <= token.GEQ; t++ {
+		if t.IsOperator() && t.Precedence() > 0 {
+			out[t.String()] = t
+		}
+	}
+	return out
+}()
 
 func applyEdits(src []byte, edits []Edit, lo, hi int, pad string) []byte {
 	out := make([]byte, 0, hi-lo+4*len(edits))

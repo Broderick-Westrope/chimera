@@ -227,3 +227,7 @@ outer:
 	}
 	return found
 }
+
+// Join ORs three flags; swapping its second | for & must keep (a|b)&c,
+// not let Go regroup it as a|(b&c).
+func Join(a, b, c int) int { return a | b | c }
