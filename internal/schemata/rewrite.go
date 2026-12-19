@@ -74,29 +74,48 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 		}
 	}
 
+	probing := true
 	for range maxRounds {
+		var probes map[*mutation.File][]probe
+		probed := 0
+		if probing {
+			probes, probed = fallbackProbes(pkg, res.Fallback)
+		}
 		files := map[*mutation.File]*rendered{}
 		for s := range active {
 			files[s.File] = nil
+		}
+		for f := range probes {
+			files[f] = nil
 		}
 		if len(files) == 0 {
 			return res, nil
 		}
 		for f := range files {
-			r := render(f, sitesOf(f, active), res.Fallback)
+			r := render(f, sitesOf(f, active), res.Fallback, probes[f])
 			for s := range r.dropped {
 				delete(active, s)
 			}
 			files[f] = r
 		}
 		runtime := runtimeSource(pkg.Name, maxID, true)
-		blamed, err := typeCheck(prog, pkg, files, runtime)
+		blamed, unblamed, err := typeCheck(prog, pkg, files, runtime)
 		if err != nil {
 			return nil, err
 		}
+		if unblamed && probing {
+			// An error no site explains can only be a probe's; judge the
+			// fallbacks with the whole suite rather than lose the rewrite.
+			probing = false
+			continue
+		}
 		if len(blamed) == 0 {
+			if _, now := fallbackProbes(pkg, res.Fallback); probing && now != probed {
+				// Rendering dropped sites after their probes were placed.
+				continue
+			}
 			for f, r := range files {
-				if len(r.spans) == 0 {
+				if len(r.spans) == 0 && r.probes == 0 {
 					continue
 				}
 				res.Overlay[f.Path] = r.src
@@ -121,6 +140,30 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 		}
 	}
 	return nil, fmt.Errorf("rewrite %s: type errors persisted after %d rounds", pkg.Path, maxRounds)
+}
+
+// fallbackProbes places the probes of every site of pkg the rewrite left
+// to the classic engine, by file, and says how many sites they are for.
+// A file that already uses the prefix gets none.
+func fallbackProbes(pkg *mutation.Package, fallback map[*mutation.Site]string) (map[*mutation.File][]probe, int) {
+	sites := slices.SortedFunc(maps.Keys(fallback), func(a, b *mutation.Site) int {
+		return int(a.OpPos - b.OpPos)
+	})
+	out := map[*mutation.File][]probe{}
+	n := 0
+	for _, s := range sites {
+		if s.File.Pkg != pkg || !hasRunnable(s) {
+			continue
+		}
+		n++
+		for _, p := range probesFor(pkg, s, runnableIDs(s)) {
+			if bytes.Contains(p.file.Src, []byte(Prefix)) {
+				continue
+			}
+			out[p.file] = append(out[p.file], p)
+		}
+	}
+	return out, n
 }
 
 func hasRunnable(s *mutation.Site) bool {
@@ -152,6 +195,8 @@ type rendered struct {
 	forms map[*mutation.Site]string
 	// dropped are sites render couldn't express at all.
 	dropped map[*mutation.Site]bool
+	// probes counts the probes inserted.
+	probes int
 }
 
 type span struct {
@@ -160,9 +205,11 @@ type span struct {
 	// insert is the text of a zero-width span, which adds text at start
 	// rather than rewriting a node.
 	insert string
+	// probe marks a probe's insertion, which belongs to no rewrite.
+	probe bool
 }
 
-func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Site]string) *rendered {
+func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Site]string, probes []probe) *rendered {
 	tf := f.Pkg.Fset.File(f.AST.Pos())
 	r := &rendered{
 		file:    f,
@@ -177,6 +224,15 @@ func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Sit
 			continue
 		}
 		spans = append(spans, span{site: s, start: tf.Offset(s.Node.Pos()), end: tf.Offset(s.Node.End())})
+	}
+	var inits []int
+	for _, p := range probes {
+		r.probes++
+		if p.offset < 0 {
+			inits = append(inits, p.ids...)
+			continue
+		}
+		spans = append(spans, span{start: p.offset, end: p.offset, insert: probeText(p.ids), probe: true})
 	}
 	// An insertion comes before a node that starts where it does, so it
 	// isn't taken for one of the node's children, and of two sites on the
@@ -196,6 +252,12 @@ func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Sit
 		if a.end != b.end {
 			return a.end > b.end
 		}
+		if a.probe != b.probe {
+			return a.probe
+		}
+		if a.probe {
+			return a.insert < b.insert
+		}
 		aWraps := a.site.Kind == mutation.KindNilError
 		bWraps := b.site.Kind == mutation.KindNilError
 		if aWraps != bWraps {
@@ -205,6 +267,9 @@ func render(f *mutation.File, sites []*mutation.Site, fallback map[*mutation.Sit
 	})
 	e := &emitter{f: f, tf: tf, r: r, fallback: fallback}
 	e.emitRange(0, len(f.Src), spans)
+	if len(inits) > 0 {
+		e.out.WriteString(initText(inits))
+	}
 	r.src = []byte(e.out.String())
 	return r
 }
@@ -226,6 +291,13 @@ func (e *emitter) emitRange(lo, hi int, spans []span) {
 	pos := lo
 	for i := 0; i < len(spans); {
 		s := spans[i]
+		if s.probe {
+			e.out.Write(e.f.Src[pos:s.start])
+			e.out.WriteString(s.insert)
+			pos = s.start
+			i++
+			continue
+		}
 		j := i + 1
 		for j < len(spans) && spans[j].end <= s.end && spans[j].start < s.end {
 			j++
@@ -408,7 +480,19 @@ func (e *emitter) emitSite(s span, children []span) (string, bool) {
 		id := ids(site, to)[0]
 		if site.Simple {
 			if !plainOperand(n.X) {
-				return "an inc/dec of a complex operand where only a simple statement is allowed", false
+				// x op= y evaluates x once, as x++ does, and the step's
+				// sign is a run-time value, so an unsigned type wraps.
+				t, ok := e.typeName(e.f.Pkg.Info.TypeOf(n.X))
+				if !ok {
+					return "an inc/dec of a complex operand whose type can't be named in this file", false
+				}
+				sign := 1
+				if n.Tok == token.DEC {
+					sign = -1
+				}
+				e.node(n.X, children)
+				fmt.Fprintf(&e.out, " += %sStep[%s](%d, %d)", Prefix, t, id, sign)
+				return "stmt-step", true
 			}
 			name := "Inc"
 			if n.Tok == token.DEC {
@@ -737,8 +821,8 @@ func (e *emitter) typeName(t types.Type) (string, bool) {
 }
 
 // typeCheck checks the package with the rewritten files and returns the
-// sites the errors blame.
-func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutation.File]*rendered, runtime []byte) (map[*mutation.Site]string, error) {
+// sites the errors blame, and whether some error blamed no site.
+func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutation.File]*rendered, runtime []byte) (map[*mutation.Site]string, bool, error) {
 	byPath := map[string]*rendered{}
 	for f, r := range files {
 		byPath[f.Path] = r
@@ -749,14 +833,15 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 	for _, path := range pkg.SyntaxPaths {
 		src, err := sourceFor(path, byPath)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		f, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
 		if err != nil {
 			if r := byPath[path]; r != nil {
-				return blameAll(r, "the rewrite does not parse: "+err.Error()), nil
+				blamed := blameAll(r, "the rewrite does not parse: "+err.Error())
+				return blamed, len(blamed) == 0, nil
 			}
-			return nil, fmt.Errorf("parse %s: %w", path, err)
+			return nil, false, fmt.Errorf("parse %s: %w", path, err)
 		}
 		syntax = append(syntax, f)
 		astByPath[path] = f
@@ -764,7 +849,7 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 	runtimePath := filepath.Join(pkg.Dir, RuntimeFileName)
 	rf, err := parser.ParseFile(fset, runtimePath, runtime, parser.SkipObjectResolution)
 	if err != nil {
-		return nil, fmt.Errorf("parse the runtime: %w", err)
+		return nil, false, fmt.Errorf("parse the runtime: %w", err)
 	}
 	syntax = append(syntax, rf)
 
@@ -781,21 +866,25 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 	_, _ = conf.Check(pkg.Path, fset, syntax, nil)
 
 	blamed := map[*mutation.Site]string{}
+	unblamed := false
 	for _, te := range errs {
 		// Unadjusted, so the rewrite's own line directives don't move it.
 		pos := fset.PositionFor(te.Pos, false)
 		r := byPath[pos.Filename]
 		if r == nil {
 			if pos.Filename == runtimePath {
-				return nil, fmt.Errorf("the runtime does not type-check in %s: %s", pkg.Path, te.Msg)
+				return nil, false, fmt.Errorf("the runtime does not type-check in %s: %s", pkg.Path, te.Msg)
 			}
 			// An error in an untouched file means the package's code reacts
 			// to something the rewrite changed; give up on the package.
+			n := 0
 			for _, r := range files {
 				for s, reason := range blameAll(r, "the rewrite broke "+pos.String()+": "+te.Msg) {
 					blamed[s] = reason
+					n++
 				}
 			}
+			unblamed = unblamed || n == 0
 			continue
 		}
 		site := innermost(r, pos.Offset)
@@ -803,11 +892,13 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 			blamed[site] = "the rewrite does not type-check: " + te.Msg
 			continue
 		}
-		for _, s := range enclosingFuncSites(r, astByPath[pos.Filename], fset, te) {
+		inside := enclosingFuncSites(r, astByPath[pos.Filename], fset, te)
+		for _, s := range inside {
 			blamed[s] = "the rewrite does not type-check in this function: " + te.Msg
 		}
+		unblamed = unblamed || len(inside) == 0
 	}
-	return blamed, nil
+	return blamed, unblamed, nil
 }
 
 func sourceFor(path string, byPath map[string]*rendered) ([]byte, error) {

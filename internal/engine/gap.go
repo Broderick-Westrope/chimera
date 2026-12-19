@@ -370,7 +370,7 @@ func alwaysInfects(m *mutation.Mutant) bool {
 	switch {
 	case m.Form == "branch", m.Operator == mutation.ZeroBody, m.Operator == mutation.RemoveDefer:
 		return true
-	case m.Form == "stmt-if" && m.Site.Kind == mutation.KindIncDec:
+	case (m.Form == "stmt-if" || m.Form == "stmt-step") && m.Site.Kind == mutation.KindIncDec:
 		x := m.Site.Node.(*ast.IncDecStmt).X
 		return mutation.Classify(m.Site.File.Pkg.Info.TypeOf(x)).Integer
 	}

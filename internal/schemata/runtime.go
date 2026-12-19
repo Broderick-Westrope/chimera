@@ -618,6 +618,21 @@ func _chimeraPos[T _chimeraNumber](id int, x T) T {
 	return x
 }
 
+func _chimeraStep[T _chimeraNumber](id, sign int) T {
+	one := T(1)
+	if h := _chimeraHit1(id); h != 0 {
+		if h == 1 {
+			sign = -sign
+		} else {
+			_chimeraRecNum(id, one, -one)
+		}
+	}
+	if sign < 0 {
+		return -one
+	}
+	return one
+}
+
 func _chimeraInc[T _chimeraNumber](id int, x T) T {
 	if h := _chimeraHit1(id); h != 0 {
 		if h == 1 {
@@ -990,6 +1005,17 @@ func _chimeraPos[T _chimeraNumber](id int, x T) T {
 		return -x
 	}
 	return x
+}
+
+func _chimeraStep[T _chimeraNumber](id, sign int) T {
+	one := T(1)
+	if _chimeraHit1(id) == 1 {
+		sign = -sign
+	}
+	if sign < 0 {
+		return -one
+	}
+	return one
 }
 
 func _chimeraInc[T _chimeraNumber](id int, x T) T {

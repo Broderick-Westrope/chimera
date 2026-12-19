@@ -43,7 +43,7 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		if m.Status == mutation.Flaky {
 			t.Errorf("%s is FLAKY: %s", m.StableID, m.Reason)
 		}
-		expectedClassic := (m.Site.Func == "Ratio" && m.Operator == mutation.ArithmeticBase) || (m.Site.Func == "Forever" && m.Operator == mutation.InvertLoopCtrl)
+		expectedClassic := m.Site.ClassicOnly != "" || (m.Site.Func == "Forever" && m.Operator == mutation.InvertLoopCtrl)
 		if (m.Engine == mutation.EngineClassic) != expectedClassic {
 			t.Errorf("%s: engine %s (%s)", m.StableID, m.Engine, m.Reason)
 		}
@@ -57,7 +57,7 @@ func TestFixtureEnginesAgree(t *testing.T) {
 			forms[m.Operator.String()+"/"+m.Form] = struct{}{}
 		}
 	}
-	for _, form := range []string{"NIL_ERROR/nil-error", "ZERO_BODY/zero-body", "REMOVE_DEFER/remove-defer"} {
+	for _, form := range []string{"NIL_ERROR/nil-error", "ZERO_BODY/zero-body", "REMOVE_DEFER/remove-defer", "INCREMENT_DECREMENT/stmt-step"} {
 		if _, ok := forms[form]; !ok {
 			t.Errorf("no schemata mutant uses the form %s", form)
 		}
@@ -92,6 +92,17 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		"calc/calc.go:Forever:INVERT_LOOPCTRL#1":        mutation.NotViable,
 		"calc/calc.go:Fused:ARITHMETIC_BASE#1":          mutation.Killed,
 		"calc/calc.go:Labelled:INVERT_LOOPCTRL#1":       mutation.Killed,
+
+		// The classic engine judges constants with the tests their probes
+		// saw reach them, and Limit, which only a test reads, with every
+		// test.
+		"consts/consts.go:Wait:ARITHMETIC_BASE#1":                  mutation.Killed,
+		"consts/consts.go:Double:ARITHMETIC_BASE#1":                mutation.Killed,
+		"consts/consts.go:A:INVERT_BITWISE#1":                      mutation.Killed,
+		"consts/consts.go:Limit:ARITHMETIC_BASE#1":                 mutation.Killed,
+		"consts/consts.go:Ratio:ARITHMETIC_BASE#1":                 mutation.Killed,
+		"consts/consts.go:Counter.Release:INCREMENT_DECREMENT#1":   mutation.Killed,
+		"consts/consts.go:Counter.Release:CONDITIONALS_NEGATION#1": mutation.Killed,
 
 		"gooperators/nilerr.go:Parse:NIL_ERROR#1":         mutation.Killed,
 		"gooperators/nilerr.go:Atoi:NIL_ERROR#1":          mutation.Lived,

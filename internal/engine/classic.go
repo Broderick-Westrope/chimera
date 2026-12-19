@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Broderick-Westrope/chimera/internal/gotest"
 	"github.com/Broderick-Westrope/chimera/internal/mutation"
+	"github.com/Broderick-Westrope/chimera/internal/schemata"
 )
 
 // classicCompileAllowance is added to a classic run's budget, since every
@@ -65,13 +67,157 @@ func (e *engine) classic(ctx context.Context) {
 	for _, j := range jobs {
 		fns = append(fns, func() {
 			start := time.Now()
-			// nil runs every test; a restricted package runs only its
-			// judging tests.
-			j.m.Status = e.classicJudge(ctx, j.pr, j.m, j.pr.judgeTests)
+			j.m.Status = e.classicStaged(ctx, j.pr, j.m)
 			j.m.Duration = time.Since(start)
 		})
 	}
 	parallel(ctx, max(1, e.cfg.Workers/2), fns)
+}
+
+// classicStaged judges a classic mutant with its own build of the package.
+// It runs the tests the mutant's probes saw reach it first, in the
+// schemata engine's stages and with its confirmations, since most mutants
+// die to one of those in seconds. If none kills it, it runs every test,
+// so a verdict other than a kill or timeout is what rebuilding and running
+// the whole suite gives.
+func (e *engine) classicStaged(ctx context.Context, pr *pkgRun, m *mutation.Mutant) mutation.Status {
+	dir := filepath.Join(e.tmp, "classic-"+strconv.FormatInt(runCounter.Add(1), 10))
+	defer os.RemoveAll(dir)
+	bin, status, ok := e.buildClassic(ctx, pr, m, dir)
+	if !ok {
+		return status
+	}
+	m.TestsRun = nil
+	if tests := e.order(pr, pr.reach[m.ID]); len(tests) > 0 {
+		at := attempt{multiplier: 1, bin: bin}
+	stages:
+		for _, stage := range stagesOf(tests) {
+			m.TestsRun = append(m.TestsRun, stage...)
+			out := e.judgeStage(ctx, pr, m.ID, stage, at)
+			if out.kind == stageRetry {
+				out = e.judgeStage(ctx, pr, m.ID, stage, out.retry)
+			}
+			switch out.kind {
+			case stagePassed:
+				continue
+			case stageKilled:
+				m.KilledBy = out.killedBy
+				pr.mu.Lock()
+				pr.kills[out.killedBy]++
+				pr.mu.Unlock()
+				return mutation.Killed
+			case stageTimedOut:
+				m.Reason = out.reason
+				return mutation.TimedOut
+			default:
+				// A failure the probes can't vouch for, or tests that
+				// couldn't run: let the whole suite decide.
+				break stages
+			}
+		}
+	}
+	return e.classicWhole(ctx, pr, m, bin)
+}
+
+// buildClassic compiles the package's tests with the mutant applied and
+// its probes in. Probes that keep the build from compiling are dropped
+// rather than blamed on the mutant. It returns the mutant's status when
+// there is nothing to run.
+func (e *engine) buildClassic(ctx context.Context, pr *pkgRun, m *mutation.Mutant, dir string) (string, mutation.Status, bool) {
+	env := e.goEnv
+	if e.buildCache != nil {
+		env = e.buildCache.under(filepath.Join(dir, "gocache")).env()
+	}
+	bin := filepath.Join(dir, "mutant.test")
+	build := func(name string, files map[string][]byte) error {
+		overlay, err := gotest.WriteOverlay(filepath.Join(dir, name), files)
+		if err != nil {
+			return err
+		}
+		_, err = gotest.BuildTest(ctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags, env)
+		return err
+	}
+	probed := schemata.ClassicOverlay(pr.pkg, m, e.maxID)
+	err := build("probed", probed)
+	var buildErr *gotest.BuildError
+	if errors.As(err, &buildErr) && len(probed) > 1 {
+		err = build("plain", map[string][]byte{m.Site.File.Path: m.MutatedSource()})
+	}
+	if errors.As(err, &buildErr) {
+		// A build that fails without a compile error is the machine, not
+		// the mutant, so try once more.
+		if status, _ := buildFailure(buildErr.Output); status != mutation.NotViable {
+			err = build("plain-again", map[string][]byte{m.Site.File.Path: m.MutatedSource()})
+		}
+	}
+	if errors.As(err, &buildErr) {
+		status, reason := buildFailure(buildErr.Output)
+		m.Reason = reason
+		return "", status, false
+	}
+	if err != nil {
+		m.Reason = err.Error()
+		return "", mutation.Flaky, false
+	}
+	// As for the schemata binary, so the OS's first-run scan of a new
+	// binary isn't counted against the mutant's budget.
+	_, _ = gotest.ListTests(ctx, bin, pr.pkg.Dir)
+	return bin, 0, true
+}
+
+// classicWhole runs every judging test against a classic mutant's build.
+func (e *engine) classicWhole(ctx context.Context, pr *pkgRun, m *mutation.Mutant, bin string) mutation.Status {
+	tests := pr.tests
+	if pr.restricted {
+		tests = pr.judgeTests
+	}
+	budget := e.budget(pr, tests, 1)
+	args := []string{"-test.count=1", "-test.failfast", "-test.paniconexit0", "-test.timeout=" + (budget + 30*time.Second).String()}
+	if pr.restricted {
+		args = append(args, "-test.run="+gotest.RunPattern(tests))
+	}
+	env := append([]string{schemata.EnvMutant + "=" + strconv.Itoa(m.ID)}, e.procEnv...)
+	run := func() gotest.Result {
+		return gotest.Exec(ctx, pr.pkg.Dir, budget, env, bin, args...)
+	}
+	m.TestsRun = slices.Clone(tests)
+	res := run()
+	switch {
+	case res.Err != nil:
+		m.Reason = res.Err.Error()
+		return mutation.Flaky
+	case res.Passed:
+		return mutation.Lived
+	case res.TimedOut:
+		rule := "the classic engine doesn't retry a timeout"
+		switch {
+		case res.Spinning:
+			rule = "spinning, so it used most of its time on the CPU; " + rule
+		case res.Hung:
+			rule = "it used almost no CPU; " + rule
+		}
+		m.Reason = timeoutReason(res, rule)
+		return mutation.TimedOut
+	}
+	if !failedATest(res) {
+		m.Reason = "the tests failed without a test failing: " + tail(res.Output, 5)
+		return mutation.Flaky
+	}
+	// The cheap confirmation: the first failing test fails again alone
+	// and passes alone with no mutant on.
+	if killer := res.FirstFail; killer != "" && slices.Contains(tests, killer) {
+		alone := e.runStage(ctx, pr, m.ID, []string{killer}, attempt{multiplier: 1, bin: bin})
+		if !alone.res.Passed && !alone.res.TimedOut && alone.res.Err == nil && e.baseline(ctx, pr, []string{killer}) {
+			m.KilledBy = killer
+			return mutation.Killed
+		}
+	}
+	m.KilledBy = res.FirstFail
+	if again := run(); again.Passed {
+		m.Reason = "the classic engine's kill did not repeat"
+		return mutation.Flaky
+	}
+	return mutation.Killed
 }
 
 // confirm runs each surviving mutant's Config.ConfirmedBy test alone against
