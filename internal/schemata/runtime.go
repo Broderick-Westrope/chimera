@@ -80,7 +80,9 @@ var _chimeraTrace = _chimeraOpen("CHIMERA_TRACE")
 
 var _chimeraTracing = _chimeraTrace != nil
 
-var _chimeraReached = _chimeraOpen("CHIMERA_REACHED")
+// _chimeraReachedPath is opened only when the active mutant is first
+// reached, so the file's existence is what says the run reached it.
+var _chimeraReachedPath = _chimeraos.Getenv("CHIMERA_REACHED")
 
 var _chimeraSeen [WORDS]uint32
 
@@ -121,8 +123,11 @@ func _chimeraMark(id int) {
 }
 
 func _chimeraHitActive() {
-	if _chimeraReached != nil && _chimeraatomic.SwapUint32(&_chimeraReachedOnce, 1) == 0 {
-		_, _ = _chimeraReached.Write([]byte{'1', '\n'})
+	if _chimeraReachedPath != "" && _chimeraatomic.SwapUint32(&_chimeraReachedOnce, 1) == 0 {
+		if f := _chimeraOpen("CHIMERA_REACHED"); f != nil {
+			_, _ = f.Write([]byte{'1', '\n'})
+			_ = f.Close()
+		}
 	}
 }
 

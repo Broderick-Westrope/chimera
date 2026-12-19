@@ -83,13 +83,13 @@ func (e *engine) classic(ctx context.Context) {
 func (e *engine) classicStaged(ctx context.Context, pr *pkgRun, m *mutation.Mutant) mutation.Status {
 	dir := filepath.Join(e.tmp, "classic-"+strconv.FormatInt(runCounter.Add(1), 10))
 	defer os.RemoveAll(dir)
-	bin, status, ok := e.buildClassic(ctx, pr, m, dir)
-	if !ok {
-		return status
+	b := e.buildClassic(ctx, pr, m, dir)
+	if b.bin == "" {
+		return b.status
 	}
 	m.TestsRun = nil
-	if tests := e.order(pr, pr.reach[m.ID]); len(tests) > 0 {
-		at := attempt{multiplier: 1, bin: bin}
+	if tests := e.order(pr, pr.reach[m.ID]); b.probed && len(tests) > 0 {
+		at := attempt{multiplier: 1, bin: b.bin}
 	stages:
 		for _, stage := range stagesOf(tests) {
 			m.TestsRun = append(m.TestsRun, stage...)
@@ -116,14 +116,27 @@ func (e *engine) classicStaged(ctx context.Context, pr *pkgRun, m *mutation.Muta
 			}
 		}
 	}
-	return e.classicWhole(ctx, pr, m, bin)
+	return e.classicWhole(ctx, pr, m, b.bin)
 }
+
+// classicBuild is a classic mutant's test binary, or why there is none.
+type classicBuild struct {
+	// bin is empty when there is nothing to run, with the mutant's
+	// status in status.
+	bin    string
+	status mutation.Status
+	// probed is true when the binary reports reaching the mutant.
+	probed bool
+}
+
+// classicBuildTimeout bounds a classic build, which shouldn't take longer
+// than any other build of the package.
+const classicBuildTimeout = 10 * time.Minute
 
 // buildClassic compiles the package's tests with the mutant applied and
 // its probes in. Probes that keep the build from compiling are dropped
-// rather than blamed on the mutant. It returns the mutant's status when
-// there is nothing to run.
-func (e *engine) buildClassic(ctx context.Context, pr *pkgRun, m *mutation.Mutant, dir string) (string, mutation.Status, bool) {
+// rather than blamed on the mutant.
+func (e *engine) buildClassic(ctx context.Context, pr *pkgRun, m *mutation.Mutant, dir string) classicBuild {
 	env := e.goEnv
 	if e.buildCache != nil {
 		env = e.buildCache.under(filepath.Join(dir, "gocache")).env()
@@ -134,36 +147,50 @@ func (e *engine) buildClassic(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 		if err != nil {
 			return err
 		}
-		_, err = gotest.BuildTest(ctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags, env)
+		bctx, cancel := context.WithTimeout(ctx, classicBuildTimeout)
+		defer cancel()
+		_, err = gotest.BuildTest(bctx, pr.pkg.Dir, overlay, bin, e.cfg.Tags, env)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return &gotest.BuildError{Pkg: pr.pkg.Dir, Output: "the build took longer than " + classicBuildTimeout.String()}
+		}
 		return err
 	}
-	probed := schemata.ClassicOverlay(pr.pkg, m, e.maxID)
-	err := build("probed", probed)
+	plain := map[string][]byte{m.Site.File.Path: m.MutatedSource()}
+	files, probed := plain, false
+	if !pr.noProbes {
+		files, probed = schemata.ClassicOverlay(pr.pkg, m, e.maxID)
+	}
+	err := build("first", files)
 	var buildErr *gotest.BuildError
-	if errors.As(err, &buildErr) && len(probed) > 1 {
-		err = build("plain", map[string][]byte{m.Site.File.Path: m.MutatedSource()})
+	if errors.As(err, &buildErr) && probed {
+		probed = false
+		err = build("plain", plain)
 	}
 	if errors.As(err, &buildErr) {
 		// A build that fails without a compile error is the machine, not
 		// the mutant, so try once more.
 		if status, _ := buildFailure(buildErr.Output); status != mutation.NotViable {
-			err = build("plain-again", map[string][]byte{m.Site.File.Path: m.MutatedSource()})
+			err = build("plain-again", plain)
 		}
 	}
 	if errors.As(err, &buildErr) {
 		status, reason := buildFailure(buildErr.Output)
 		m.Reason = reason
-		return "", status, false
+		return classicBuild{status: status}
 	}
 	if err != nil {
 		m.Reason = err.Error()
-		return "", mutation.Flaky, false
+		return classicBuild{status: mutation.Flaky}
 	}
 	// As for the schemata binary, so the OS's first-run scan of a new
-	// binary isn't counted against the mutant's budget.
-	_, _ = gotest.ListTests(ctx, bin, pr.pkg.Dir)
-	return bin, 0, true
+	// binary isn't counted against the mutant's budget. Listing runs the
+	// mutated package's init, so it gets a deadline too.
+	_ = gotest.Exec(ctx, pr.pkg.Dir, warmTimeout, e.procEnv, bin, "-test.list=^$")
+	return classicBuild{bin: bin, probed: probed}
 }
+
+// warmTimeout bounds the run that warms a classic binary.
+const warmTimeout = 30 * time.Second
 
 // classicWhole runs every judging test against a classic mutant's build.
 func (e *engine) classicWhole(ctx context.Context, pr *pkgRun, m *mutation.Mutant, bin string) mutation.Status {
@@ -171,17 +198,23 @@ func (e *engine) classicWhole(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 	if pr.restricted {
 		tests = pr.judgeTests
 	}
-	budget := e.budget(pr, tests, 1)
-	args := []string{"-test.count=1", "-test.failfast", "-test.paniconexit0", "-test.timeout=" + (budget + 30*time.Second).String()}
-	if pr.restricted {
-		args = append(args, "-test.run="+gotest.RunPattern(tests))
-	}
 	env := append([]string{schemata.EnvMutant + "=" + strconv.Itoa(m.ID)}, e.procEnv...)
-	run := func() gotest.Result {
-		return gotest.Exec(ctx, pr.pkg.Dir, budget, env, bin, args...)
+	run := func(multiplier float64) gotest.Result {
+		budget := e.budget(pr, tests, multiplier)
+		// Always name the tests, so ones left out for failing without a
+		// mutant don't run.
+		return gotest.Exec(ctx, pr.pkg.Dir, budget, env, bin,
+			"-test.run="+gotest.RunPattern(tests), "-test.count=1", "-test.failfast", "-test.paniconexit0",
+			"-test.timeout="+(budget+30*time.Second).String())
 	}
-	m.TestsRun = slices.Clone(tests)
-	res := run()
+	res := run(1)
+	rule := "the classic engine doesn't retry a spinning timeout"
+	if res.TimedOut && !res.Spinning && res.Err == nil {
+		// As the schemata engine does: a timeout on low CPU may be a busy
+		// machine, so it gets a second run with twice the budget.
+		res = run(retryMultiplier)
+		rule = "it timed out again with twice the budget"
+	}
 	switch {
 	case res.Err != nil:
 		m.Reason = res.Err.Error()
@@ -189,14 +222,7 @@ func (e *engine) classicWhole(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 	case res.Passed:
 		return mutation.Lived
 	case res.TimedOut:
-		rule := "the classic engine doesn't retry a timeout"
-		switch {
-		case res.Spinning:
-			rule = "spinning, so it used most of its time on the CPU; " + rule
-		case res.Hung:
-			rule = "it used almost no CPU; " + rule
-		}
-		m.Reason = timeoutReason(res, rule)
+		m.Reason = timeoutReason(res, classicTimeoutRule(res, rule))
 		return mutation.TimedOut
 	}
 	if !failedATest(res) {
@@ -213,11 +239,22 @@ func (e *engine) classicWhole(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 		}
 	}
 	m.KilledBy = res.FirstFail
-	if again := run(); again.Passed {
+	if again := run(1); again.Passed {
 		m.Reason = "the classic engine's kill did not repeat"
 		return mutation.Flaky
 	}
 	return mutation.Killed
+}
+
+// classicTimeoutRule names how a classic run timed out.
+func classicTimeoutRule(res gotest.Result, rule string) string {
+	switch {
+	case res.Spinning:
+		return "spinning, so it used most of its time on the CPU; " + rule
+	case res.Hung:
+		return "it used almost no CPU; " + rule
+	}
+	return rule
 }
 
 // confirm runs each surviving mutant's Config.ConfirmedBy test alone against
@@ -323,14 +360,7 @@ func (e *engine) classicJudge(ctx context.Context, pr *pkgRun, m *mutation.Mutan
 	case res.Passed:
 		return mutation.Lived
 	case res.TimedOut:
-		rule := "the classic engine doesn't retry a timeout"
-		switch {
-		case res.Spinning:
-			rule = "spinning, so it used most of its time on the CPU; " + rule
-		case res.Hung:
-			rule = "it used almost no CPU; " + rule
-		}
-		m.Reason = timeoutReason(res, rule)
+		m.Reason = timeoutReason(res, classicTimeoutRule(res, "the classic engine doesn't retry a timeout"))
 		return mutation.TimedOut
 	}
 	if !failedATest(res) {

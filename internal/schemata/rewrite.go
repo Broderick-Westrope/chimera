@@ -34,10 +34,21 @@ type Result struct {
 // site, so this only stops a runaway on a package with many failing sites.
 const maxRounds = 40
 
-// Rewrite builds the schemata for one package's sites. exclude lists sites
-// to leave to the classic engine from the start, such as those a baseline
-// bisection blamed.
+// Rewrite builds the schemata for one package's sites, with probes for the
+// sites it leaves to the classic engine. exclude lists sites to leave to
+// the classic engine from the start, such as those a baseline bisection
+// blamed.
 func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Site, exclude map[*mutation.Site]string, maxID int) (*Result, error) {
+	return rewrite(prog, pkg, sites, exclude, maxID, true)
+}
+
+// RewriteWithoutProbes is Rewrite with no probes, for a package whose
+// build or tests a probe broke where the type checker couldn't see it.
+func RewriteWithoutProbes(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Site, exclude map[*mutation.Site]string, maxID int) (*Result, error) {
+	return rewrite(prog, pkg, sites, exclude, maxID, false)
+}
+
+func rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Site, exclude map[*mutation.Site]string, maxID int, probing bool) (*Result, error) {
 	res := &Result{Overlay: map[string][]byte{}, TraceOverlay: map[string][]byte{}, Fallback: map[*mutation.Site]string{}}
 	for s, reason := range exclude {
 		res.Fallback[s] = reason
@@ -74,7 +85,6 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 		}
 	}
 
-	probing := true
 	for range maxRounds {
 		var probes map[*mutation.File][]probe
 		probed := 0
@@ -103,16 +113,18 @@ func Rewrite(prog *mutation.Program, pkg *mutation.Package, sites []*mutation.Si
 		if err != nil {
 			return nil, err
 		}
-		if unblamed && probing {
+		if unblamed && probing && probed > 0 {
 			// An error no site explains can only be a probe's; judge the
 			// fallbacks with the whole suite rather than lose the rewrite.
 			probing = false
 			continue
 		}
 		if len(blamed) == 0 {
-			if _, now := fallbackProbes(pkg, res.Fallback); probing && now != probed {
-				// Rendering dropped sites after their probes were placed.
-				continue
+			if probing {
+				if _, now := fallbackProbes(pkg, res.Fallback); now != probed {
+					// Rendering dropped sites after their probes were placed.
+					continue
+				}
 			}
 			for f, r := range files {
 				if len(r.spans) == 0 && r.probes == 0 {
@@ -838,6 +850,10 @@ func typeCheck(prog *mutation.Program, pkg *mutation.Package, files map[*mutatio
 		f, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
 		if err != nil {
 			if r := byPath[path]; r != nil {
+				if r.probes > 0 {
+					// Drop the probes before blaming any site.
+					return nil, true, nil
+				}
 				blamed := blameAll(r, "the rewrite does not parse: "+err.Error())
 				return blamed, len(blamed) == 0, nil
 			}

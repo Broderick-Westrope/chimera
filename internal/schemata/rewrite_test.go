@@ -27,10 +27,11 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Only these sites may fall back: constant expressions, which Go
-		// must evaluate exactly at compile time, and a continue turned
-		// into break in Forever, which makes it miss a return.
+		// must evaluate exactly at compile time (buf's is an array
+		// length), and a continue turned into break in Forever, which
+		// makes it miss a return.
 		for s, reason := range res.Fallback {
-			if s.ClassicOnly != "" || (s.Func == "Forever" && s.Kind == mutation.KindBranch) {
+			if s.ClassicOnly != "" || s.Func == "buf" || (s.Func == "Forever" && s.Kind == mutation.KindBranch) {
 				continue
 			}
 			t.Errorf("fell back at %s: %s", s.Position(), reason)

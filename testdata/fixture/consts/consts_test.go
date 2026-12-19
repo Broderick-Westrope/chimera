@@ -46,3 +46,17 @@ func TestRelease(t *testing.T) {
 		t.Fatal("kept after the last hold")
 	}
 }
+
+func TestPause(t *testing.T) { _ = Pause() }
+
+func TestBuf(t *testing.T) {
+	if Buf() != 1 {
+		t.Fatal("buf")
+	}
+}
+
+func TestSteps(t *testing.T) {
+	if !Steps(map[string]float64{"a": 1}, map[string]complex128{"a": 1}, map[string]level{}) {
+		t.Fatal("a step went the wrong way")
+	}
+}

@@ -1,8 +1,10 @@
 package schemata_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -86,7 +88,10 @@ func Over(n int) bool {
 	prog, sites := loadSource(t, src, mutation.ArithmeticBase)
 	m := siteIn(t, sites, "Limit").Mutants[0]
 	pkg := prog.Packages[0]
-	files := schemata.ClassicOverlay(pkg, m, maxID(sites))
+	files, probed := schemata.ClassicOverlay(pkg, m, maxID(sites))
+	if !probed {
+		t.Fatal("no probes")
+	}
 	got := string(files[filepath.Join(pkg.Dir, "p.go")])
 	if !strings.Contains(got, "const Limit = 10  -  5") {
 		t.Errorf("the mutant isn't applied:\n%s", got)
@@ -156,4 +161,123 @@ func siteIn(t *testing.T, sites []*mutation.Site, fn string) *mutation.Site {
 	}
 	t.Fatalf("no site in %s", fn)
 	return nil
+}
+
+// TestReachedFileMeansTheMutantRan checks that a judging run creates the
+// CHIMERA_REACHED file only when the active mutant's guard runs, since
+// judging trusts its existence to say a run reached the mutant.
+func TestReachedFileMeansTheMutantRan(t *testing.T) {
+	src := `package p
+
+func Add(a, b int) int { return a + b }
+
+func Sub(a, b int) int { return a - b }
+`
+	test := `package p
+
+import "testing"
+
+func TestAdd(t *testing.T) { _ = Add(1, 2) }
+`
+	prog, sites := loadSource(t, src, mutation.ArithmeticBase)
+	pkg := prog.Packages[0]
+	if err := os.WriteFile(filepath.Join(pkg.Dir, "p_test.go"), []byte(test), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := schemata.Rewrite(prog, pkg, sites, nil, maxID(sites))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	replace := map[string]string{}
+	for path, src := range res.Overlay {
+		p := filepath.Join(tmp, filepath.Base(path))
+		if err := os.WriteFile(p, src, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		replace[path] = p
+	}
+	data, _ := json.Marshal(map[string]map[string]string{"Replace": replace})
+	overlay := filepath.Join(tmp, "overlay.json")
+	if err := os.WriteFile(overlay, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(tmp, "p.test")
+	build := exec.Command("go", "test", "-c", "-o", bin, "-overlay", overlay, ".")
+	build.Dir = pkg.Dir
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	for _, tc := range []struct {
+		fn      string
+		reached bool
+	}{{"Add", true}, {"Sub", false}} {
+		reached := filepath.Join(tmp, "reached-"+tc.fn)
+		run := exec.Command(bin, "-test.run=TestAdd")
+		run.Dir = pkg.Dir
+		run.Env = append(os.Environ(), fmt.Sprintf("CHIMERA_MUTANT=%d", siteIn(t, sites, tc.fn).Mutants[0].ID), "CHIMERA_REACHED="+reached)
+		// The mutant may make the test fail; only the file matters.
+		_ = run.Run()
+		_, err := os.Stat(reached)
+		if got := err == nil; got != tc.reached {
+			t.Errorf("mutant in %s: reached file exists %v, want %v", tc.fn, got, tc.reached)
+		}
+	}
+}
+
+// TestProbesGoBeforeASwitchOrSelect checks that a constant read in a case
+// header gets its probe before the switch or select, since a clause header
+// takes no statement before it, and that the file's other sites keep
+// their rewrite.
+func TestProbesGoBeforeASwitchOrSelect(t *testing.T) {
+	src := `package p
+
+const (
+	FlagA = 1 << iota
+	FlagB
+)
+
+func Name(f int) string {
+	switch f {
+	case FlagA:
+		return "a"
+	}
+	return ""
+}
+
+func Kind(v any) int {
+	switch v.(type) {
+	case int:
+		return FlagB
+	}
+	return 0
+}
+
+func Send(ch chan int) {
+	select {
+	case ch <- FlagB:
+	default:
+	}
+}
+
+func Add(a, b int) int { return a + b }
+`
+	prog, sites := loadSource(t, src, mutation.InvertBitwise, mutation.ArithmeticBase)
+	flag := siteIn(t, sites, "FlagA")
+	res, err := schemata.Rewrite(prog, prog.Packages[0], sites, nil, maxID(sites))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for s, reason := range res.Fallback {
+		if s != flag {
+			t.Errorf("%s fell back: %s", s.Func, reason)
+		}
+	}
+	got := string(res.TraceOverlay[filepath.Join(prog.Packages[0].Dir, "p.go")])
+	probe := fmt.Sprintf("_chimeraHit1(%d); ", flag.Mutants[0].ID)
+	for _, want := range []string{"\t" + probe + "switch f {", "\t\t" + probe + "return FlagB", "\t" + probe + "select {"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in:\n%s", want, got)
+		}
+	}
 }

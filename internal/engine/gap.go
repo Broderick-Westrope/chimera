@@ -31,7 +31,7 @@ func (e *engine) classifyGaps() {
 				}
 				if m.Engine != mutation.EngineSchemata {
 					m.Gap = mutation.GapUnknown
-					m.Hint = "the classic engine judged it, which traces nothing to explain it"
+					m.Hint = "the classic engine judged it, whose probes record reach but nothing that explains a survivor"
 					continue
 				}
 				classify(m, pr.reach[m.ID], pr.facts[m.ID], logical)

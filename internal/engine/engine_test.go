@@ -43,7 +43,7 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		if m.Status == mutation.Flaky {
 			t.Errorf("%s is FLAKY: %s", m.StableID, m.Reason)
 		}
-		expectedClassic := m.Site.ClassicOnly != "" || (m.Site.Func == "Forever" && m.Operator == mutation.InvertLoopCtrl)
+		expectedClassic := m.Site.ClassicOnly != "" || m.Site.Func == "buf" || (m.Site.Func == "Forever" && m.Operator == mutation.InvertLoopCtrl)
 		if (m.Engine == mutation.EngineClassic) != expectedClassic {
 			t.Errorf("%s: engine %s (%s)", m.StableID, m.Engine, m.Reason)
 		}
@@ -102,6 +102,12 @@ func TestFixtureEnginesAgree(t *testing.T) {
 		"consts/consts.go:Limit:ARITHMETIC_BASE#1":                 mutation.Killed,
 		"consts/consts.go:Ratio:ARITHMETIC_BASE#1":                 mutation.Killed,
 		"consts/consts.go:Counter.Release:INCREMENT_DECREMENT#1":   mutation.Killed,
+		"consts/consts.go:pauseFor:ARITHMETIC_BASE#1":              mutation.Lived,
+		"consts/consts.go:size:ARITHMETIC_BASE#1":                  mutation.NotViable,
+		"consts/consts.go:buf:ARITHMETIC_BASE#1":                   mutation.Killed,
+		"consts/consts.go:Steps:INCREMENT_DECREMENT#1":             mutation.Killed,
+		"consts/consts.go:Steps:INCREMENT_DECREMENT#2":             mutation.Killed,
+		"consts/consts.go:Steps:INCREMENT_DECREMENT#3":             mutation.Killed,
 		"consts/consts.go:Counter.Release:CONDITIONALS_NEGATION#1": mutation.Killed,
 
 		"gooperators/nilerr.go:Parse:NIL_ERROR#1":         mutation.Killed,

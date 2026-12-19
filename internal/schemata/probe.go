@@ -177,6 +177,12 @@ func innermostListStmt(f *ast.File, pos token.Pos) ast.Stmt {
 	var best ast.Stmt
 	consider := func(list []ast.Stmt) {
 		for _, st := range list {
+			switch st.(type) {
+			case *ast.CaseClause, *ast.CommClause:
+				// A clause header takes no statement before it; the
+				// switch or select around it is the statement.
+				continue
+			}
 			if st.Pos() <= pos && pos < st.End() && (best == nil || st.End()-st.Pos() < best.End()-best.Pos()) {
 				best = st
 			}
@@ -224,24 +230,25 @@ func runnableIDs(s *mutation.Site) []int {
 
 // ClassicOverlay is the overlay that builds a package with one mutant
 // applied the classic way, plus probes so a test run reports through
-// CHIMERA_REACHED whether it reached the mutant. It has no probes, and is
-// just the mutated file, when the package can't take the runtime.
-func ClassicOverlay(pkg *mutation.Package, m *mutation.Mutant, maxID int) map[string][]byte {
+// CHIMERA_REACHED whether it reached the mutant. It returns false, with
+// just the mutated file, when no probe could go in.
+func ClassicOverlay(pkg *mutation.Package, m *mutation.Mutant, maxID int) (map[string][]byte, bool) {
 	site := m.Site.File
 	plain := map[string][]byte{site.Path: m.MutatedSource()}
 	runtimePath := filepath.Join(pkg.Dir, RuntimeFileName)
 	if _, err := os.Stat(runtimePath); err == nil {
-		return plain
+		return plain, false
 	}
 	byFile := map[*mutation.File][]probe{}
 	for _, p := range probesFor(pkg, m.Site, []int{m.ID}) {
+		// As in the rewrite: a file that uses the prefix gets none.
 		if bytes.Contains(p.file.Src, []byte(Prefix)) {
-			return plain
+			continue
 		}
 		byFile[p.file] = append(byFile[p.file], p)
 	}
 	if len(byFile) == 0 {
-		return plain
+		return plain, false
 	}
 	out := map[string][]byte{}
 	for f, probes := range byFile {
@@ -255,7 +262,7 @@ func ClassicOverlay(pkg *mutation.Package, m *mutation.Mutant, maxID int) map[st
 		out[site.Path] = m.MutatedSource()
 	}
 	out[runtimePath] = runtimeSource(pkg.Name, maxID, false)
-	return out
+	return out, true
 }
 
 // withProbes applies a mutant's edits, padded as MutatedSource pads them,

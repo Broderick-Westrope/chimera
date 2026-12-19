@@ -252,6 +252,26 @@ func (e *engine) readTraceOf(pr *pkgRun, what, path string) ([]int, map[int]test
 // flake is re-traced. A test that also fails without the rewrite stops the
 // run (or is dropped with --skip-failing-tests). A test the rewrite broke
 // has its culprit sites found and sent to the classic engine.
+// retraceWithoutProbes rebuilds a package whose rewrite breaks test without
+// the classic sites' probes, and reports whether that fixed it. It keeps
+// the probes when it didn't.
+func (e *engine) retraceWithoutProbes(ctx context.Context, pr *pkgRun, test string, i int) bool {
+	if len(pr.fallback) == 0 {
+		return false
+	}
+	pr.noProbes = true
+	if _, err := e.rebuild(ctx, pr, nil); err == nil {
+		if tr := e.traceTest(ctx, pr, test, 4_000_000+i); tr.res.Passed {
+			e.warn("%s: probes made %s fail, so its classic mutants are judged with the whole suite", pr.pkg.Path, test)
+			e.recordTrace(pr, test, tr)
+			return true
+		}
+	}
+	pr.noProbes = false
+	_, _ = e.rebuild(ctx, pr, nil)
+	return false
+}
+
 func (e *engine) triageFailures(ctx context.Context, pr *pkgRun) error {
 	failed := pr.failed
 	pr.failed = nil
@@ -279,6 +299,9 @@ func (e *engine) triageFailures(ctx context.Context, pr *pkgRun) error {
 				pr.pkg.Path, test, tail(orig.Output, 40))
 		}
 
+		if !pr.noProbes && e.retraceWithoutProbes(ctx, pr, test, i) {
+			continue
+		}
 		reached := map[int]bool{}
 		for _, id := range tr.ids {
 			reached[id] = true

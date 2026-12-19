@@ -47,3 +47,33 @@ func (c *Counter) Release(k string) bool {
 	}
 	return false
 }
+
+// Pause's constant is read by a test that checks nothing about it, so its
+// mutant lives after the whole suite passes.
+const pauseFor = 3 * time.Millisecond
+
+func Pause() time.Duration { return pauseFor }
+
+// size makes buf's length negative when its * becomes /, which doesn't
+// compile.
+const size = 4 * 2
+
+var buf [size - 7]byte
+
+func Buf() int { return len(buf) }
+
+type level int8
+
+// Steps moves each kind of map element by one in an if's init.
+func Steps(f map[string]float64, c map[string]complex128, l map[string]level) bool {
+	if f["a"]++; f["a"] != 2 {
+		return false
+	}
+	if c["a"]--; c["a"] != 0 {
+		return false
+	}
+	if l["a"]--; l["a"] != -1 {
+		return false
+	}
+	return true
+}
