@@ -38,6 +38,10 @@ type attempt struct {
 	// after names how the first pass timed out ("starved" or "hung");
 	// empty on the first pass.
 	after string
+	// bin is the test binary to run with the mutant on: a classic
+	// mutant's own build, or the package's schemata binary when empty.
+	// Runs with no mutant on always use the schemata binary.
+	bin string
 }
 
 var firstAttempt = attempt{multiplier: 1}
@@ -169,16 +173,7 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, a
 	defer func() { m.Duration = time.Since(start) }()
 
 	tests := e.order(pr, pr.reach[m.ID])
-	var stages [][]string
-	rest := tests
-	for _, size := range stageSizes {
-		if len(rest) <= size {
-			break
-		}
-		stages = append(stages, rest[:size])
-		rest = rest[size:]
-	}
-	stages = append(stages, rest)
+	stages := stagesOf(tests)
 	m.TestsRun = nil
 	reached := false
 	for i, stage := range stages {
@@ -228,6 +223,20 @@ func (e *engine) evaluate(ctx context.Context, pr *pkgRun, m *mutation.Mutant, a
 	}
 	m.Status = mutation.Lived
 	return attempt{}, false
+}
+
+// stagesOf splits the ordered tests into the stages they are judged in.
+func stagesOf(tests []string) [][]string {
+	var stages [][]string
+	rest := tests
+	for _, size := range stageSizes {
+		if len(rest) <= size {
+			break
+		}
+		stages = append(stages, rest[:size])
+		rest = rest[size:]
+	}
+	return append(stages, rest)
 }
 
 // judgeAlone runs reaching tests one at a time until one reaches the
@@ -316,7 +325,11 @@ func (e *engine) runStage(ctx context.Context, pr *pkgRun, id int, tests []strin
 	if id != 0 {
 		env = append(env, schemata.EnvMutant+"="+strconv.Itoa(id))
 	}
-	res := gotest.Exec(ctx, pr.pkg.Dir, timeout, env, pr.bin,
+	bin := pr.bin
+	if at.bin != "" && id != 0 {
+		bin = at.bin
+	}
+	res := gotest.Exec(ctx, pr.pkg.Dir, timeout, env, bin,
 		"-test.run="+gotest.RunPattern(tests), "-test.count=1", "-test.failfast", "-test.paniconexit0",
 		"-test.timeout="+(timeout+30*time.Second).String())
 	_, err := os.Stat(reachedFile)
@@ -422,9 +435,9 @@ func (e *engine) settled(run stageRun, at attempt) (stageOutcome, bool) {
 		case res.Spinning:
 			return stageOutcome{kind: stageTimedOut, reason: timeoutReason(res, "spinning, so it used most of its time on the CPU")}, true
 		case at.after == "" && res.Hung:
-			return stageOutcome{kind: stageRetry, retry: attempt{multiplier: at.multiplier, after: "hung"}}, true
+			return stageOutcome{kind: stageRetry, retry: attempt{multiplier: at.multiplier, after: "hung", bin: at.bin}}, true
 		case at.after == "":
-			return stageOutcome{kind: stageRetry, retry: attempt{multiplier: retryMultiplier * at.multiplier, after: "starved"}}, true
+			return stageOutcome{kind: stageRetry, retry: attempt{multiplier: retryMultiplier * at.multiplier, after: "starved", bin: at.bin}}, true
 		}
 		return stageOutcome{kind: stageTimedOut, reason: timeoutReason(res, retriedRule(res, at))}, true
 	}

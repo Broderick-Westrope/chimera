@@ -26,11 +26,12 @@ func TestFixtureRewriteCompiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Only these sites may fall back: a float constant can't be
-		// evaluated at run time exactly, and a continue turned into break
-		// in Forever makes it miss a return.
+		// Only these sites may fall back: constant expressions, which Go
+		// must evaluate exactly at compile time (buf's is an array
+		// length), and a continue turned into break in Forever, which
+		// makes it miss a return.
 		for s, reason := range res.Fallback {
-			if (s.Func == "Ratio" && s.Kind == mutation.KindBinary) || (s.Func == "Forever" && s.Kind == mutation.KindBranch) {
+			if s.ClassicOnly != "" || s.Func == "buf" || (s.Func == "Forever" && s.Kind == mutation.KindBranch) {
 				continue
 			}
 			t.Errorf("fell back at %s: %s", s.Position(), reason)
@@ -152,7 +153,11 @@ func checkLines(t *testing.T, path string, orig, rewritten []byte) {
 		}
 		return out
 	}
+	// A probe's init function may follow the original declarations.
 	want, got := lines(orig), lines(rewritten)
+	if len(got) > len(want) {
+		got = got[:len(want)]
+	}
 	if !slices.Equal(want, got) {
 		t.Errorf("%s: declaration lines moved in the rewrite:\nwant %v\ngot  %v", path, want, got)
 	}

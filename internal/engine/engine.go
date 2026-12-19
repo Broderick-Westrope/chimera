@@ -231,7 +231,13 @@ type pkgRun struct {
 	// negation is the left operand of. They are never judged or reported.
 	traceOnly []*mutation.Site
 	fallback  map[*mutation.Site]string
-	overlay   map[string][]byte
+	// noProbes leaves the classic sites' probes out of the rewrite, once
+	// they broke the build or a test in a way the type checker missed.
+	noProbes bool
+	// probesCleared records that a test failure already tried the
+	// package without probes, so it isn't tried for every failing test.
+	probesCleared bool
+	overlay       map[string][]byte
 	// bin judges mutants; traceBin is the same rewrite with the runtime
 	// that records trace facts.
 	bin      string
@@ -625,6 +631,20 @@ func (e *engine) buildPackage(ctx context.Context, pr *pkgRun, name string) erro
 	if !errors.As(err, &buildErr) {
 		return err
 	}
+	if !pr.noProbes && len(pr.fallback) > 0 {
+		// Probes are the cheapest suspect: without them the classic sites
+		// are judged with the whole suite, but every site keeps its form.
+		pr.noProbes = true
+		if ok, err = e.rebuild(ctx, pr, nil); err == nil {
+			pr.hasTests = ok
+			return nil
+		}
+		if !errors.As(err, &buildErr) {
+			return err
+		}
+		// Probes weren't it; the bisection below finds the sites.
+		pr.noProbes = false
+	}
 	// The type checker missed something the compiler rejects. Find the
 	// sites responsible by rebuilding without halves of them.
 	fmt.Fprintf(e.log, "chimera: %s does not compile with the rewrite; bisecting its sites\n", pr.pkg.Path)
@@ -659,7 +679,11 @@ func (e *engine) rebuild(ctx context.Context, pr *pkgRun, exclude []*mutation.Si
 	for _, s := range exclude {
 		excluded[s] = "excluded while bisecting"
 	}
-	res, err := schemata.Rewrite(e.prog, pr.pkg, pr.rewritten(), excluded, e.maxID)
+	rewrite := schemata.Rewrite
+	if pr.noProbes {
+		rewrite = schemata.RewriteWithoutProbes
+	}
+	res, err := rewrite(e.prog, pr.pkg, pr.rewritten(), excluded, e.maxID)
 	if err != nil {
 		return false, err
 	}

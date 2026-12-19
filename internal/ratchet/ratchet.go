@@ -195,8 +195,8 @@ func (p *plan) compareBase(ctx context.Context, cfg engine.Config, cacheDir stri
 			// accuse the branch of losing a kill.
 			timedOut = append(timedOut, m.StableID)
 		case m.Status == mutation.Killed && m.Engine == mutation.EngineClassic:
-			// Judging it again on the branch would rebuild the package and
-			// run the whole suite for one mutant.
+			// Judging it again on the branch would rebuild the package for
+			// one mutant.
 			classic = append(classic, m.StableID)
 		case m.Status == mutation.Killed:
 			killed[m.StableID] = m
