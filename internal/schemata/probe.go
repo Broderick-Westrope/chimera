@@ -253,10 +253,11 @@ func ClassicOverlay(pkg *mutation.Package, m *mutation.Mutant, maxID int) (map[s
 	out := map[string][]byte{}
 	for f, probes := range byFile {
 		var edits []mutation.Edit
+		pad := ""
 		if f == site {
-			edits = append(edits, m.Edits...)
+			edits, pad = m.ClassicEdits()
 		}
-		out[f.Path] = withProbes(f.Src, edits, probes)
+		out[f.Path] = withProbes(f.Src, edits, pad, probes)
 	}
 	if _, ok := out[site.Path]; !ok {
 		out[site.Path] = m.MutatedSource()
@@ -267,7 +268,7 @@ func ClassicOverlay(pkg *mutation.Package, m *mutation.Mutant, maxID int) (map[s
 
 // withProbes applies a mutant's edits, padded as MutatedSource pads them,
 // and inserts the probes.
-func withProbes(src []byte, edits []mutation.Edit, probes []probe) []byte {
+func withProbes(src []byte, edits []mutation.Edit, pad string, probes []probe) []byte {
 	type change struct {
 		start, end int
 		text       string
@@ -275,11 +276,16 @@ func withProbes(src []byte, edits []mutation.Edit, probes []probe) []byte {
 	var changes []change
 	var inits []int
 	for _, e := range edits {
-		changes = append(changes, change{e.Start, e.End, " " + e.Text + " "})
+		changes = append(changes, change{e.Start, e.End, pad + e.Text + pad})
 	}
 	for _, p := range probes {
 		if p.offset < 0 {
 			inits = append(inits, p.ids...)
+			continue
+		}
+		// A regrouped mutant replaces a whole expression, which may hold
+		// a function literal's statements; its probes there go with it.
+		if slices.ContainsFunc(edits, func(e mutation.Edit) bool { return e.Start < p.offset && p.offset < e.End }) {
 			continue
 		}
 		changes = append(changes, change{p.offset, p.offset, probeText(p.ids)})

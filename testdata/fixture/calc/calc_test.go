@@ -217,3 +217,9 @@ func TestNoStrayArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestJoin(t *testing.T) {
+	if got := Join(1, 2, 2); got != 3 {
+		t.Fatalf("Join(1, 2, 2) = %d", got)
+	}
+}
